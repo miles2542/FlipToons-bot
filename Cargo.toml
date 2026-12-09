@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/fliptoons-core",
     "crates/fliptoons-cli",
+    "crates/fliptoons-py",
 ]
 
 [profile.release]

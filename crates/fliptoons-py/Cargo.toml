@@ -1,0 +1,18 @@
+[package]
+name = "fliptoons-py"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fliptoons_py"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+fliptoons-core = { path = "../fliptoons-core" }
+numpy = "0.23"
+pyo3 = { version = "0.23", features = ["abi3-py311"] }
+rayon = "1.10"
