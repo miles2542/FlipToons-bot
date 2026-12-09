@@ -54,4 +54,5 @@ Miles acts as co-overseer and meat proxy between the parent orchestrator session
 - **Userscript authoring & static checks:** `skills/scriptcat-userscript/SKILL.md` (read before editing any `.user.js` file).
 - **Writing agent-facing docs or delegation briefs:** `skills/hck-writing-for-agents/SKILL.md`.
 - **Orchestration workflow & model calibration:** `skills/hck-orchestrate/SKILL.md` and `skills/hck-fleet/SKILL.md` (orchestrator sessions only; adapted here to meat-proxied Gemini Web sessions sharing `/home/spark/repos/fliptoons-bot`).
+- **Frozen v2 RL & Search architecture spec (Branch A 85-action, 290k SeatSelfAttn+ResMLP, V_vec, 1D PMF DP, Gumbel-CRN Expectimax):** `.scratch/rl-v2-spec.md` (authoritative for Tickets 4 & 5; supersedes `.scratch/full-spec.md` §3–§6).
 - **Work breakdown & active ticket tracker:** `.scratch/roadmap.md` (read for current milestone, ticket dependencies, and acceptance thresholds).
