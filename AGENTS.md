@@ -26,6 +26,7 @@ Extends Gemini Web's global preferences with coding-specific standards:
 
 - **Persistent path:** `/home/spark/repos/fliptoons-bot` persists across Gemini Web sessions.
 - **Installed CLI:** `/home/spark/bin/rg`, `/home/spark/bin/fd`, `git`, `jq`, `node` (v18), `python3` (3.11). Rust (`1.100.1` + `wasm32-unknown-unknown`) is persisted in `/home/spark/.cargo` and `/home/spark/.rustup`. Prepend `export CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" PATH="$HOME/.cargo/bin:$HOME/bin:$PATH"` before invoking `cargo`, `rustc`, `rg`, or `fd`.
+- **Cloud compute CLIs (authenticated in `/home/spark`):** `/home/spark/bin/colab` (`google-colab-cli 0.8.1`, OAuth2 token persisted via `keyrings.alt`) and `/home/spark/.venv/bin/kaggle` (`Kaggle CLI 2.2.5`, token in `/home/spark/.kaggle/access_token`). Always stop Colab sessions (`colab stop -s <name>`) on completion to avoid burning CU.
 - **Network:** HTTPS-only egress; external HTTP requests in shell scripts must set a standard `User-Agent`.
 
 ## Where Code Lives
@@ -34,6 +35,9 @@ Extends Gemini Web's global preferences with coding-specific standards:
 - `crates/fliptoons-cli/`: Parity replay (`parity`) and Flip throughput benchmark (`bench-flip`).
 - `crates/fliptoons-py/`: Multi-threaded zero-copy PyO3 `VecEnv` (~510k steps/sec) installed in `/home/spark/.venv`.
 - `training/`: v2 PyTorch Maskable PPO (`train_ppo.py`), `model.py`, `FTN2` `f16` exporter (`export_weights.py`), cloud/local runner (`run_cloud.sh`), and `training/tests/`.
+- `crates/fliptoons-wasm/`: SIMD128 `wasm32` advisor crate embedding `weights/default.bin` (~1.26 MB built).
+- `extension/`: Self-contained MV3 Firefox/Chrome read-only BGA advisor extension (Web Worker + WASM + DOM/notif tracker + overlay).
+- `tools/extension_safety_check.py` & `tools/test_extension_e2e.js`: Static Fair Play verifier and Node 18 WASM E2E fixture replay test.
 - `tools/bga_fliptoons_capture.user.js`: Read-only ScriptCat userscript for lossless BGA gameplay capture (`v0.2.0`). Static check: `node skills/scriptcat-userscript/scripts/check.mjs tools/bga_fliptoons_capture.user.js`.
 - `fixtures/catalog/`: Structured card catalogs (`cards_s1.json`, `cards_s2.json`) and `tools/validate_catalog.py` validator.
 - `fixtures/games/`: Real completed BGA gameplay captures (`fliptoons_play_table_960577811.json`, `fliptoons_play_table_960578538.json` — both 2P Season 2).
