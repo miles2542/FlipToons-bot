@@ -277,7 +277,7 @@ impl RlState {
         }
     }
 
-    fn apply_single_canonical_action(
+    pub(crate) fn apply_single_canonical_action(
         &mut self,
         registry: &CardRegistry,
         action_id: usize,
@@ -1036,8 +1036,8 @@ pub fn encode_observation_with_raccoon(
 // Rao-Blackwellized Terminal Evaluator (1D PMF + O(2^N) Tie-Subset DP)
 // ============================================================================
 
-const FAME_MIN: i16 = -16;
-const FAME_BINS: usize = 160; // covers Fame in [-16, 143]
+pub const FAME_MIN: i16 = -16;
+pub const FAME_BINS: usize = 160; // covers Fame in [-16, 143]
 
 #[inline]
 fn is_coupling_card(card: CardId) -> bool {

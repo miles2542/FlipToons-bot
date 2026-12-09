@@ -7,6 +7,7 @@ pub mod grid;
 pub mod nn;
 pub mod rl;
 pub mod rng;
+pub mod search;
 pub mod solver;
 pub mod state;
 

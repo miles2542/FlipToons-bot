@@ -404,6 +404,49 @@ impl GameState {
         self.subphase = SubPhase::None;
     }
 
+    /// Runs the Flip phase using per-physical-card CRN shuffle keys so adding/removing
+    /// a card preserves the relative draw order of all other cards across sibling rollouts.
+    pub fn run_flip_phase_with_crn(
+        &mut self,
+        registry: &CardRegistry,
+        rollout_seed: u64,
+        reshuffle_epoch: u32,
+    ) {
+        let n = self.num_players as usize;
+        self.pending_after_flip_crows = [0; MAX_PLAYERS];
+        self.pending_skunk_seat = None;
+
+        for offset in 0..n {
+            let seat = ((self.first_player as usize) + offset) % n;
+            if self.is_final_flip && !self.players[seat].in_tiebreaker {
+                continue;
+            }
+            self.players[seat].grid.clear();
+            let seat_seed = crate::rng::splitmix64(rollout_seed ^ ((seat as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)));
+            self.players[seat].deck.shuffle_by_crn_key(seat_seed, reshuffle_epoch);
+            let outcome = execute_player_flip(
+                registry,
+                &mut self.players[seat].deck,
+                &mut self.players[seat].grid,
+                &mut self.players[seat].dismissed,
+                Some(&mut self.toon_deck),
+            );
+            for i in 0..outcome.deferred_dismiss_count as usize {
+                if outcome.deferred_dismiss_cards[i] == CardId::CROW {
+                    self.pending_after_flip_crows[seat] += 1;
+                }
+            }
+            self.players[seat].total_actions = 2 + outcome.bonus_actions_from_snake_peacock;
+            self.players[seat].spendable_fame = outcome.bonus_fame_from_snake_peacock;
+        }
+
+        if self.is_final_flip {
+            self.pending_after_flip_crows = [0; MAX_PLAYERS];
+        }
+        self.phase = Phase::CheckFame;
+        self.subphase = SubPhase::None;
+    }
+
     fn next_after_flip_crow_seat(&self) -> Option<u8> {
         let n = self.num_players as usize;
         for offset in 0..n {

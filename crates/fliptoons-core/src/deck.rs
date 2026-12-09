@@ -1,5 +1,5 @@
 use crate::card::CardId;
-use crate::rng::Xoshiro256PlusPlus;
+use crate::rng::{splitmix64, Xoshiro256PlusPlus};
 
 pub const PLAYER_DECK_CAP: usize = 64;
 const PLAYER_DECK_MASK: usize = PLAYER_DECK_CAP - 1;
@@ -146,6 +146,26 @@ impl DeckBuf {
         }
     }
 
+    /// Deterministic CRN permutation keyed by `(rollout_seed, reshuffle_epoch, card_instance_id)`.
+    /// Adding or removing a card preserves the relative order of all other physical cards.
+    pub fn shuffle_by_crn_key(&mut self, rollout_seed: u64, reshuffle_epoch: u32) {
+        let n = self.len as usize;
+        if n <= 1 {
+            self.canonicalize();
+            return;
+        }
+        self.canonicalize();
+        self.buf[..n].sort_unstable_by_key(|c| {
+            let key = splitmix64(
+                rollout_seed
+                    ^ ((reshuffle_epoch as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    ^ ((c.instance_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ ((c.card.0 as u64) << 48),
+            );
+            (key, c.instance_id, c.card.0)
+        });
+    }
+
     #[inline]
     pub fn all_match_card(&self, card: CardId) -> bool {
         for i in 0..self.len as usize {
@@ -270,6 +290,25 @@ impl ToonDeck {
         for slot in &mut self.buf[n..] {
             *slot = CardInstance::EMPTY;
         }
+    }
+
+    /// Deterministic CRN permutation for the shared Toon deck keyed by `(rollout_seed, reshuffle_epoch, instance_id)`.
+    pub fn shuffle_by_crn_key(&mut self, rollout_seed: u64, reshuffle_epoch: u32) {
+        let n = self.len as usize;
+        self.canonicalize();
+        if n <= 1 {
+            return;
+        }
+        self.buf[..n].sort_unstable_by_key(|c| {
+            let key = splitmix64(
+                rollout_seed
+                    ^ 0x700D_EC00_0000_0000
+                    ^ ((reshuffle_epoch as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
+                    ^ ((c.instance_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ ((c.card.0 as u64) << 48),
+            );
+            (key, c.instance_id, c.card.0)
+        });
     }
 }
 

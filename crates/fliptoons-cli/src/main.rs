@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use fliptoons_core::bot::{Bot, McEvBot, McEvBotConfig, NnBot, NnBotConfig, RandomBot};
 use fliptoons_core::nn::PolicyValueNet;
+use fliptoons_core::search::{ExpectimaxBot, SearchConfig};
 use fliptoons_core::card::{CardId, CardRegistry, Season};
 use fliptoons_core::deck::{CardInstance, DeckBuf, DismissedPile};
 use fliptoons_core::eval::{run_crn_tournament, run_fuzz_suite, CrnTournamentConfig};
@@ -43,7 +44,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>] [--opp random|mc-ev|nn:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
+        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--opp random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
     );
 }
 
@@ -209,10 +210,15 @@ enum BotSpec {
         net: Arc<PolicyValueNet>,
         cfg: NnBotConfig,
     },
+    Expectimax {
+        label: String,
+        net: Arc<PolicyValueNet>,
+        cfg: SearchConfig,
+    },
 }
 
 impl BotSpec {
-    fn parse(spec: &str, mcev_cfg: McEvBotConfig, nn_cfg: NnBotConfig) -> Result<Self, String> {
+    fn parse(spec: &str, mcev_cfg: McEvBotConfig, nn_cfg: NnBotConfig, search_cfg: SearchConfig) -> Result<Self, String> {
         if spec == "random" {
             Ok(Self::Random)
         } else if spec == "mc-ev" {
@@ -227,8 +233,18 @@ impl BotSpec {
                 net: Arc::new(net),
                 cfg: nn_cfg,
             })
+        } else if let Some(path) = spec.strip_prefix("expectimax:") {
+            let bytes = fs::read(path)
+                .map_err(|e| format!("failed to read NN weights '{path}': {e}"))?;
+            let net = PolicyValueNet::from_f16_bytes(&bytes)
+                .map_err(|e| format!("failed to parse FTN2 weights '{path}': {e}"))?;
+            Ok(Self::Expectimax {
+                label: spec.to_string(),
+                net: Arc::new(net),
+                cfg: search_cfg,
+            })
         } else {
-            Err(format!("unknown bot spec '{spec}' (expected random, mc-ev, or nn:<path.bin>)"))
+            Err(format!("unknown bot spec '{spec}' (expected random, mc-ev, nn:<path.bin>, or expectimax:<path.bin>)"))
         }
     }
 
@@ -236,7 +252,7 @@ impl BotSpec {
         match self {
             Self::Random => "random",
             Self::McEv(_) => "mc-ev",
-            Self::Nn { label, .. } => label.as_str(),
+            Self::Nn { label, .. } | Self::Expectimax { label, .. } => label.as_str(),
         }
     }
 
@@ -245,6 +261,7 @@ impl BotSpec {
             Self::Random => Box::new(RandomBot::new()),
             Self::McEv(cfg) => Box::new(McEvBot::with_config(*cfg)),
             Self::Nn { label, net, cfg } => Box::new(NnBot::new(Arc::clone(net), *cfg, label.clone())),
+            Self::Expectimax { label, net, cfg } => Box::new(ExpectimaxBot::new(Arc::clone(net), *cfg, label.clone())),
         }
     }
 }
@@ -298,14 +315,19 @@ fn run_bench(args: &[String]) -> ExitCode {
         final_flip_rollouts: final_rollouts,
     };
 
-    let hero_spec = match BotSpec::parse(hero_arg, mcev_cfg, nn_cfg) {
+    let search_cfg = if has_flag(args, "--full-search") {
+        SearchConfig::default()
+    } else {
+        SearchConfig::fast_bench()
+    };
+    let hero_spec = match BotSpec::parse(hero_arg, mcev_cfg, nn_cfg, search_cfg) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let opp_spec = match BotSpec::parse(opp_arg, mcev_cfg, nn_cfg) {
+    let opp_spec = match BotSpec::parse(opp_arg, mcev_cfg, nn_cfg, search_cfg) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error: {e}");
