@@ -4,6 +4,7 @@ members = [
     "crates/fliptoons-core",
     "crates/fliptoons-cli",
     "crates/fliptoons-py",
+    "crates/fliptoons-wasm",
 ]
 
 [profile.release]

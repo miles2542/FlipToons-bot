@@ -1,0 +1,221 @@
+#!/usr/bin/env node
+"use strict";
+
+/**
+ * E2E Fixture Replay + SIMD128 WASM Latency Benchmark (Node 18).
+ * Feeds every Market turn from fixtures/games/*.json through extension/state_tracker.js
+ * into the compiled extension/wasm/fliptoons_wasm_bg.wasm and asserts:
+ *  - 0 parse errors, 0 panics, 100% legal recommendations (both instant & search)
+ *  - advise_instant < 20 ms, advise_search < 500 ms
+ */
+
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const { performance } = require("perf_hooks");
+
+const { FlipToonsStateTracker } = require("../extension/state_tracker.js");
+
+function loadWasm() {
+  const gluePath = path.join(__dirname, "..", "extension", "wasm", "fliptoons_wasm.js");
+  const wasmPath = path.join(__dirname, "..", "extension", "wasm", "fliptoons_wasm_bg.wasm");
+  const glue = fs.readFileSync(gluePath, "utf8");
+  const wasmBytes = fs.readFileSync(wasmPath);
+
+  const ctx = {
+    console,
+    performance,
+    TextDecoder,
+    TextEncoder,
+    WebAssembly,
+    URL,
+    Uint8Array,
+    Int32Array,
+    Float32Array,
+    Float64Array,
+    BigInt64Array,
+    BigUint64Array,
+    DataView,
+    ArrayBuffer,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Array,
+    Error,
+    TypeError,
+    RangeError,
+    Symbol,
+    Promise,
+  };
+  ctx.self = ctx;
+  ctx.globalThis = ctx;
+  vm.runInNewContext(glue + "\nthis.__wb = wasm_bindgen;", ctx);
+  ctx.__wb.initSync({ module: wasmBytes });
+  const initInfo = JSON.parse(ctx.__wb.init());
+  return { wb: ctx.__wb, initInfo };
+}
+
+function quantile(sorted, q) {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.floor(q * (sorted.length - 1)));
+  return sorted[idx];
+}
+
+function main() {
+  const fixtures = process.argv.slice(2);
+  const files =
+    fixtures.length > 0
+      ? fixtures
+      : [
+          path.join(__dirname, "..", "fixtures", "games", "fliptoons_play_table_960577811.json"),
+          path.join(__dirname, "..", "fixtures", "games", "fliptoons_play_table_960578538.json"),
+        ];
+
+  const { wb, initInfo } = loadWasm();
+  console.log("WASM init:", JSON.stringify(initInfo));
+  if (!initInfo.ok || !initInfo.simd128) {
+    console.error("FAIL: WASM init failed or SIMD128 not enabled");
+    process.exit(1);
+  }
+
+  let totalTurns = 0;
+  let instantLegal = 0;
+  let searchLegal = 0;
+  let finalTurns = 0;
+  const instantMs = [];
+  const searchMs = [];
+  const failures = [];
+
+  // Warmup JIT/WASM tier-up on a single pass (doesn't count toward latency distribution).
+  let warmedUp = false;
+
+  for (const file of files) {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    const tracker = new FlipToonsStateTracker();
+    const snap = raw.initialGamedatasSnapshots && raw.initialGamedatasSnapshots[0];
+    if (!snap) {
+      console.error(`FAIL: missing initialGamedatasSnapshots[0] in ${file}`);
+      process.exit(1);
+    }
+    const gd = snap.gamedatas || snap;
+    tracker.initFromGamedatas(gd, raw.cardCatalog || null);
+    if (snap.board) tracker.syncFromBoardSnapshot(snap.board);
+
+    const evaluateCurrentTurn = (label) => {
+      const stateInput = tracker.toAdvisorStateInput();
+      const stateJson = JSON.stringify(stateInput);
+
+      if (!warmedUp) {
+        wb.advise_instant(stateJson);
+        wb.advise_search(stateJson, 250);
+        warmedUp = true;
+      }
+
+      totalTurns += 1;
+      if (stateInput.final_flip_triggered) finalTurns += 1;
+
+      const t0 = performance.now();
+      const inst = JSON.parse(wb.advise_instant(stateJson));
+      const dtInst = performance.now() - t0;
+      instantMs.push(dtInst);
+
+      if (!inst.top_actions || inst.top_actions.length === 0) {
+        failures.push(`${label}: advise_instant returned 0 actions`);
+      } else {
+        const vInst = JSON.parse(
+          wb.verify_actions_legal(stateJson, JSON.stringify([inst.top_actions[0].action]))
+        );
+        if (vInst.all_legal) {
+          instantLegal += 1;
+        } else {
+          failures.push(`${label}: instant top action illegal (${vInst.illegal_reason})`);
+        }
+      }
+
+      const t1 = performance.now();
+      const srch = JSON.parse(wb.advise_search(stateJson, 300));
+      const dtSrch = performance.now() - t1;
+      searchMs.push(dtSrch);
+
+      if (!srch.candidates || srch.candidates.length === 0) {
+        failures.push(`${label}: advise_search returned 0 candidates`);
+      } else {
+        const vSrch = JSON.parse(
+          wb.verify_actions_legal(stateJson, JSON.stringify(srch.candidates[0].actions))
+        );
+        if (vSrch.all_legal) {
+          searchLegal += 1;
+        } else {
+          failures.push(
+            `${label}: search top sequence illegal (${vSrch.illegal_reason}) -> ${srch.candidates[0].summary}`
+          );
+        }
+      }
+    };
+
+    if (gd.gamestate && gd.gamestate.name === "playerPerformAction") {
+      evaluateCurrentTurn(`${path.basename(file)}:init`);
+    }
+
+    for (const ev of raw.events || []) {
+      if (ev.kind === "notif") {
+        tracker.applyNotif(ev.name, ev.args);
+      } else if (ev.kind === "log_entry") {
+        tracker.applyLogEntry(ev.log, ev.args);
+      } else if (ev.kind === "state") {
+        const isDecision = tracker.applyStateEvent(ev.stateName, ev.state, ev.board);
+        if (isDecision) {
+          evaluateCurrentTurn(`${path.basename(file)}:seq=${ev.seq}:${ev.stateName}`);
+        }
+      }
+    }
+  }
+
+  instantMs.sort((a, b) => a - b);
+  searchMs.sort((a, b) => a - b);
+  const mean = (arr) => arr.reduce((s, x) => s + x, 0) / Math.max(1, arr.length);
+
+  const summary = {
+    total_turns: totalTurns,
+    final_market_turns: finalTurns,
+    instant_legal: `${instantLegal}/${totalTurns} (${((100 * instantLegal) / Math.max(1, totalTurns)).toFixed(1)}%)`,
+    search_legal: `${searchLegal}/${totalTurns} (${((100 * searchLegal) / Math.max(1, totalTurns)).toFixed(1)}%)`,
+    instant_ms: {
+      mean: Number(mean(instantMs).toFixed(2)),
+      p50: Number(quantile(instantMs, 0.5).toFixed(2)),
+      p95: Number(quantile(instantMs, 0.95).toFixed(2)),
+      max: Number((instantMs[instantMs.length - 1] || 0).toFixed(2)),
+    },
+    search_ms: {
+      mean: Number(mean(searchMs).toFixed(2)),
+      p50: Number(quantile(searchMs, 0.5).toFixed(2)),
+      p95: Number(quantile(searchMs, 0.95).toFixed(2)),
+      max: Number((searchMs[searchMs.length - 1] || 0).toFixed(2)),
+    },
+  };
+
+  console.log("E2E_SUMMARY:", JSON.stringify(summary, null, 2));
+
+  if (failures.length > 0) {
+    console.error(`FAIL: ${failures.length} legality/parse error(s):`);
+    for (const f of failures.slice(0, 20)) console.error("  -", f);
+    process.exit(1);
+  }
+  if (totalTurns === 0) {
+    console.error("FAIL: 0 turns evaluated (vacuous run)");
+    process.exit(1);
+  }
+  if (summary.instant_ms.max >= 20.0) {
+    console.error(`FAIL: advise_instant max ${summary.instant_ms.max} ms >= 20 ms budget`);
+    process.exit(1);
+  }
+  if (summary.search_ms.max >= 500.0) {
+    console.error(`FAIL: advise_search max ${summary.search_ms.max} ms >= 500 ms budget`);
+    process.exit(1);
+  }
+  console.log("E2E_PASS: 100% legal recommendations within latency budgets!");
+}
+
+main();

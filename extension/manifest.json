@@ -1,0 +1,43 @@
+{
+  "manifest_version": 3,
+  "name": "FlipToons BGA Advisor",
+  "version": "0.1.0",
+  "description": "Read-only Expectimax + Neural Network advisor for FlipToons on Board Game Arena (local SIMD128 WASM, zero server, zero clicks).",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "fliptoons-advisor@miles2542.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://boardgamearena.com/*/fliptoons*",
+        "https://*.boardgamearena.com/*/fliptoons*",
+        "https://boardgamearena.com/tutorial/tutorial/frame.html?*game=fliptoons*",
+        "https://*.boardgamearena.com/tutorial/tutorial/frame.html?*game=fliptoons*"
+      ],
+      "js": ["content_bridge.js"],
+      "css": ["overlay.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "state_tracker.js",
+        "page_hook.js",
+        "worker.js",
+        "wasm/fliptoons_wasm.js",
+        "wasm/fliptoons_wasm_bg.wasm"
+      ],
+      "matches": [
+        "https://boardgamearena.com/*",
+        "https://*.boardgamearena.com/*"
+      ]
+    }
+  ]
+}
