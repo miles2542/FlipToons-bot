@@ -13,33 +13,68 @@ TEXT_EXTS = {".js", ".mjs", ".cjs", ".ts", ".json", ".html", ".css"}
 
 FORBIDDEN_PATTERNS = [
     ("BGA action caller (bgaPerformAction)", re.compile(r"\bbgaPerformAction\b")),
+    ("BGA actions API (performAction)", re.compile(r"\.\s*performAction\s*\(")),
     ("BGA legacy AJAX caller (ajaxcall)", re.compile(r"\bajaxcall\b")),
+    ("Dojo XHR caller (dojo.xhr*)", re.compile(r"\bdojo\s*\.\s*xhr\w*\b")),
     ("BGA action endpoint (actPerformAction)", re.compile(r"\bactPerformAction\b")),
     ("BGA action endpoint (actConfirmActions)", re.compile(r"\bactConfirmActions\b")),
     ("BGA action endpoint (actUndoLast)", re.compile(r"\bactUndoLast\b")),
     ("BGA action endpoint (actRestartTurn)", re.compile(r"\bactRestartTurn\b")),
     ("BGA action endpoint (actPass)", re.compile(r"\bactPass\b")),
     ("XMLHttpRequest usage", re.compile(r"\bXMLHttpRequest\b")),
+    ("WebSocket usage", re.compile(r"\bWebSocket\b")),
     ("navigator.sendBeacon usage", re.compile(r"\bsendBeacon\s*\(")),
     ("HTTP POST/PUT/DELETE method", re.compile(r"""method\s*:\s*["'`](POST|PUT|DELETE|PATCH)["'`]""", re.IGNORECASE)),
-    ("External HTTP fetch", re.compile(r"""\bfetch\s*\(\s*["'`]https?://""", re.IGNORECASE)),
+    ("External or relative HTTP fetch", re.compile(r"""\bfetch\s*\(\s*["'`](https?://|/)""", re.IGNORECASE)),
     ("Synthetic .click() call", re.compile(r"\.\s*click\s*\(")),
-    ("Synthetic form .submit() call", re.compile(r"\.\s*submit\s*\(")),
-    (
-        "Synthetic MouseEvent/PointerEvent/KeyboardEvent dispatch",
-        re.compile(r"\bdispatchEvent\s*\(\s*new\s+(MouseEvent|PointerEvent|KeyboardEvent|Event)\b"),
-    ),
+    ("Synthetic form .submit()/.requestSubmit() call", re.compile(r"\.\s*(requestSubmit|submit)\s*\(")),
+    ("Synthetic dispatchEvent() call", re.compile(r"\bdispatchEvent\s*\(")),
     ("SharedArrayBuffer usage (forbidden without COOP/COEP)", re.compile(r"\bSharedArrayBuffer\b")),
 ]
 
+# Dynamic fetch(...) is forbidden everywhere except extension-local WASM loading in worker.js / wasm glue.
+DYNAMIC_FETCH_RX = re.compile(r"\bfetch\s*\(")
+ALLOWED_LOCAL_FETCH_RELS = {Path("worker.js"), Path("wasm/fliptoons_wasm.js")}
 
-def strip_js_comments(line: str) -> str:
-    # Strip single-line // comments (excluding URLs like https://) so explanatory comments don't false-positive.
-    idx = line.find("//")
-    if idx >= 0:
-        if idx == 0 or line[idx - 1] != ":":
-            return line[:idx]
-    return line
+
+def strip_js_comments_source(text: str) -> str:
+    # Lexes JS string/template literals so // or /* inside strings cannot mask trailing code.
+    out = []
+    i = 0
+    n = len(text)
+    in_str = None
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+            out.append(ch)
+            i += 1
+        elif ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i = min(n, i + 2)
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def audit_extension(ext_dir: Path, check_manifest_and_budget: bool = True) -> int:
@@ -70,11 +105,15 @@ def audit_extension(ext_dir: Path, check_manifest_and_budget: bool = True) -> in
                 violations.append(f"{rel}: failed to read UTF-8 ({exc})")
                 continue
 
-            for lineno, raw_line in enumerate(text.splitlines(), start=1):
-                line = strip_js_comments(raw_line) if ext in {".js", ".mjs", ".cjs", ".ts"} else raw_line
+            cleaned_text = strip_js_comments_source(text) if ext in {".js", ".mjs", ".cjs", ".ts"} else text
+            raw_lines = text.splitlines()
+            for lineno, line in enumerate(cleaned_text.splitlines(), start=1):
+                raw_line = raw_lines[lineno - 1] if lineno - 1 < len(raw_lines) else line
                 for label, rx in FORBIDDEN_PATTERNS:
                     if rx.search(line):
                         violations.append(f"{rel}:{lineno}: {label} -> {raw_line.strip()}")
+                if rel not in ALLOWED_LOCAL_FETCH_RELS and DYNAMIC_FETCH_RX.search(line):
+                    violations.append(f"{rel}:{lineno}: Disallowed fetch() outside WASM loader -> {raw_line.strip()}")
 
     if scanned_files == 0:
         print(f"FAIL: no source files scanned under {ext_dir}", file=sys.stderr)

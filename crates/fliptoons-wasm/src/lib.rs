@@ -280,6 +280,7 @@ fn build_game_state(input: &AdvisorStateInput, registry: &CardRegistry) -> Resul
         p.spendable_fame = pin.spendable_fame;
         p.actions_remaining = pin.actions_remaining;
         p.total_actions = pin.total_actions;
+        p.actions_performed = pin.total_actions.saturating_sub(pin.actions_remaining);
         p.acted_this_market = pin.acted_this_market;
 
         for &ta in &pin.deck {
@@ -340,10 +341,16 @@ fn build_game_state(input: &AdvisorStateInput, registry: &CardRegistry) -> Resul
                 card: CardInstance::new(cid, alloc_id(None)),
             }
         }
-        "alligator_dismiss" | "alligatordismiss" => SubPhase::AlligatorDismiss {
-            seat: ap,
-            target_slot: input.alligator_target_slot.unwrap_or(0),
-        },
+        "alligator_dismiss" | "alligatordismiss" => {
+            let target_slot = input.alligator_target_slot.unwrap_or(0);
+            if (target_slot as usize) >= fliptoons_core::grid::NUM_GRID_SLOTS {
+                return Err(format!(
+                    "alligator_target_slot {target_slot} out of range (expected 0..{})",
+                    fliptoons_core::grid::NUM_GRID_SLOTS
+                ));
+            }
+            SubPhase::AlligatorDismiss { seat: ap, target_slot }
+        }
         _ => SubPhase::MarketAction,
     };
 
@@ -748,6 +755,9 @@ pub fn verify_actions_legal(state_json: &str, actions_json: &str) -> Result<Stri
                 }
                 "raccoon_hire" => {
                     let owner = a.target_seat.ok_or("missing target_seat")?;
+                    if (owner as usize) >= (state.num_players as usize) {
+                        return Err(format!("target_seat {owner} out of range"));
+                    }
                     let ta = a.type_arg.ok_or("missing type_arg")?;
                     let cid = CardId::from_type_arg(ta).ok_or("bad type_arg")?;
                     let idx = state.players[owner as usize]
@@ -792,4 +802,76 @@ pub fn verify_actions_legal(state_json: &str, actions_json: &str) -> Result<Stri
     .map_err(|e| JsValue::from_str(&e))?;
 
     serde_json::to_string(&resp).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_player() -> PlayerInput {
+        PlayerInput {
+            fame: 10,
+            spendable_fame: 10,
+            actions_remaining: 2,
+            total_actions: 2,
+            acted_this_market: false,
+            deck: vec![101, 102, 102, 103, 104, 105],
+            dismissed: vec![],
+            grid: vec![],
+        }
+    }
+
+    #[test]
+    fn build_game_state_rejects_out_of_bounds_alligator_slot() {
+        let reg = CardRegistry::new();
+        let inp = AdvisorStateInput {
+            season: "s1".to_string(),
+            round: 2,
+            phase: "market".to_string(),
+            subphase: "alligator_dismiss".to_string(),
+            active_player: 0,
+            first_player: 0,
+            critics_choice: None,
+            final_flip_triggered: false,
+            market: vec![None, None, None, None, None],
+            toon_deck: vec![],
+            players: vec![minimal_player(), minimal_player()],
+            horse_slot: None,
+            horse_discard_mask: None,
+            pig_card_type_arg: None,
+            alligator_target_slot: Some(99),
+            seed: 42,
+        };
+        let err = build_game_state(&inp, &reg).unwrap_err();
+        assert!(err.contains("alligator_target_slot"));
+    }
+
+    #[test]
+    fn build_game_state_sets_actions_performed_and_handles_peacock_and_4p() {
+        let reg = CardRegistry::new();
+        let mut p0 = minimal_player();
+        p0.total_actions = 3;
+        p0.actions_remaining = 1;
+        let inp = AdvisorStateInput {
+            season: "s2".to_string(),
+            round: 3,
+            phase: "market".to_string(),
+            subphase: "market_action".to_string(),
+            active_player: 0,
+            first_player: 2,
+            critics_choice: Some(1),
+            final_flip_triggered: false,
+            market: vec![None, None, None, None, None],
+            toon_deck: vec![],
+            players: vec![p0, minimal_player(), minimal_player(), minimal_player()],
+            horse_slot: None,
+            horse_discard_mask: None,
+            pig_card_type_arg: None,
+            alligator_target_slot: None,
+            seed: 99,
+        };
+        let st = build_game_state(&inp, &reg).expect("valid 4P state");
+        assert_eq!(st.players[0].actions_performed, 2);
+        assert_eq!(st.num_players, 4);
+    }
 }

@@ -65,10 +65,44 @@
     return Number.isInteger(slot) && slot >= -6 && slot <= 5 ? slot : null;
   }
 
-  function mapStateNameToPhaseSubphase(stateName) {
+  function mapStateToPhaseSubphase(stateName, stateObj, inAfterFlip) {
+    // Real BGA tables dispatch all player decisions under playerPerformAction / playerTurn
+    // with the concrete subphase encoded in stateObj.args.action.{type,source,actionArgs}.
+    if (stateName === "playerPerformAction" || stateName === "playerTurn") {
+      const act = stateObj && stateObj.args && stateObj.args.action;
+      if (act && typeof act === "object") {
+        const atype = String(act.type || "");
+        const src = String(act.source || (stateObj.args && stateObj.args.source) || "").toUpperCase();
+        if (atype === "CrowAction" || src === "CROW") {
+          return { phase: inAfterFlip ? "after_flip" : "market", subphase: "crow_hire" };
+        }
+        if (atype === "DismissAction") {
+          if (src === "SKUNK") return { phase: "after_flip", subphase: "skunk_dismiss" };
+          if (src === "BUTTERFLY") return { phase: "market", subphase: "butterfly_dismiss" };
+          if (src === "ALLIGATOR") {
+            let alligatorTargetSlot = null;
+            const cards = act.actionArgs && Array.isArray(act.actionArgs.toonCards) ? act.actionArgs.toonCards : [];
+            if (cards.length > 0) {
+              const bgaSlot = parseDisplaySlot(cards[0].location);
+              if (bgaSlot !== null) alligatorTargetSlot = bgaSlot + 6;
+            }
+            return { phase: "market", subphase: "alligator_dismiss", alligatorTargetSlot };
+          }
+          return { phase: "market", subphase: "panther_dismiss" };
+        }
+        if (atype === "RaccoonAction" || src === "RACCOON") {
+          return { phase: "market", subphase: "raccoon_hire" };
+        }
+        if (atype === "HorseAction" || src === "HORSE") {
+          return { phase: "market", subphase: "horse_market_cycle" };
+        }
+        if (atype === "PigAction" || src === "PIG") {
+          return { phase: "market", subphase: "pig_placement" };
+        }
+      }
+      return { phase: "market", subphase: "market_action" };
+    }
     switch (stateName) {
-      case "playerPerformAction":
-        return { phase: "market", subphase: "market_action" };
       case "playerCrowHire":
         return { phase: "market", subphase: "crow_hire" };
       case "playerAfterFlipCrowHire":
@@ -116,6 +150,8 @@
       this.cardMetaById = new Map();
       this.lastStateName = null;
       this.marketTurnSeat = null;
+      this.inAfterFlip = false;
+      this.alligatorTargetSlot = null;
       this.seed = 42;
     }
 
@@ -161,9 +197,19 @@
         this.season = "s1";
       }
 
-      const order = Array.isArray(gd.playerorder)
+      const gdPlayers = gd.players && typeof gd.players === "object" ? gd.players : {};
+      const playerEntries = Object.entries(gdPlayers);
+      const hasPlayerNo =
+        playerEntries.length > 0 &&
+        playerEntries.every(([, p]) => p && numOrNull(p.playerNo) !== null);
+      // BGA's gamedatas.playerorder is rotated per viewer; playerNo defines canonical clockwise order.
+      const order = hasPlayerNo
+        ? playerEntries
+            .sort((a, b) => numOrNull(a[1].playerNo) - numOrNull(b[1].playerNo))
+            .map(([pid]) => String(pid))
+        : Array.isArray(gd.playerorder)
         ? gd.playerorder.map((x) => String(x))
-        : Object.keys(gd.players || {});
+        : Object.keys(gdPlayers);
       this.playerOrder = order;
       this.pidToSeat.clear();
       this.playerNames = [];
@@ -212,10 +258,17 @@
           }
         }
         if (Array.isArray(pdata.dismiss)) {
+          const starterSet = new Set(starters);
           for (const c of pdata.dismiss) {
             const ref = this.rememberCard(c);
             if (ref) {
               pObj.dismissed.push({ type_arg: ref.type_arg, id: ref.id });
+              // Subtract dismissed starters on mid-game join so they aren't ghost-counted in deck.
+              if (starterSet.has(ref.type_arg)) {
+                const cur = pObj.ownedCounts.get(ref.type_arg) || 0;
+                if (cur > 1) pObj.ownedCounts.set(ref.type_arg, cur - 1);
+                else pObj.ownedCounts.delete(ref.type_arg);
+              }
             }
           }
         }
@@ -243,7 +296,16 @@
       }
 
       if (gd.gamestate) {
-        this.applyStateEvent(gd.gamestate.name, gd.gamestate, null);
+        const isDec = this.applyStateEvent(gd.gamestate.name, gd.gamestate, null);
+        // On mid-Market page refresh, players strictly clockwise between firstPlayer and activePlayer already acted.
+        if (isDec && this.phase === "market" && this.players.length > 0 && this.activePlayer !== this.firstPlayer) {
+          const n = this.players.length;
+          let s = this.firstPlayer;
+          while (s !== this.activePlayer) {
+            this.players[s].acted_this_market = true;
+            s = (s + 1) % n;
+          }
+        }
       }
     }
 
@@ -287,6 +349,7 @@
           break;
         }
         case "fameChecked": {
+          this.inAfterFlip = true;
           const pid = args.playerId !== undefined ? String(args.playerId) : null;
           if (pid && this.pidToSeat.has(pid)) {
             const seat = this.pidToSeat.get(pid);
@@ -428,6 +491,21 @@
                   }
                 }
               }
+              if (String(args.source || "").toUpperCase() === "MARKET ACTION") {
+                const cost = numOrNull(args.iconFame);
+                if (isUndo) {
+                  if (cost !== null) this.players[seat].spendable_fame += cost;
+                  this.players[seat].actions_remaining = Math.min(
+                    this.players[seat].total_actions || 2,
+                    this.players[seat].actions_remaining + 1
+                  );
+                } else {
+                  if (cost !== null) {
+                    this.players[seat].spendable_fame = Math.max(0, this.players[seat].spendable_fame - cost);
+                  }
+                  this.players[seat].actions_remaining = Math.max(0, this.players[seat].actions_remaining - 1);
+                }
+              }
               if (numOrNull(args.deckSize) !== null) {
                 this.players[seat].deckCount = numOrNull(args.deckSize);
               }
@@ -462,6 +540,16 @@
                 p.grid = p.grid.filter((g) => g.id !== ref.id);
                 p.dismissed.push({ type_arg: ref.type_arg, id: ref.id });
                 this.incOwned(seat, ref.type_arg, -1);
+              }
+              if (String(args.source || "").toUpperCase() === "MARKET ACTION") {
+                const cost = numOrNull(args.iconFame);
+                if (isUndo) {
+                  if (cost !== null) p.spendable_fame += cost;
+                  p.actions_remaining = Math.min(p.total_actions || 2, p.actions_remaining + 1);
+                } else {
+                  if (cost !== null) p.spendable_fame = Math.max(0, p.spendable_fame - cost);
+                  p.actions_remaining = Math.max(0, p.actions_remaining - 1);
+                }
               }
             }
           }
@@ -499,6 +587,10 @@
               this.market[slot] = { type_arg: ref.type_arg, id: ref.id };
             }
           }
+          break;
+        }
+        case "marketDeckShuffled": {
+          this.marketDiscard = [];
           break;
         }
         case "cardsCollected": {
@@ -591,22 +683,33 @@
       if (stateName === "roundStart") {
         this.round += 1;
         this.marketTurnSeat = null;
+        this.inAfterFlip = false;
         for (const p of this.players) {
           p.acted_this_market = false;
         }
+      } else if (stateName === "flip" || stateName === "afterFlipStart") {
+        this.inAfterFlip = true;
+      } else if (stateName === "marketStart") {
+        this.inAfterFlip = false;
       } else if (stateName === "gameEnd") {
         this.finalFlipTriggered = false;
+        this.inAfterFlip = false;
       }
 
       if (board) {
         this.syncFromBoardSnapshot(board);
       }
 
-      const mapped = mapStateNameToPhaseSubphase(stateName);
+      const mapped = mapStateToPhaseSubphase(stateName, stateObj, this.inAfterFlip);
       if (!mapped) return false;
 
+      if (mapped.phase === "market" && mapped.subphase === "market_action") {
+        this.inAfterFlip = false;
+      }
       this.phase = mapped.phase;
       this.subphase = mapped.subphase;
+      this.alligatorTargetSlot =
+        mapped.alligatorTargetSlot !== undefined ? mapped.alligatorTargetSlot : null;
 
       const activePid = stateObj && stateObj.active_player !== undefined && stateObj.active_player !== null
         ? String(stateObj.active_player)
@@ -686,8 +789,12 @@
       return out;
     }
 
+    isDecisionState(stateName, stateObj) {
+      return mapStateToPhaseSubphase(stateName, stateObj, this.inAfterFlip) !== null;
+    }
+
     toAdvisorStateInput() {
-      return {
+      const out = {
         season: this.season,
         round: this.round,
         phase: this.phase,
@@ -716,6 +823,10 @@
         })),
         seed: this.seed,
       };
+      if (this.alligatorTargetSlot !== null) {
+        out.alligator_target_slot = this.alligatorTargetSlot;
+      }
+      return out;
     }
   }
 

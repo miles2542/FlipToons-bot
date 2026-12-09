@@ -3,22 +3,30 @@
 // Dedicated single-threaded SIMD128 WASM Web Worker (no SharedArrayBuffer required).
 let wasmReady = false;
 let initInfo = null;
+let initPromise = null;
 let latestReqId = 0;
 
 async function ensureInit(glueUrl, wasmUrl) {
   if (wasmReady) return initInfo;
-  if (typeof wasm_bindgen === "undefined") {
-    importScripts(glueUrl);
-  }
-  const resp = await fetch(wasmUrl);
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch WASM (${resp.status})`);
-  }
-  const bytes = await resp.arrayBuffer();
-  wasm_bindgen.initSync({ module: bytes });
-  initInfo = JSON.parse(wasm_bindgen.init());
-  wasmReady = true;
-  return initInfo;
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    if (typeof wasm_bindgen === "undefined") {
+      importScripts(glueUrl);
+    }
+    const resp = await fetch(wasmUrl);
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch WASM (${resp.status})`);
+    }
+    const bytes = await resp.arrayBuffer();
+    wasm_bindgen.initSync({ module: bytes });
+    initInfo = JSON.parse(wasm_bindgen.init());
+    wasmReady = true;
+    return initInfo;
+  })().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
+  return initPromise;
 }
 
 self.onmessage = async function (ev) {
@@ -34,6 +42,7 @@ self.onmessage = async function (ev) {
       const reqId = Number(msg.reqId || 0);
       latestReqId = reqId;
       await ensureInit(msg.glueUrl, msg.wasmUrl);
+      if (reqId !== latestReqId) return;
 
       const stateJson = typeof msg.stateJson === "string" ? msg.stateJson : JSON.stringify(msg.state);
       const budgetMs = Number.isFinite(msg.budgetMs) ? msg.budgetMs : 350;

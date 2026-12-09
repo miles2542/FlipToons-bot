@@ -215,7 +215,84 @@ function main() {
     console.error(`FAIL: advise_search max ${summary.search_ms.max} ms >= 500 ms budget`);
     process.exit(1);
   }
+  runTrackerUnitRegressions(wb);
   console.log("E2E_PASS: 100% legal recommendations within latency budgets!");
+}
+
+function runTrackerUnitRegressions(wb) {
+  const assert = (cond, msg) => {
+    if (!cond) throw new Error(`Tracker regression failed: ${msg}`);
+  };
+
+  // 1. Canonical 3P clockwise seat ordering via playerNo (overriding viewer-rotated playerorder)
+  //    + mid-game refresh (dismissed starter subtracted, acted_this_market inferred).
+  const t1 = new FlipToonsStateTracker();
+  t1.initFromGamedatas({
+    baseGame: "fliptoons2",
+    playerorder: [300, 100, 200],
+    players: {
+      100: { playerNo: "1", name: "Alice", firstPlayer: "1", scoreAux: "10", deck: "3", display: [], dismiss: [{ id: 901, typeArg: 102 }] },
+      200: { playerNo: "2", name: "Bob", firstPlayer: "0", scoreAux: "8", deck: "3", display: [], dismiss: [] },
+      300: { playerNo: "3", name: "Cara", firstPlayer: "0", scoreAux: "9", deck: "3", display: [], dismiss: [] },
+    },
+    display: [{ id: 10, typeArg: 114, locationArg: 0 }],
+    discard: [{ id: 11, typeArg: 120 }],
+    gamestate: {
+      name: "playerPerformAction",
+      active_player: 300,
+      args: { iconFame: 9, performedActions: 1, totalActions: 2, action: { type: "MarketAction", source: "" } },
+    },
+  });
+  const s1 = t1.toAdvisorStateInput();
+  assert(t1.playerOrder.join(",") === "100,200,300", `expected playerNo order 100,200,300 got ${t1.playerOrder}`);
+  assert(s1.active_player === 2 && s1.first_player === 0, "expected active=2, first=0");
+  assert(s1.players[0].acted_this_market === true && s1.players[1].acted_this_market === true && s1.players[2].acted_this_market === false, "expected mid-Market acted_this_market=[true,true,false]");
+  assert(s1.players[0].deck.filter((x) => x === 102).length === 1, "expected dismissed starter Mosquito subtracted from P0 deck");
+
+  // 2. marketDeckShuffled clears marketDiscard and restores unseen toon deck count.
+  const beforeShuffle = s1.toon_deck.length;
+  t1.applyNotif("marketDeckShuffled", {});
+  assert(t1.toAdvisorStateInput().toon_deck.length === beforeShuffle + 1, "expected marketDeckShuffled to clear marketDiscard");
+
+  // 3. Real BGA playerPerformAction subphases (Panther DismissAction, CrowAction, Alligator DismissAction) + isUndo rollback.
+  t1.applyNotif("toonCardHired", { playerId: 300, source: "MARKET ACTION", iconFame: 3, isUndo: false, toonCard: { id: 10, typeArg: 114 } });
+  assert(t1.players[2].spendable_fame === 6 && t1.players[2].actions_remaining === 1, "expected fame=6 and actions=1 after Market hire");
+  assert(
+    t1.applyStateEvent("playerPerformAction", {
+      active_player: 300,
+      args: { action: { type: "DismissAction", source: "PANTHER", actionArgs: { toonCards: [] } } },
+    }),
+    "expected Panther DismissAction to be a decision state"
+  );
+  assert(t1.toAdvisorStateInput().subphase === "panther_dismiss", "expected subphase=panther_dismiss");
+
+  t1.applyNotif("toonCardHired", { playerId: 300, source: "MARKET ACTION", iconFame: 3, isUndo: true, toonCard: { id: 10, typeArg: 114, location: "display", locationArg: 0 } });
+  assert(t1.players[2].spendable_fame === 9 && t1.players[2].actions_remaining === 2, "expected isUndo to restore fame=9 and actions=2");
+
+  // 4. CrowAction in Market vs AfterFlip + negative slot (-3) + Firefly +2 + Alligator target slot.
+  t1.applyStateEvent("playerPerformAction", { active_player: 300, args: { action: { type: "CrowAction", source: "CROW" } } });
+  assert(t1.toAdvisorStateInput().phase === "market" && t1.toAdvisorStateInput().subphase === "crow_hire", "expected market/crow_hire");
+  t1.applyStateEvent("afterFlipStart", {});
+  t1.applyStateEvent("playerPerformAction", { active_player: 300, args: { action: { type: "CrowAction", source: "CROW" } } });
+  assert(t1.toAdvisorStateInput().phase === "after_flip" && t1.toAdvisorStateInput().subphase === "crow_hire", "expected after_flip/crow_hire");
+  t1.applyStateEvent("playerPerformAction", {
+    active_player: 300,
+    args: { action: { type: "DismissAction", source: "ALLIGATOR", actionArgs: { toonCards: [{ location: "display-300--3" }] } } },
+  });
+  const sAlli = t1.toAdvisorStateInput();
+  assert(sAlli.subphase === "alligator_dismiss" && sAlli.alligator_target_slot === 3, `expected alligator_target_slot=3 got ${sAlli.alligator_target_slot}`);
+  t1.applyLogEntry("Firefly", { iconToonCard1: "FIREFLY", playerId: 300, iconFame2: 2 });
+  assert(t1.players[2].spendable_fame === 11, "expected Firefly +2");
+
+  // 5. Verify WASM rejects out-of-bounds alligator_target_slot cleanly without panic.
+  let threw = false;
+  try {
+    wb.advise_instant(JSON.stringify({ ...sAlli, alligator_target_slot: 99 }));
+  } catch (_) {
+    threw = true;
+  }
+  assert(threw, "expected WASM advise_instant to return error on out-of-bounds alligator_target_slot");
+  console.log("TRACKER_REGRESSIONS_PASS: 5/5 passed");
 }
 
 main();

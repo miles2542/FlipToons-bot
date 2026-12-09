@@ -636,14 +636,59 @@ fn enumerate_prefix_candidates(
             continue;
         }
 
+        // Branch A canonical deduplication: keep minimum-cost (and lowest auto-dismiss priority)
+        // legal grid copy per card_id, matching rl::resolve_grid_target.
+        let mut legal_actions = cur.legal_actions(registry, false);
+        legal_actions.sort_by_key(|&act| match act {
+            Action::DismissGridCard { slot_idx, depth } => {
+                let grid = &cur.players[hero as usize].grid;
+                let cost = grid.dismiss_cost(registry, slot_idx, depth).unwrap_or(i16::MAX);
+                let auto_prio = grid.stacks[slot_idx]
+                    .get(depth)
+                    .map(|gc| {
+                        let def = registry.get(gc.card);
+                        if matches!(
+                            def.after_market,
+                            crate::card::AfterMarketKind::DismissSelfIfLowerRow
+                        ) && crate::grid::is_lower_row(slot_idx)
+                        {
+                            1u8
+                        } else {
+                            0u8
+                        }
+                    })
+                    .unwrap_or(0);
+                (0u8, cost, auto_prio, slot_idx, depth)
+            }
+            Action::TargetGridCard(Some((slot_idx, depth))) => {
+                let grid = &cur.players[hero as usize].grid;
+                let auto_prio = grid.stacks[slot_idx]
+                    .get(depth)
+                    .map(|gc| {
+                        let def = registry.get(gc.card);
+                        if matches!(
+                            def.after_market,
+                            crate::card::AfterMarketKind::DismissSelfIfLowerRow
+                        ) && crate::grid::is_lower_row(slot_idx)
+                        {
+                            1u8
+                        } else {
+                            0u8
+                        }
+                    })
+                    .unwrap_or(0);
+                (0u8, 0i16, auto_prio, slot_idx, depth)
+            }
+            _ => (1u8, 0i16, 0u8, 0usize, 0usize),
+        });
+
         let mut seen_raccoon_types: HashSet<(u8, u8)> = HashSet::new();
         let mut seen_grid_card_ids: HashSet<u8> = HashSet::new();
 
-        for action in cur.legal_actions(registry, false) {
+        for action in legal_actions {
             if candidates.len() >= max_candidates {
                 break;
             }
-            // Branch A canonical deduplication: deduplicate identical card_ids on grid targets.
             match action {
                 Action::DismissGridCard { slot_idx, depth } => {
                     if let Some(gc) = cur.players[hero as usize].grid.stacks[slot_idx].get(depth) {
@@ -733,8 +778,42 @@ fn score_prefix_priors(
                 legal_softmax(&logits, &mask)
             };
 
-            // Map engine action to canonical index for prior lookup.
-            if let Some(cid) = crate::rl::encode_canonical_action(&cur, act) {
+            // Map engine action to canonical index for prior lookup (handling 2-step RaccoonHire).
+            if let (SubPhase::RaccoonHire { .. }, Action::RaccoonChoose(Some((owner, _)))) =
+                (cur.subphase, act)
+            {
+                if crate::rl::effective_raccoon_pile(&cur, None).is_none() {
+                    let n_p = cur.num_players as usize;
+                    let rel = ((owner as usize) + n_p - (cur.active_player as usize)) % n_p;
+                    let p_pile = probs[crate::rl::ACT_RACCOON_PILE_START + rel].max(eps);
+                    let mut xs2 = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                    let mut xg2 = [0.0f32; F_GLOBAL];
+                    let mut sm2 = [false; MAX_PLAYERS];
+                    encode_observation_with_raccoon(
+                        &cur,
+                        registry,
+                        Some(owner),
+                        &mut xs2,
+                        &mut xg2,
+                        &mut sm2,
+                    );
+                    let sub2 = rl_subphase_of(&cur, Some(owner));
+                    let mut logits2 = [0.0f32; NUM_ACTIONS];
+                    let mut vv2 = [0.0f32; MAX_PLAYERS];
+                    net.forward_one(&xs2, &xg2, &sm2, sub2, &mut logits2, &mut vv2);
+                    nn_evals += 1;
+                    let mut mask2 = [false; NUM_ACTIONS];
+                    fill_action_mask_with_raccoon(&cur, registry, Some(owner), &mut mask2);
+                    let probs2 = legal_softmax(&logits2, &mask2);
+                    if let Some(cid) = crate::rl::encode_canonical_action(&cur, act) {
+                        let p_card = probs2[cid].max(eps);
+                        log_p += (p_pile * p_card).max(eps).ln();
+                    }
+                } else if let Some(cid) = crate::rl::encode_canonical_action(&cur, act) {
+                    let p = probs[cid].max(eps);
+                    log_p += p.ln();
+                }
+            } else if let Some(cid) = crate::rl::encode_canonical_action(&cur, act) {
                 let p = probs[cid].max(eps);
                 log_p += p.ln();
             }
@@ -1888,5 +1967,140 @@ mod tests {
             assert_eq!(res.total_games, n_players as u64);
             assert!(res.total_rounds >= n_players as u64);
         }
+    }
+
+    #[test]
+    fn enumerate_prefix_prefers_ladybug_discounted_copy() {
+        let registry = CardRegistry::new();
+        let mut st = GameState::new(&registry, Season::Season2, 2, 10, 20);
+        st.phase = Phase::Market;
+        st.subphase = SubPhase::MarketAction;
+        st.active_player = 0;
+        st.players[0].spendable_fame = 6;
+        st.players[0].actions_remaining = 1;
+        st.players[0].grid.clear();
+        // Slot 0 (top-left, 5 Fame to dismiss): Mosquito
+        st.players[0].grid.stacks[MAIN_SLOT_START].push(GridCard::new(CardId::MOSQUITO, 101));
+        // Slot 4 (bottom-mid): Ladybug (discounts adjacent slots 1, 3, 5 to 3 Fame)
+        st.players[0].grid.stacks[MAIN_SLOT_START + 4].push(GridCard::new(CardId::LADYBUG, 102));
+        // Slot 5 (bottom-right, adjacent to Ladybug, 3 Fame to dismiss): Mosquito
+        st.players[0].grid.stacks[MAIN_SLOT_START + 5].push(GridCard::new(CardId::MOSQUITO, 103));
+        // Ensure >= 7 owned cards so manual dismiss is legal.
+        while st.players[0].total_owned_cards() < 7 {
+            st.players[0].deck.push_bottom(CardInstance::new(CardId::BEE, 200));
+        }
+
+        let cands = enumerate_prefix_candidates(&st, &registry, 32);
+        let mosq_dismiss = cands
+            .iter()
+            .find(|c| {
+                matches!(
+                    c.actions.first(),
+                    Some(Action::DismissGridCard { slot_idx, .. })
+                        if *slot_idx == MAIN_SLOT_START || *slot_idx == MAIN_SLOT_START + 5
+                )
+            })
+            .expect("should enumerate a Mosquito dismiss candidate");
+        assert_eq!(
+            mosq_dismiss.actions[0],
+            Action::DismissGridCard {
+                slot_idx: MAIN_SLOT_START + 5,
+                depth: 0
+            },
+            "must select Ladybug-discounted 3-Fame Mosquito copy over 5-Fame slot-0 copy"
+        );
+    }
+
+    #[test]
+    fn score_prefix_priors_handles_two_step_raccoon_hire() {
+        let registry = CardRegistry::new();
+        let net = PolicyValueNet::new_deterministic(7);
+        let mut st = GameState::new(&registry, Season::Season2, 2, 11, 22);
+        st.phase = Phase::Market;
+        st.subphase = SubPhase::RaccoonHire { seat: 0 };
+        st.active_player = 0;
+        st.players[0].dismissed.push(CardInstance::new(CardId::MOSQUITO, 501));
+        st.players[1].dismissed.push(CardInstance::new(CardId::PANTHER, 502));
+        assert!(crate::rl::effective_raccoon_pile(&st, None).is_none());
+
+        let mut cands = enumerate_prefix_candidates(&st, &registry, 16);
+        let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+        let mut xg = [0.0f32; F_GLOBAL];
+        let mut sm = [false; MAX_PLAYERS];
+        encode_observation_with_raccoon(&st, &registry, None, &mut xs, &mut xg, &mut sm);
+        let mut logits = [0.0f32; NUM_ACTIONS];
+        let mut vv = [0.0f32; MAX_PLAYERS];
+        net.forward_one(&xs, &xg, &sm, rl_subphase_of(&st, None), &mut logits, &mut vv);
+        let mut mask = [false; NUM_ACTIONS];
+        fill_action_mask_with_raccoon(&st, &registry, None, &mut mask);
+        let root_probs = legal_softmax(&logits, &mask);
+
+        let evals = score_prefix_priors(&st, &registry, &net, &mut cands, &root_probs);
+        assert!(evals > 0, "must evaluate Step-2 RaccoonCard head");
+        for c in &cands {
+            if matches!(c.actions.first(), Some(Action::RaccoonChoose(Some(_)))) {
+                assert!(
+                    c.log_prior > -10.0,
+                    "2-step Raccoon hire prior should not collapse to eps (got {})",
+                    c.log_prior
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn advise_search_edge_states_never_panic_and_return_legal() {
+        let registry = CardRegistry::new();
+        let net = PolicyValueNet::new_deterministic(19);
+        let cfg = SearchConfig {
+            instant_flip_rollouts: 16,
+            root_k: 4,
+            halving_schedule: [4, 4, 4],
+            leaf_final_flips: 8,
+            final_opp_pmf_flips: 64,
+            final_hero_pmf_flips: 64,
+            final_joint_flips: 32,
+            max_final_candidates: 16,
+            max_prefix_candidates: 24,
+            ..SearchConfig::fast_bench()
+        };
+
+        // 1. Empty market + 0 fame (single legal action: PassMarketTurn)
+        let mut s_empty = GameState::new(&registry, Season::Season2, 4, 1, 2);
+        s_empty.phase = Phase::Market;
+        s_empty.subphase = SubPhase::MarketAction;
+        s_empty.active_player = 2;
+        s_empty.market = [None; MARKET_SLOTS];
+        s_empty.players[2].spendable_fame = 0;
+        let adv = advise_search(&s_empty, &registry, &net, &cfg, 5, None);
+        assert_eq!(adv.mode, SearchMode::SingleLegalAction);
+        assert_eq!(adv.candidates[0].actions, vec![Action::PassMarketTurn]);
+
+        // 2. HorseMarketCycle, PantherDismiss, CrowHire, PigPlacement, 4P
+        let mut s_horse = GameState::new(&registry, Season::Season1, 4, 3, 4);
+        s_horse.phase = Phase::Market;
+        s_horse.subphase = SubPhase::HorseMarketCycle { seat: 1, market_slot: 0 };
+        s_horse.active_player = 1;
+        let adv_h = advise_search(&s_horse, &registry, &net, &cfg, 6, None);
+        assert!(!adv_h.candidates.is_empty());
+        assert!(s_horse.is_action_legal(&registry, adv_h.candidates[0].actions[0]).is_ok());
+
+        let mut s_panther = GameState::new(&registry, Season::Season2, 3, 5, 6);
+        s_panther.phase = Phase::Market;
+        s_panther.subphase = SubPhase::PantherDismiss { seat: 0 };
+        s_panther.active_player = 0;
+        s_panther.players[0].grid.stacks[MAIN_SLOT_START].push(GridCard::new(CardId::MOSQUITO, 701));
+        s_panther.players[0].grid.stacks[MAIN_SLOT_START + 1].push(GridCard::new(CardId::FIREFLY, 702));
+        let adv_p = advise_search(&s_panther, &registry, &net, &cfg, 7, None);
+        assert!(!adv_p.candidates.is_empty());
+        assert!(s_panther.is_action_legal(&registry, adv_p.candidates[0].actions[0]).is_ok());
+
+        let mut s_crow = GameState::new(&registry, Season::Season2, 3, 8, 9);
+        s_crow.phase = Phase::Market;
+        s_crow.subphase = SubPhase::CrowHire { seat: 2, during_after_flip: false };
+        s_crow.active_player = 2;
+        let adv_c = advise_search(&s_crow, &registry, &net, &cfg, 8, None);
+        assert!(!adv_c.candidates.is_empty());
+        assert!(s_crow.is_action_legal(&registry, adv_c.candidates[0].actions[0]).is_ok());
     }
 }

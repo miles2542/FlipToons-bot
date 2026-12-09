@@ -32,8 +32,14 @@
     const wasmUrl = runtimeApi.getURL("wasm/fliptoons_wasm_bg.wasm");
     const bootstrap = `importScripts(${JSON.stringify(workerUrl)});`;
     const blob = new Blob([bootstrap], { type: "application/javascript" });
-    const w = new Worker(URL.createObjectURL(blob));
+    const blobUrl = URL.createObjectURL(blob);
+    const w = new Worker(blobUrl);
+    URL.revokeObjectURL(blobUrl);
     w.onmessage = (ev) => handleWorkerMessage(ev.data || {});
+    w.onerror = () => {
+      const el = mountOverlay();
+      el.querySelector('[data-role="timing"]').textContent = "WORKER ERR";
+    };
     w.postMessage({ type: "init", glueUrl, wasmUrl });
     return { worker: w, glueUrl, wasmUrl };
   }
@@ -194,6 +200,14 @@
     await injectPageScript("state_tracker.js");
     await injectPageScript("page_hook.js");
   }
+
+  window.addEventListener("pagehide", () => {
+    if (worker) {
+      worker.terminate();
+      worker = null;
+      workerCtx = null;
+    }
+  });
 
   init().catch(() => {});
 })();

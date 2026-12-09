@@ -52,7 +52,8 @@
     if (!tracker) return;
     const state = tracker.toAdvisorStateInput();
     const myPid = g.player_id !== undefined && g.player_id !== null ? String(g.player_id) : null;
-    const mySeat = myPid && tracker.pidToSeat.has(myPid) ? tracker.pidToSeat.get(myPid) : null;
+    const mySeat =
+      !g.isSpectator && myPid && tracker.pidToSeat.has(myPid) ? tracker.pidToSeat.get(myPid) : null;
     window.postMessage(
       {
         source: MSG_SOURCE,
@@ -123,9 +124,9 @@
       };
     }
 
-    // If joined mid-turn during a decision state, emit immediately.
+    // If joined mid-turn during a decision state, emit immediately (initFromGamedatas already applied it).
     const initState = g.gamedatas?.gamestate?.name;
-    if (initState && tracker.applyStateEvent(initState, g.gamedatas.gamestate, readBoardSnapshot(g))) {
+    if (initState && tracker.isDecisionState(initState, g.gamedatas.gamestate)) {
       emitAdvisorState(g, initState);
     }
   }
