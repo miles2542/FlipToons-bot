@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BGA FlipToons Lossless Capture
 // @namespace    https://github.com/miles2542/fliptoons-bot
-// @version      0.2.0
+// @version      0.3.0
 // @description  Read-only lossless logger for Board Game Arena FlipToons (gameplay, spectator, replay, tutorial)
 // @author       miles2542
 // @match        https://boardgamearena.com/*/fliptoons*
@@ -42,16 +42,44 @@ capture:
   "use strict";
 
   const INDEX_KEY = "ft_capture_index_v1";
-  const TABLE_PREFIX = "ft_capture_table_v1_";
+  const LEGACY_TABLE_PREFIX = "ft_capture_table_v1_";
+  const META_PREFIX = "ft_capture_meta_v2_";
+  const CHUNK_PREFIX = "ft_capture_chunk_v2_";
   const SCHEMA_VERSION = 1;
+  const STORAGE_VERSION = 2;
+  const CHUNK_SIZE = 100;
   const CLONE_MAX_DEPTH = 12;
+  const SAVE_DEBOUNCE_MS = 3000;
+  const SAVE_MAX_WAIT_MS = 15000;
+  const HUD_THROTTLE_MS = 250;
+
+  // Static per-typeArg text fields already preserved in cardCatalog[typeArg].
+  const STATIC_CARD_TEXT_KEYS = new Set([
+    "fullDescription",
+    "ability",
+    "specialAbility",
+    "abilityBlocks",
+  ]);
 
   const pageWin = unsafeWindow;
   let activeRecord = null;
+  let metaDirty = false;
+  let dirtyEventFrom = 0;
+  let lastSavedChunkCount = 0;
   let saveTimer = null;
-  let dirty = false;
+  let maxWaitTimer = null;
+  let idleHandle = null;
+  let isPersisting = false;
+  let pendingPersist = false;
   let hudEl = null;
+  let hudStatusEl = null;
+  let hudTimer = null;
+  let cachedStoredCount = 0;
+  let cachedMarketPrices = null;
+  let cachedMoveNbrEl = null;
   let finalFlipActive = false;
+  let formatDepth = 0;
+
   // BGA notif_cardStacked overwrites stock cards with compressed objects lacking type/typeArg/rank/cardCount.
   const cardMetaById = new Map();
 
@@ -68,36 +96,12 @@ capture:
     return Boolean(GM_getValue("capture.showHud", true));
   }
 
-  function safeClone(value, maxDepth = CLONE_MAX_DEPTH) {
-    const seen = new WeakSet();
-    function walk(v, depth) {
-      if (v === null || v === undefined) return v;
-      const t = typeof v;
-      if (t === "string" || t === "number" || t === "boolean") return v;
-      if (t !== "object") return undefined;
-      if (depth > maxDepth) return "[MaxDepth]";
-      if (v instanceof Node || (pageWin.Node && v instanceof pageWin.Node)) {
-        return `[Node:${v.nodeName}#${v.id || ""}]`;
-      }
-      if (seen.has(v)) return "[Circular]";
-      seen.add(v);
-      if (Array.isArray(v)) {
-        return v.map((item) => walk(item, depth + 1));
-      }
-      const out = {};
-      for (const k of Object.keys(v)) {
-        try {
-          const next = v[k];
-          if (typeof next === "function") continue;
-          const cloned = walk(next, depth + 1);
-          if (cloned !== undefined) out[k] = cloned;
-        } catch (err) {
-          out[k] = `[Err:${err?.message || "unreadable"}]`;
-        }
-      }
-      return out;
-    }
-    return walk(value, 0);
+  function chunkKey(tableId, idx) {
+    return `${CHUNK_PREFIX}${tableId}_${idx}`;
+  }
+
+  function isDomNodeLike(v) {
+    return typeof v.nodeType === "number" && typeof v.nodeName === "string";
   }
 
   function rememberCardMeta(c) {
@@ -110,23 +114,6 @@ capture:
       rank: c.rank ?? null,
       cardCount: c.cardCount ?? null,
     });
-  }
-
-  function compactCard(c) {
-    if (!c || typeof c !== "object") return null;
-    rememberCardMeta(c);
-    const cached = c.id !== undefined && c.id !== null ? cardMetaById.get(String(c.id)) : null;
-    return {
-      id: c.id ?? null,
-      type: c.type ?? cached?.type ?? null,
-      typeArg: c.typeArg ?? cached?.typeArg ?? null,
-      name: c.name ?? cached?.name ?? null,
-      rank: c.rank ?? cached?.rank ?? null,
-      cardCount: c.cardCount ?? cached?.cardCount ?? null,
-      location: c.location ?? null,
-      locationArg: c.locationArg ?? null,
-      flipped: Boolean(c.flipped),
-    };
   }
 
   function registerCatalogCard(record, c) {
@@ -146,26 +133,83 @@ capture:
         ability: c.ability ?? null,
         fullDescription: c.fullDescription ?? null,
       },
-      CLONE_MAX_DEPTH
+      CLONE_MAX_DEPTH,
+      null,
+      false
     );
+    metaDirty = true;
   }
 
-  function scanCardsForCatalog(record, obj, depth = 0) {
-    if (!obj || typeof obj !== "object" || depth > 7) return;
-    if (Array.isArray(obj)) {
-      for (const item of obj) scanCardsForCatalog(record, item, depth + 1);
-      return;
-    }
-    if ("typeArg" in obj && "rank" in obj && "name" in obj) {
-      registerCatalogCard(record, obj);
-      return;
-    }
-    for (const k of Object.keys(obj)) {
-      const val = obj[k];
-      if (val && typeof val === "object") {
-        scanCardsForCatalog(record, val, depth + 1);
+  // Single-pass clone + fused card catalog extraction + static text dedup for already-cataloged cards.
+  function safeClone(value, maxDepth = CLONE_MAX_DEPTH, catalogRecord = null, dedupCatalogCards = false) {
+    if (value === null || value === undefined) return value;
+    const vt = typeof value;
+    if (vt === "string" || vt === "number" || vt === "boolean") return value;
+    if (vt !== "object") return undefined;
+
+    const seen = new WeakSet();
+    function walk(v, depth) {
+      if (v === null || v === undefined) return v;
+      const t = typeof v;
+      if (t === "string" || t === "number" || t === "boolean") return v;
+      if (t !== "object") return undefined;
+      if (depth > maxDepth) return "[MaxDepth]";
+      if (isDomNodeLike(v)) {
+        return `[Node:${v.nodeName}#${v.id || ""}]`;
       }
+      if (seen.has(v)) return "[Circular]";
+      seen.add(v);
+
+      if (Array.isArray(v)) {
+        const arr = new Array(v.length);
+        for (let i = 0; i < v.length; i++) {
+          arr[i] = walk(v[i], depth + 1);
+        }
+        return arr;
+      }
+
+      let isCatalogedCard = false;
+      if (catalogRecord && "typeArg" in v && "rank" in v && "name" in v) {
+        registerCatalogCard(catalogRecord, v);
+        if (dedupCatalogCards && v.typeArg !== undefined && v.typeArg !== null) {
+          isCatalogedCard = Boolean(catalogRecord.cardCatalog[String(v.typeArg)]);
+        }
+      }
+
+      const out = {};
+      const keys = Object.keys(v);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (isCatalogedCard && STATIC_CARD_TEXT_KEYS.has(k)) continue;
+        try {
+          const next = v[k];
+          if (typeof next === "function") continue;
+          const cloned = walk(next, depth + 1);
+          if (cloned !== undefined) out[k] = cloned;
+        } catch (err) {
+          out[k] = `[Err:${err?.message || "unreadable"}]`;
+        }
+      }
+      return out;
     }
+    return walk(value, 0);
+  }
+
+  function compactCard(c) {
+    if (!c || typeof c !== "object") return null;
+    rememberCardMeta(c);
+    const cached = c.id !== undefined && c.id !== null ? cardMetaById.get(String(c.id)) : null;
+    return {
+      id: c.id ?? null,
+      type: c.type ?? cached?.type ?? null,
+      typeArg: c.typeArg ?? cached?.typeArg ?? null,
+      name: c.name ?? cached?.name ?? null,
+      rank: c.rank ?? cached?.rank ?? null,
+      cardCount: c.cardCount ?? cached?.cardCount ?? null,
+      location: c.location ?? null,
+      locationArg: c.locationArg ?? null,
+      flipped: Boolean(c.flipped),
+    };
   }
 
   function detectMode(g) {
@@ -176,10 +220,19 @@ capture:
   }
 
   function readMarketPrices() {
+    if (cachedMarketPrices && cachedMarketPrices.length > 0) {
+      return cachedMarketPrices.slice();
+    }
     const nodes = document.querySelectorAll("#fl-market-area-display-value-indicators .fl-icon[data-type='coin']");
-    return Array.from(nodes)
-      .map((el) => Number(el.textContent.trim()))
-      .filter((n) => Number.isFinite(n));
+    const prices = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const n = Number(nodes[i].textContent.trim());
+      if (Number.isFinite(n)) prices.push(n);
+    }
+    if (prices.length > 0) {
+      cachedMarketPrices = prices;
+    }
+    return prices.slice();
   }
 
   function readLiveMoveNbr(g) {
@@ -187,7 +240,10 @@ capture:
       const n = Number(g.last_move_id);
       if (Number.isFinite(n)) return n;
     }
-    const domText = document.querySelector("#move_nbr")?.textContent?.trim();
+    if (!cachedMoveNbrEl || !cachedMoveNbrEl.isConnected) {
+      cachedMoveNbrEl = document.querySelector("#move_nbr");
+    }
+    const domText = cachedMoveNbrEl?.textContent?.trim();
     if (domText) {
       const n = Number(domText);
       if (Number.isFinite(n)) return n;
@@ -206,19 +262,22 @@ capture:
 
     const players = {};
     const gdPlayers = g.gamedatas?.players || {};
-    for (const pid of Object.keys(gdPlayers)) {
+    const pids = Object.keys(gdPlayers);
+    for (let i = 0; i < pids.length; i++) {
+      const pid = pids[i];
+      const pInfo = gdPlayers[pid];
       const fameCtrl = g.playerArea?.fameCounters?.[pid]?.[0];
       const miscCards = g.playerArea?.miscCards?.[pid]?.getCards
         ? g.playerArea.miscCards[pid].getCards().map((c) => c.type)
         : [];
       players[pid] = {
-        name: gdPlayers[pid]?.name ?? null,
-        playerNo: Number(gdPlayers[pid]?.playerNo ?? 0),
-        score: g.scoreCtrl?.[pid]?.getValue ? Number(g.scoreCtrl[pid].getValue()) : Number(gdPlayers[pid]?.score ?? 0),
-        fame: fameCtrl?.getValue ? Number(fameCtrl.getValue()) : Number(gdPlayers[pid]?.scoreAux ?? 0),
+        name: pInfo?.name ?? null,
+        playerNo: Number(pInfo?.playerNo ?? 0),
+        score: g.scoreCtrl?.[pid]?.getValue ? Number(g.scoreCtrl[pid].getValue()) : Number(pInfo?.score ?? 0),
+        fame: fameCtrl?.getValue ? Number(fameCtrl.getValue()) : Number(pInfo?.scoreAux ?? 0),
         deckCount: g.playerArea?.deck?.[pid]?.getCardNumber
           ? Number(g.playerArea.deck[pid].getCardNumber())
-          : Number(gdPlayers[pid]?.deck ?? 0),
+          : Number(pInfo?.deck ?? 0),
         display: g.playerArea?.display?.[pid]?.getCards
           ? g.playerArea.display[pid].getCards().map(compactCard)
           : [],
@@ -229,6 +288,9 @@ capture:
       };
     }
 
+    if (!finalFlipActive && document.querySelector("#jj-final-turn-notice p")) {
+      finalFlipActive = true;
+    }
     const rawActive = g.gamedatas?.gamestate?.active_player;
     const rawRemaining = g.gamedatas?.gamestate?.args?.iconFame;
     return {
@@ -237,19 +299,60 @@ capture:
       stateName: g.gamedatas?.gamestate?.name ?? null,
       activePlayer: rawActive !== undefined && rawActive !== null ? String(rawActive) : null,
       activeRemainingFame: rawRemaining !== undefined && rawRemaining !== null ? Number(rawRemaining) : null,
-      finalFlip: finalFlipActive || Boolean(document.querySelector("#jj-final-turn-notice p")),
+      finalFlip: finalFlipActive,
       market,
       players,
     };
   }
 
+  function loadStoredTable(tableId) {
+    const metaRec = GM_getValue(META_PREFIX + tableId, null);
+    if (metaRec && metaRec.schemaVersion === SCHEMA_VERSION && String(metaRec.meta?.tableId) === String(tableId)) {
+      const events = [];
+      const count = Number(metaRec.chunkCount || 0);
+      for (let i = 0; i < count; i++) {
+        const chunk = GM_getValue(chunkKey(tableId, i), null);
+        if (Array.isArray(chunk)) {
+          for (let j = 0; j < chunk.length; j++) events.push(chunk[j]);
+        }
+      }
+      return {
+        schemaVersion: metaRec.schemaVersion,
+        meta: metaRec.meta,
+        sessions: Array.isArray(metaRec.sessions) ? metaRec.sessions : [],
+        initialGamedatasSnapshots: Array.isArray(metaRec.initialGamedatasSnapshots)
+          ? metaRec.initialGamedatasSnapshots
+          : [],
+        cardCatalog: metaRec.cardCatalog || {},
+        events,
+      };
+    }
+
+    const legacy = GM_getValue(LEGACY_TABLE_PREFIX + tableId, null);
+    if (legacy && legacy.schemaVersion === SCHEMA_VERSION && String(legacy.meta?.tableId) === String(tableId)) {
+      return legacy;
+    }
+    return null;
+  }
+
+  async function deleteStoredTable(tableId) {
+    const metaRec = GM_getValue(META_PREFIX + tableId, null);
+    if (metaRec) {
+      const count = Number(metaRec.chunkCount || 0);
+      for (let i = 0; i < count; i++) {
+        await GM.deleteValue(chunkKey(tableId, i));
+      }
+      await GM.deleteValue(META_PREFIX + tableId);
+    }
+    await GM.deleteValue(LEGACY_TABLE_PREFIX + tableId);
+  }
+
   function createOrLoadRecord(g) {
     const tableId = String(g.table_id || `unknown_${Date.now()}`);
-    const key = TABLE_PREFIX + tableId;
-    const existing = GM_getValue(key, null);
+    const existing = loadStoredTable(tableId);
 
-    if (existing && existing.schemaVersion === SCHEMA_VERSION && String(existing.meta?.tableId) === tableId) {
-      scanCardsForCatalog(existing, g.gamedatas);
+    if (existing) {
+      const clonedGd = safeClone(g.gamedatas, CLONE_MAX_DEPTH, existing, false);
       existing.sessions.push({
         resumedAt: new Date().toISOString(),
         url: location.href,
@@ -259,9 +362,14 @@ capture:
       });
       existing.initialGamedatasSnapshots.push({
         capturedAt: new Date().toISOString(),
-        gamedatas: safeClone(g.gamedatas, CLONE_MAX_DEPTH),
+        gamedatas: clonedGd,
         board: readBoardSnapshot(g),
       });
+      // If loaded from legacy v1 storage, rewrite all chunks cleanly on next save.
+      const hadV2 = Boolean(GM_getValue(META_PREFIX + tableId, null));
+      dirtyEventFrom = hadV2 ? existing.events.length : 0;
+      lastSavedChunkCount = hadV2 ? Math.ceil(existing.events.length / CHUNK_SIZE) : 0;
+      metaDirty = true;
       return existing;
     }
 
@@ -292,60 +400,170 @@ capture:
       cardCatalog: {},
       events: [],
     };
-    scanCardsForCatalog(record, g.gamedatas);
+    const clonedGd = safeClone(g.gamedatas, CLONE_MAX_DEPTH, record, false);
     record.initialGamedatasSnapshots.push({
       capturedAt: new Date().toISOString(),
-      gamedatas: safeClone(g.gamedatas, CLONE_MAX_DEPTH),
+      gamedatas: clonedGd,
       board: readBoardSnapshot(g),
     });
+    dirtyEventFrom = 0;
+    lastSavedChunkCount = 0;
+    metaDirty = true;
     return record;
+  }
+
+  function hasPendingChanges() {
+    return Boolean(activeRecord && (metaDirty || dirtyEventFrom < activeRecord.events.length));
+  }
+
+  function clearSaveTimers() {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (maxWaitTimer) {
+      clearTimeout(maxWaitTimer);
+      maxWaitTimer = null;
+    }
+    if (idleHandle !== null && typeof cancelIdleCallback === "function") {
+      cancelIdleCallback(idleHandle);
+      idleHandle = null;
+    }
   }
 
   async function persistRecord(record) {
     if (!record) return;
-    record.meta.updatedAt = new Date().toISOString();
-    const tableId = String(record.meta.tableId);
-    const key = TABLE_PREFIX + tableId;
-    await GM.setValue(key, record);
+    if (isPersisting) {
+      pendingPersist = true;
+      return;
+    }
+    isPersisting = true;
+    try {
+      const tableId = String(record.meta.tableId);
+      const totalEvents = record.events.length;
+      const chunkCount = Math.ceil(totalEvents / CHUNK_SIZE);
 
-    let index = GM_getValue(INDEX_KEY, []);
-    if (!Array.isArray(index)) index = [];
-    const entry = {
-      tableId,
-      mode: record.meta.mode,
-      playerCount: record.meta.playerCount,
-      events: record.events.length,
-      finished: Boolean(record.meta.finished),
-      createdAt: record.meta.createdAt,
-      updatedAt: record.meta.updatedAt,
-    };
-    const pos = index.findIndex((x) => String(x.tableId) === tableId);
-    if (pos >= 0) index[pos] = entry;
-    else index.unshift(entry);
-    index.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+      // Persist only newly appended or tail-modified chunks (O(1) per flush).
+      if (dirtyEventFrom < totalEvents) {
+        const startChunk = Math.floor(dirtyEventFrom / CHUNK_SIZE);
+        const endChunk = chunkCount - 1;
+        for (let c = startChunk; c <= endChunk; c++) {
+          const slice = record.events.slice(c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE);
+          await GM.setValue(chunkKey(tableId, c), slice);
+        }
+        dirtyEventFrom = totalEvents;
+      }
 
-    const limit = cfgMaxTables();
-    while (index.length > limit) {
-      const removed = index.pop();
-      if (removed?.tableId) {
-        await GM.deleteValue(TABLE_PREFIX + removed.tableId);
+      const chunkCountChanged = chunkCount !== lastSavedChunkCount;
+      if (metaDirty || chunkCountChanged) {
+        record.meta.updatedAt = new Date().toISOString();
+        await GM.setValue(META_PREFIX + tableId, {
+          schemaVersion: record.schemaVersion,
+          storageVersion: STORAGE_VERSION,
+          chunkSize: CHUNK_SIZE,
+          chunkCount,
+          meta: record.meta,
+          sessions: record.sessions,
+          initialGamedatasSnapshots: record.initialGamedatasSnapshots,
+          cardCatalog: record.cardCatalog,
+        });
+        lastSavedChunkCount = chunkCount;
+        metaDirty = false;
+      }
+
+      let index = GM_getValue(INDEX_KEY, []);
+      if (!Array.isArray(index)) index = [];
+      const entry = {
+        tableId,
+        mode: record.meta.mode,
+        playerCount: record.meta.playerCount,
+        events: totalEvents,
+        finished: Boolean(record.meta.finished),
+        createdAt: record.meta.createdAt,
+        updatedAt: record.meta.updatedAt,
+      };
+      const pos = index.findIndex((x) => String(x.tableId) === tableId);
+      if (pos >= 0) index[pos] = entry;
+      else index.unshift(entry);
+      index.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+
+      const limit = cfgMaxTables();
+      while (index.length > limit) {
+        const removed = index.pop();
+        if (removed?.tableId) {
+          await deleteStoredTable(String(removed.tableId));
+        }
+      }
+      await GM.setValue(INDEX_KEY, index);
+      cachedStoredCount = index.length;
+      scheduleHudUpdate();
+    } finally {
+      isPersisting = false;
+      if (pendingPersist && hasPendingChanges()) {
+        pendingPersist = false;
+        scheduleSave();
+      } else {
+        pendingPersist = false;
       }
     }
-    await GM.setValue(INDEX_KEY, index);
-    dirty = false;
-    updateHud();
+  }
+
+  function flushSyncForUnload() {
+    if (!hasPendingChanges() || !activeRecord) return;
+    try {
+      const tableId = String(activeRecord.meta.tableId);
+      const totalEvents = activeRecord.events.length;
+      const chunkCount = Math.ceil(totalEvents / CHUNK_SIZE);
+      if (dirtyEventFrom < totalEvents) {
+        const startChunk = Math.floor(dirtyEventFrom / CHUNK_SIZE);
+        for (let c = startChunk; c < chunkCount; c++) {
+          GM_setValue(chunkKey(tableId, c), activeRecord.events.slice(c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE));
+        }
+        dirtyEventFrom = totalEvents;
+      }
+      if (metaDirty || chunkCount !== lastSavedChunkCount) {
+        activeRecord.meta.updatedAt = new Date().toISOString();
+        GM_setValue(META_PREFIX + tableId, {
+          schemaVersion: activeRecord.schemaVersion,
+          storageVersion: STORAGE_VERSION,
+          chunkSize: CHUNK_SIZE,
+          chunkCount,
+          meta: activeRecord.meta,
+          sessions: activeRecord.sessions,
+          initialGamedatasSnapshots: activeRecord.initialGamedatasSnapshots,
+          cardCatalog: activeRecord.cardCatalog,
+        });
+        lastSavedChunkCount = chunkCount;
+        metaDirty = false;
+      }
+    } catch (_) { }
+  }
+
+  function triggerIdlePersist() {
+    clearSaveTimers();
+    if (!hasPendingChanges() || !activeRecord) return;
+    const run = () => {
+      idleHandle = null;
+      if (hasPendingChanges() && activeRecord) {
+        persistRecord(activeRecord).catch((err) => GM_log(`Save failed: ${err?.message || err}`, "error"));
+      }
+    };
+    if (typeof requestIdleCallback === "function") {
+      idleHandle = requestIdleCallback(run, { timeout: 2000 });
+    } else {
+      setTimeout(run, 0);
+    }
   }
 
   function scheduleSave() {
-    dirty = true;
-    updateHud();
-    if (saveTimer) return;
-    saveTimer = setTimeout(() => {
-      saveTimer = null;
-      if (dirty && activeRecord) {
-        persistRecord(activeRecord).catch((err) => GM_log(`Save failed: ${err?.message || err}`, "error"));
-      }
-    }, 1500);
+    scheduleHudUpdate();
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+    }
+    saveTimer = setTimeout(triggerIdlePersist, SAVE_DEBOUNCE_MS);
+    if (!maxWaitTimer) {
+      maxWaitTimer = setTimeout(triggerIdlePersist, SAVE_MAX_WAIT_MS);
+    }
   }
 
   function pushEvent(kind, payload) {
@@ -357,12 +575,11 @@ capture:
       kind,
       ...payload,
     });
-    scanCardsForCatalog(activeRecord, payload);
     scheduleSave();
   }
 
   function downloadJson(filename, dataObj) {
-    const json = JSON.stringify(dataObj, null, 2);
+    const json = JSON.stringify(dataObj);
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     try {
@@ -396,14 +613,14 @@ capture:
     if (!activeRecord) return;
     const mode = activeRecord.meta.mode;
     const tid = activeRecord.meta.tableId;
-    downloadJson(`fliptoons_${mode}_table_${tid}.json`, activeRecord);
+    downloadJson(`fliptoons_${mode}_table_${tid}_v0.3.0.json`, activeRecord);
   }
 
   function exportAllTables() {
     const index = GM_getValue(INDEX_KEY, []);
     const tables = [];
     for (const item of Array.isArray(index) ? index : []) {
-      const rec = GM_getValue(TABLE_PREFIX + item.tableId, null);
+      const rec = loadStoredTable(String(item.tableId));
       if (rec) tables.push(rec);
     }
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -418,11 +635,17 @@ capture:
   async function clearAllStored() {
     const keys = await GM.listValues();
     for (const k of keys) {
-      if (k === INDEX_KEY || k.startsWith(TABLE_PREFIX)) {
+      if (
+        k === INDEX_KEY ||
+        k.startsWith(LEGACY_TABLE_PREFIX) ||
+        k.startsWith(META_PREFIX) ||
+        k.startsWith(CHUNK_PREFIX)
+      ) {
         await GM.deleteValue(k);
       }
     }
-    updateHud();
+    cachedStoredCount = 0;
+    scheduleHudUpdate();
     GM_log("Cleared all stored FlipToons captures", "info");
   }
 
@@ -443,9 +666,9 @@ capture:
             if (notifName === "finalFlipActivated") finalFlipActive = true;
             pushEvent("notif", {
               name: notifName,
-              args: safeClone(args[0], CLONE_MAX_DEPTH),
+              args: safeClone(args[0], CLONE_MAX_DEPTH, activeRecord, true),
             });
-          } catch (_) {}
+          } catch (_) { }
           return orig.apply(this, args);
         };
       }
@@ -454,15 +677,28 @@ capture:
     if (typeof g.format_string_recursive === "function") {
       const origFormat = g.format_string_recursive;
       g.format_string_recursive = function (log, args) {
+        formatDepth++;
         try {
-          if (typeof log === "string" && log.length > 0 && (!args || !args.processed)) {
+          if (
+            formatDepth === 1 &&
+            typeof log === "string" &&
+            log.length > 0 &&
+            args &&
+            typeof args === "object" &&
+            !args.processed &&
+            log.includes("${")
+          ) {
             pushEvent("log_entry", {
               log,
-              args: safeClone(args, CLONE_MAX_DEPTH),
+              args: safeClone(args, CLONE_MAX_DEPTH, activeRecord, true),
             });
           }
-        } catch (_) {}
-        return origFormat.apply(this, arguments);
+        } catch (_) { }
+        try {
+          return origFormat.apply(this, arguments);
+        } finally {
+          formatDepth--;
+        }
       };
     }
 
@@ -474,19 +710,23 @@ capture:
           const isEnd = stateName === "gameEnd";
           if (isEnd) {
             finalFlipActive = false;
-            if (activeRecord) activeRecord.meta.finished = true;
+            if (activeRecord) {
+              activeRecord.meta.finished = true;
+              metaDirty = true;
+            }
           }
           pushEvent("state", {
             stateName,
-            state: safeClone(stateObj, CLONE_MAX_DEPTH),
+            state: safeClone(stateObj, CLONE_MAX_DEPTH, activeRecord, true),
             board: readBoardSnapshot(g),
           });
           if (isEnd && activeRecord) {
+            clearSaveTimers();
             persistRecord(activeRecord).then(() => {
               if (cfgAutoDownload()) exportCurrentTable();
             });
           }
-        } catch (_) {}
+        } catch (_) { }
         return res;
       };
     }
@@ -497,31 +737,34 @@ capture:
         try {
           pushEvent("player_action", {
             actionName,
-            args: safeClone(args, CLONE_MAX_DEPTH),
+            args: safeClone(args, CLONE_MAX_DEPTH, activeRecord, true),
             board: readBoardSnapshot(g),
           });
-        } catch (_) {}
+        } catch (_) { }
         return origAction.apply(this, arguments);
       };
     }
 
-    window.addEventListener("pagehide", () => {
-      if (dirty && activeRecord) {
-        GM_setValue(TABLE_PREFIX + activeRecord.meta.tableId, activeRecord);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        flushSyncForUnload();
       }
     });
+
+    window.addEventListener("pagehide", flushSyncForUnload);
   }
 
-  function updateHud() {
-    if (!hudEl) return;
-    const index = GM_getValue(INDEX_KEY, []);
-    const storedCount = Array.isArray(index) ? index.length : 0;
+  function renderHudNow() {
+    hudTimer = null;
+    if (!hudStatusEl) return;
     const evCount = activeRecord ? activeRecord.events.length : 0;
     const mode = activeRecord ? activeRecord.meta.mode : "wait";
-    const statusEl = hudEl.querySelector(".ft-cap-status");
-    if (statusEl) {
-      statusEl.textContent = `FT [${mode}] ${evCount} ev · ${storedCount} saved`;
-    }
+    hudStatusEl.textContent = `FT [${mode}] ${evCount} ev · ${cachedStoredCount} saved`;
+  }
+
+  function scheduleHudUpdate() {
+    if (!hudStatusEl || hudTimer) return;
+    hudTimer = setTimeout(renderHudNow, HUD_THROTTLE_MS);
   }
 
   function mountHud() {
@@ -566,10 +809,11 @@ capture:
       <button type="button" data-act="one">Export</button>
       <button type="button" class="ft-sec" data-act="all">All</button>
     `;
+    hudStatusEl = hudEl.querySelector(".ft-cap-status");
     hudEl.querySelector('[data-act="one"]').addEventListener("click", exportCurrentTable);
     hudEl.querySelector('[data-act="all"]').addEventListener("click", exportAllTables);
     document.body.appendChild(hudEl);
-    updateHud();
+    renderHudNow();
   }
 
   function registerMenus() {
@@ -583,6 +827,9 @@ capture:
   }
 
   function boot() {
+    const initialIndex = GM_getValue(INDEX_KEY, []);
+    cachedStoredCount = Array.isArray(initialIndex) ? initialIndex.length : 0;
+
     const start = Date.now();
     const timer = setInterval(() => {
       const g = pageWin.gameui;
