@@ -95,7 +95,7 @@ pub enum UndoEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UndoStack {
-    entries: [Option<UndoEntry>; 4],
+    entries: [Option<UndoEntry>; 8],
     len: u8,
 }
 
@@ -108,7 +108,7 @@ impl Default for UndoStack {
 impl UndoStack {
     pub const fn new() -> Self {
         Self {
-            entries: [None; 4],
+            entries: [None; 8],
             len: 0,
         }
     }
@@ -119,7 +119,7 @@ impl UndoStack {
 
     pub fn push(&mut self, entry: UndoEntry) {
         let idx = self.len as usize;
-        if idx < 4 {
+        if idx < 8 {
             self.entries[idx] = Some(entry);
             self.len += 1;
         }

@@ -4,7 +4,7 @@ use crate::card::{CardId, CardRegistry, NUM_CARDS};
 use crate::deck::{CardInstance, DeckBuf, DismissedPile, ToonDeck};
 use crate::flip::{execute_player_flip, score_player_grid, ScoreContext};
 use crate::grid::PlayerGrid;
-use crate::rng::{splitmix64, Xoshiro256PlusPlus};
+use crate::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
 use crate::state::{
     Action, GameState, Phase, SubPhase, CRITICS_CHOICE_BONUS, FINAL_FLIP_THRESHOLD, MARKET_SLOTS,
     MAX_PLAYERS,
@@ -66,14 +66,22 @@ pub fn evaluate_deck_flip_ev(
     let mut sum_sq: f64 = 0.0;
     let mut ge_30: u32 = 0;
 
-    let needs_toon = toon_deck.is_some() && deck_uses_toon_deck(deck);
+    let mut base_deck = *deck;
+    base_deck.canonicalize();
+    let needs_toon = toon_deck.is_some() && deck_uses_toon_deck(&base_deck);
+    let base_toon = if needs_toon {
+        let mut t = *toon_deck.unwrap();
+        t.canonicalize();
+        Some(t)
+    } else {
+        None
+    };
     for _ in 0..rollouts {
-        let mut scratch_deck = *deck;
+        let mut scratch_deck = base_deck;
         scratch_deck.shuffle(&mut rng);
         let mut grid = PlayerGrid::new();
         let mut scratch_dismissed = *dismissed;
-        let mut scratch_toon = if needs_toon {
-            let mut t = *toon_deck.unwrap();
+        let mut scratch_toon = if let Some(mut t) = base_toon {
             t.shuffle(&mut rng);
             Some(t)
         } else {
@@ -266,10 +274,30 @@ fn build_post_cleanup_snapshot(
                 d.push_bottom(gc.to_instance());
             }
         }
+        d.canonicalize();
         decks[seat] = d;
         dismissed[seat] = snap.players[seat].dismissed;
     }
+    snap.toon_deck.canonicalize();
     (decks, dismissed, snap.market, snap.toon_deck)
+}
+
+/// Returns a private search clone with hidden `toon_deck`, all players' hidden `deck`
+/// orders, and live `SplitRng` sanitized so BFS/MC search cannot leak hidden order.
+pub(crate) fn sanitize_search_state(state: &GameState, seed: u64) -> GameState {
+    let mut search_state = *state;
+    search_state.toon_deck.canonicalize();
+    let mut toon_rng =
+        Xoshiro256PlusPlus::seed_from_u64(splitmix64(seed ^ 0x51A7_E234_9876_5432));
+    search_state.toon_deck.shuffle(&mut toon_rng);
+    for seat in 0..search_state.num_players as usize {
+        search_state.players[seat].deck.canonicalize();
+    }
+    search_state.rng = SplitRng::new(
+        splitmix64(seed ^ 0xA11C_E551_0000_0001),
+        splitmix64(seed ^ 0xA11C_E551_0000_0002),
+    );
+    search_state
 }
 
 /// Enumerates all legal full-turn action sequences for the currently active player,
@@ -807,9 +835,12 @@ pub fn solve_final_flip(
     rollouts: u32,
     seed: u64,
 ) -> FinalFlipSolution {
-    let (candidates, total_explored) = enumerate_market_turn_candidates(state, registry, 512);
+    let search_state = sanitize_search_state(state, seed);
+    let (candidates, total_explored) =
+        enumerate_market_turn_candidates(&search_state, registry, 512);
     let unique_candidates = candidates.len();
-    let ranked = evaluate_final_flip_candidates(state, &candidates, registry, rollouts, seed);
+    let ranked =
+        evaluate_final_flip_candidates(&search_state, &candidates, registry, rollouts, seed);
     FinalFlipSolution {
         candidates: ranked,
         total_sequences_explored: total_explored,

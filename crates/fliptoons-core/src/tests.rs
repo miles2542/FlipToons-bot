@@ -1300,3 +1300,431 @@ fn pre_rl_audit_pass2_alligator_skips_face_down_card() {
     assert_eq!(gs2.players[0].dismissed.len(), 1);
     assert_eq!(gs2.players[0].dismissed.as_slice()[0].card, CardId::BEE);
 }
+
+#[test]
+fn pre_rl_audit_pass3_hidden_deck_order_invariance_bot_and_solver() {
+    use crate::bot::{Bot, McEvBot, McEvBotConfig};
+    use crate::rng::{SplitRng, Xoshiro256PlusPlus};
+    use crate::solver::solve_final_flip;
+
+    let r = reg();
+    let mut base = GameState::new(&r, Season::Combined, 2, 12345, 67890);
+    base.phase = Phase::Market;
+    base.subphase = SubPhase::MarketAction;
+    base.active_player = 0;
+    base.players[0].spendable_fame = 15;
+    base.players[0].actions_remaining = 2;
+    base.players[0].total_actions = 2;
+    base.players[0].grid.clear();
+    base.players[1].grid.clear();
+    place(&mut base.players[0].grid, 0, CardId::CROW, false);
+    place(&mut base.players[0].grid, 1, CardId::MONGOOSE, false);
+    place(&mut base.players[0].grid, 2, CardId::FOX, false);
+    place(&mut base.players[1].grid, 0, CardId::SNAKE, false);
+    place(&mut base.players[1].grid, 1, CardId::HEN, false);
+
+    base.players[0].deck = deck_of(&[
+        CardId::MOSQUITO,
+        CardId::GRASSHOPPER,
+        CardId::SPIDER,
+        CardId::FIREFLY,
+        CardId::GOLDFISH,
+        CardId::MONGOOSE,
+    ]);
+    base.players[1].deck = deck_of(&[
+        CardId::LADYBUG,
+        CardId::MOSQUITO,
+        CardId::RAT,
+        CardId::HEN,
+        CardId::SNAKE,
+        CardId::CAPYBARA,
+    ]);
+    base.market = [
+        Some(CardInstance::new(CardId::RAT, 900)),
+        Some(CardInstance::new(CardId::HORSE, 901)),
+        Some(CardInstance::new(CardId::PANTHER, 902)),
+        Some(CardInstance::new(CardId::GORILLA, 903)),
+        Some(CardInstance::new(CardId::SLOTH, 904)),
+    ];
+
+    // Build a permuted clone: reverse/shuffle toon_deck, permute both players' decks
+    // AND rotate ring-buffer head, plus perturb live SplitRng.
+    let mut perm = base;
+    let mut shuf_rng = Xoshiro256PlusPlus::seed_from_u64(0xDEAD_BEEF_1337);
+    perm.toon_deck.shuffle(&mut shuf_rng);
+    // Rotate head on player 0 and player 1 decks before shuffling.
+    for seat in 0..2 {
+        for _ in 0..3 {
+            if let Some(c) = perm.players[seat].deck.pop_top() {
+                perm.players[seat].deck.push_bottom(c);
+            }
+        }
+        perm.players[seat].deck.shuffle(&mut shuf_rng);
+    }
+    perm.rng = SplitRng::new(999_999, 888_888);
+
+    // 1. Midgame McEvBot::choose_action invariance
+    let cfg = McEvBotConfig {
+        midgame_rollouts: 32,
+        final_flip_rollouts: 128,
+        max_candidates: 64,
+    };
+    let mut bot_a = McEvBot::with_config(cfg);
+    let mut bot_b = McEvBot::with_config(cfg);
+    let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(4242);
+    let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(4242);
+    let act_a = bot_a.choose_action(&base, &r, &mut rng_a);
+    let act_b = bot_b.choose_action(&perm, &r, &mut rng_b);
+    assert_eq!(
+        act_a, act_b,
+        "Midgame McEvBot must be invariant to hidden toon_deck + players[s].deck permutations"
+    );
+
+    // 2. Direct solve_final_flip invariance (including Horse/Crow refills + Mongoose/Snake rollouts)
+    let mut base_ff = base;
+    let mut perm_ff = perm;
+    base_ff.final_flip_triggered = true;
+    perm_ff.final_flip_triggered = true;
+
+    let sol_a = solve_final_flip(&base_ff, &r, 128, 7777);
+    let sol_b = solve_final_flip(&perm_ff, &r, 128, 7777);
+    assert!(!sol_a.candidates.is_empty());
+    assert_eq!(sol_a.candidates.len(), sol_b.candidates.len());
+    for (ca, cb) in sol_a.candidates.iter().zip(sol_b.candidates.iter()) {
+        assert_eq!(ca.actions, cb.actions);
+        assert_eq!(ca.win_prob.to_bits(), cb.win_prob.to_bits());
+        assert_eq!(ca.expected_fame.to_bits(), cb.expected_fame.to_bits());
+        assert_eq!(ca.expected_margin.to_bits(), cb.expected_margin.to_bits());
+    }
+
+    // 3. Final-flip McEvBot::choose_action invariance
+    let mut bot_fa = McEvBot::with_config(cfg);
+    let mut bot_fb = McEvBot::with_config(cfg);
+    let mut rng_fa = Xoshiro256PlusPlus::seed_from_u64(8888);
+    let mut rng_fb = Xoshiro256PlusPlus::seed_from_u64(8888);
+    assert_eq!(
+        bot_fa.choose_action(&base_ff, &r, &mut rng_fa),
+        bot_fb.choose_action(&perm_ff, &r, &mut rng_fb),
+        "Final-flip McEvBot must be invariant to hidden toon_deck + players[s].deck permutations"
+    );
+}
+
+#[test]
+fn pre_rl_audit_pass3_flip_toggles_face_down_card_back_face_up() {
+    let r = reg();
+
+    // Case 1: Swordfish flips Snail face-down, then Starfish flips Snail back face-up & stacks on it.
+    let mut d = deck_of(&[
+        CardId::SWORDFISH, // slot 0: flips next (Snail) face-down
+        CardId::SNAIL,     // slot 1: enters face-down
+        CardId::STARFISH,  // flips prev (Snail) back face-up and stacks on slot 1
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+    ]);
+    let mut g = PlayerGrid::new();
+    let mut dis = DismissedPile::new();
+    execute_player_flip(&r, &mut d, &mut g, &mut dis, None);
+    let slot1 = &g.stacks[bga_slot_to_idx(1).unwrap()];
+    assert_eq!(slot1.len(), 2);
+    assert_eq!(slot1.get(0).unwrap().card, CardId::SNAIL);
+    assert!(
+        !slot1.get(0).unwrap().face_down,
+        "Starfish flipping a face-down Snail must turn it face-up again (FlipToons.pdf p.14)"
+    );
+    assert_eq!(slot1.get(1).unwrap().card, CardId::STARFISH);
+    // Fame: Swordfish(8) + Snail(2) + Starfish(4) + 4*Mosquito(0) = 14
+    let ctx = ScoreContext {
+        market: &ScoreContext::EMPTY_MARKET,
+        other_grids: &[],
+        own_deck_remaining: d.len(),
+        own_dismissed: &dis,
+    };
+    assert_eq!(score_player_grid(&r, &g, &ctx), 14);
+
+    // Case 2: Eagle flips Bee face-down, then Elephant flips Bee back face-up.
+    let mut d2 = deck_of(&[
+        CardId::EAGLE,    // slot 0 (base 4), flips next
+        CardId::BEE,      // slot 1 (base 1), enters face-down
+        CardId::ELEPHANT, // slot 2 (base 7), flips prev (Bee) back face-up
+        CardId::CATERPILLAR,
+        CardId::CATERPILLAR,
+        CardId::CATERPILLAR,
+    ]);
+    let mut g2 = PlayerGrid::new();
+    let mut dis2 = DismissedPile::new();
+    execute_player_flip(&r, &mut d2, &mut g2, &mut dis2, None);
+    let bee = g2.stacks[bga_slot_to_idx(1).unwrap()].get(0).unwrap();
+    assert_eq!(bee.card, CardId::BEE);
+    assert!(
+        !bee.face_down,
+        "Elephant flipping a face-down Bee must turn it face-up again"
+    );
+    let ctx2 = ScoreContext {
+        market: &ScoreContext::EMPTY_MARKET,
+        other_grids: &[],
+        own_deck_remaining: d2.len(),
+        own_dismissed: &dis2,
+    };
+    assert_eq!(score_player_grid(&r, &g2, &ctx2), 4 + 1 + 7);
+}
+
+#[test]
+fn pre_rl_audit_pass3_boundary_empty_zones_deck_floor_peacock_and_undo() {
+    use crate::deck::{DISMISSED_CAP, PLAYER_DECK_CAP};
+    let r = reg();
+
+    // 1. Empty toon_deck on Mongoose & Snake: no panic, card count conserved.
+    let mut empty_toon = ToonDeck::new();
+    let mut d_m = deck_of(&[CardId::MONGOOSE, CardId::MOSQUITO, CardId::LADYBUG]);
+    let mut g_m = PlayerGrid::new();
+    let mut dis_m = DismissedPile::new();
+    execute_player_flip(&r, &mut d_m, &mut g_m, &mut dis_m, Some(&mut empty_toon));
+    assert_eq!(d_m.len() + g_m.total_cards() + dis_m.len(), 3);
+    assert_eq!(dis_m.len(), 1); // bottom card dismissed, no toon drawn
+
+    let mut d_s = deck_of(&[CardId::SNAKE, CardId::BEE, CardId::SNAIL]);
+    let mut g_s = PlayerGrid::new();
+    let mut dis_s = DismissedPile::new();
+    execute_player_flip(&r, &mut d_s, &mut g_s, &mut dis_s, Some(&mut empty_toon));
+    assert_eq!(d_s.len() + g_s.total_cards() + dis_s.len(), 3);
+    assert_eq!(dis_s.len(), 1);
+
+    // 2. Capacity guard: Mongoose with full DISMISSED_CAP / PLAYER_DECK_CAP preserves cards.
+    let mut full_dis = DismissedPile::new();
+    for i in 0..DISMISSED_CAP {
+        full_dis.push(CardInstance::new(CardId::MOSQUITO, (i + 1) as u16));
+    }
+    let mut full_deck = DeckBuf::new();
+    full_deck.push_bottom(CardInstance::new(CardId::MONGOOSE, 500));
+    for i in 1..PLAYER_DECK_CAP {
+        full_deck.push_bottom(CardInstance::new(CardId::MOSQUITO, (500 + i) as u16));
+    }
+    let mut toon1 = ToonDeck::new();
+    toon1.push(CardInstance::new(CardId::SLOTH, 999));
+    let mut g_cap = PlayerGrid::new();
+    let before_total = full_deck.len() + full_dis.len() + toon1.len();
+    execute_player_flip(&r, &mut full_deck, &mut g_cap, &mut full_dis, Some(&mut toon1));
+    assert_eq!(
+        full_deck.len() + g_cap.total_cards() + full_dis.len() + toon1.len(),
+        before_total
+    );
+
+    // 3. Empty dismissed piles on Raccoon & empty market on Crow return to MarketAction cleanly.
+    let mut gs = GameState::new(&r, Season::Season2, 2, 11, 22);
+    gs.phase = Phase::Market;
+    gs.subphase = SubPhase::MarketAction;
+    gs.active_player = 0;
+    gs.players[0].spendable_fame = 20;
+    gs.players[0].actions_remaining = 2;
+    gs.players[0].total_actions = 2;
+    gs.players[0].dismissed.clear();
+    gs.players[1].dismissed.clear();
+    gs.market = [Some(CardInstance::new(CardId::RACCOON, 700)), None, None, None, None];
+    gs.toon_deck.clear();
+    gs.players[0].grid.clear();
+    place(&mut gs.players[0].grid, 0, CardId::CROW, false);
+    gs.players[0].deck = deck_of(&[CardId::MOSQUITO, CardId::MOSQUITO, CardId::MOSQUITO]);
+    gs.apply_action(&r, Action::HireMarketSlot(0)).unwrap();
+    assert_eq!(gs.subphase, SubPhase::MarketAction);
+    assert!(gs.undo_stack.is_empty(), "Raccoon hire is an irreversible checkpoint");
+
+    // Market is now empty; dismissing Crow must stay in MarketAction (not enter CrowHire).
+    gs.apply_action(
+        &r,
+        Action::DismissGridCard {
+            slot_idx: bga_slot_to_idx(0).unwrap(),
+            depth: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(gs.subphase, SubPhase::MarketAction);
+    assert!(gs.undo_stack.is_empty(), "Crow dismiss is an irreversible checkpoint");
+
+    // 4. <4 deck floor: player now has 4 owned cards (3 mosquitoes + raccoon), add 1 grid card -> 5,
+    // dismiss down to 4 -> legal, dismiss down to 3 -> legal, at 3 -> illegal.
+    let mut gs_floor = GameState::new(&r, Season::Season2, 2, 33, 44);
+    gs_floor.phase = Phase::Market;
+    gs_floor.subphase = SubPhase::MarketAction;
+    gs_floor.active_player = 0;
+    gs_floor.players[0].spendable_fame = 20;
+    gs_floor.players[0].actions_remaining = 3;
+    gs_floor.players[0].total_actions = 3;
+    gs_floor.players[0].deck.clear();
+    gs_floor.players[0].grid.clear();
+    place(&mut gs_floor.players[0].grid, 0, CardId::MOSQUITO, false);
+    place(&mut gs_floor.players[0].grid, 1, CardId::MOSQUITO, false);
+    place(&mut gs_floor.players[0].grid, 2, CardId::MOSQUITO, false);
+    place(&mut gs_floor.players[0].grid, 3, CardId::MOSQUITO, false);
+    // 4 owned cards -> manual dismiss legal (drops to 3)
+    assert!(gs_floor
+        .apply_action(
+            &r,
+            Action::DismissGridCard {
+                slot_idx: bga_slot_to_idx(0).unwrap(),
+                depth: 0,
+            },
+        )
+        .is_ok());
+    assert_eq!(gs_floor.players[0].total_owned_cards(), 3);
+    // 3 owned cards -> manual dismiss illegal
+    assert_eq!(
+        gs_floor.is_action_legal(
+            &r,
+            Action::DismissGridCard {
+                slot_idx: bga_slot_to_idx(1).unwrap(),
+                depth: 0,
+            },
+        ),
+        Err(IllegalActionReason::DeckTooSmallToDismiss)
+    );
+
+    // 5. Peacock hired on action 2/2 grants bonus action (actions_remaining 1 -> 0 -> 1).
+    let mut gs_p = GameState::new(&r, Season::Combined, 2, 77, 88);
+    gs_p.phase = Phase::Market;
+    gs_p.subphase = SubPhase::MarketAction;
+    gs_p.active_player = 0;
+    gs_p.players[0].spendable_fame = 20;
+    gs_p.players[0].actions_remaining = 1;
+    gs_p.players[0].actions_performed = 1;
+    gs_p.players[0].total_actions = 2;
+    gs_p.market[0] = Some(CardInstance::new(CardId::PEACOCK, 801));
+    gs_p.market[1] = Some(CardInstance::new(CardId::RAT, 802));
+    gs_p.apply_action(&r, Action::HireMarketSlot(0)).unwrap();
+    assert_eq!(gs_p.subphase, SubPhase::MarketAction);
+    assert_eq!(gs_p.players[0].actions_remaining, 1);
+    assert_eq!(gs_p.players[0].total_actions, 3);
+    assert!(gs_p.undo_stack.is_empty(), "Peacock hire clears undo stack");
+    gs_p.apply_action(&r, Action::HireMarketSlot(1)).unwrap();
+    assert_eq!(gs_p.players[0].actions_remaining, 0);
+
+    // 6. UndoStack supports 5 consecutive normal hires (capacity 8).
+    let mut gs_u = GameState::new(&r, Season::Season2, 2, 101, 202);
+    gs_u.phase = Phase::Market;
+    gs_u.subphase = SubPhase::MarketAction;
+    gs_u.active_player = 0;
+    gs_u.players[0].spendable_fame = 100;
+    gs_u.players[0].actions_remaining = 5;
+    gs_u.players[0].total_actions = 5;
+    gs_u.market = [
+        Some(CardInstance::new(CardId::RAT, 910)),
+        Some(CardInstance::new(CardId::HEN, 911)),
+        Some(CardInstance::new(CardId::FOX, 912)),
+        Some(CardInstance::new(CardId::SHARK, 913)),
+        Some(CardInstance::new(CardId::SLOTH, 914)),
+    ];
+    for slot in 0..5 {
+        gs_u.apply_action(&r, Action::HireMarketSlot(slot)).unwrap();
+    }
+    assert_eq!(gs_u.market_count(), 0);
+    for _ in 0..5 {
+        gs_u.apply_action(&r, Action::UndoLast).unwrap();
+    }
+    assert_eq!(gs_u.market_count(), 5);
+    assert_eq!(gs_u.players[0].spendable_fame, 100);
+    assert_eq!(gs_u.players[0].actions_remaining, 5);
+    assert_eq!(gs_u.is_action_legal(&r, Action::UndoLast), Err(IllegalActionReason::CannotUndo));
+}
+
+#[test]
+fn pre_rl_audit_pass3_smart_agent_stress_fuzz_216_games() {
+    use crate::bot::{Bot, McEvBot, McEvBotConfig};
+    use crate::rng::{splitmix64, Xoshiro256PlusPlus};
+
+    let r = reg();
+    let configs: [(u8, Season, bool); 9] = [
+        (2, Season::Season2, false),
+        (3, Season::Season2, false),
+        (4, Season::Season2, false),
+        (2, Season::Season1, true),
+        (3, Season::Season1, true),
+        (4, Season::Season1, true),
+        (2, Season::Combined, false),
+        (3, Season::Combined, false),
+        (4, Season::Combined, false),
+    ];
+    let bot_cfg = McEvBotConfig {
+        midgame_rollouts: 4,
+        final_flip_rollouts: 16,
+        max_candidates: 32,
+    };
+
+    let games_per_config = 24usize;
+    let total_games = configs.len() * games_per_config; // 216 games
+    let mut high_fame_games = 0usize;
+    let mut total_steps = 0usize;
+
+    for (ci, &(num_players, season, verified_only)) in configs.iter().enumerate() {
+        for gi in 0..games_per_config {
+            let seed = splitmix64(0xCAFE_BABE_0000 ^ ((ci as u64) << 16) ^ (gi as u64));
+            let mseed = splitmix64(seed ^ 0x1111_2222_3333_4444);
+            let fseed = splitmix64(seed ^ 0x5555_6666_7777_8888);
+            let mut state = GameState::new_with_options(
+                &r,
+                season,
+                num_players,
+                mseed,
+                fseed,
+                verified_only,
+            );
+            let expected_cards = state.total_card_count();
+            let mut bots: Vec<McEvBot> = (0..num_players)
+                .map(|_| McEvBot::with_config(bot_cfg))
+                .collect();
+            let mut rngs: Vec<Xoshiro256PlusPlus> = (0..num_players)
+                .map(|s| Xoshiro256PlusPlus::seed_from_u64(splitmix64(seed ^ ((s as u64) << 8))))
+                .collect();
+
+            let mut actions = 0u32;
+            loop {
+                state.advance_until_decision(&r);
+                assert_eq!(
+                    state.total_card_count(),
+                    expected_cards,
+                    "Card conservation violated in smart-fuzz cfg={ci} game={gi} ({num_players}P {season:?})"
+                );
+                if state.phase == Phase::GameOver {
+                    assert!(state.winner.is_some());
+                    if state.final_flip_triggered {
+                        high_fame_games += 1;
+                    }
+                    break;
+                }
+                assert!(
+                    state.round <= 200 && actions <= 5_000,
+                    "Infinite loop guard in smart-fuzz cfg={ci} game={gi}"
+                );
+                let legal = state.legal_actions(&r, false);
+                assert!(!legal.is_empty());
+                for &a in &legal {
+                    assert!(
+                        state.is_action_legal(&r, a).is_ok(),
+                        "legal_actions/is_action_legal mismatch on {a:?}"
+                    );
+                }
+                let seat = state.active_player as usize;
+                let chosen = bots[seat].choose_action(&state, &r, &mut rngs[seat]);
+                assert!(
+                    legal.contains(&chosen),
+                    "McEvBot chose action {chosen:?} not in legal_actions"
+                );
+                state.apply_action(&r, chosen).unwrap();
+                assert_eq!(
+                    state.total_card_count(),
+                    expected_cards,
+                    "Card conservation violated after {chosen:?} in smart-fuzz cfg={ci} game={gi}"
+                );
+                actions += 1;
+                total_steps += 1;
+            }
+        }
+    }
+
+    assert_eq!(total_games, 216);
+    assert!(total_steps > 2_000);
+    assert!(
+        high_fame_games > 0,
+        "Smart-agent stress fuzz must reach >=30 Fame endgame triggers"
+    );
+}

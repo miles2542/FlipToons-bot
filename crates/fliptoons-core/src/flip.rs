@@ -1,5 +1,5 @@
 use crate::card::{CardId, CardRegistry, CheckFameKind, OnDismissKind, OnFlipKind, OnHireKind};
-use crate::deck::{CardInstance, DeckBuf, DismissedPile, ToonDeck};
+use crate::deck::{CardInstance, DeckBuf, DismissedPile, ToonDeck, DISMISSED_CAP, PLAYER_DECK_CAP};
 use crate::grid::{
     is_lower_row, is_upper_row, slot_col, GridCard, PlayerGrid, MAIN_SLOT_START, MAX_STACK,
     NUM_GRID_SLOTS,
@@ -154,7 +154,7 @@ pub fn execute_player_flip(
                 if let Some((prev_slot, prev_depth)) = last_placed {
                     if let Some(prev_card) = grid.stacks[prev_slot].get_mut(prev_depth) {
                         if !registry.get(prev_card.card).cannot_be_flipped() {
-                            prev_card.face_down = true;
+                            prev_card.face_down = !prev_card.face_down;
                         }
                     }
                 }
@@ -165,7 +165,7 @@ pub fn execute_player_flip(
                 if let Some((prev_slot, prev_depth)) = last_placed {
                     if let Some(prev_card) = grid.stacks[prev_slot].get_mut(prev_depth) {
                         if !registry.get(prev_card.card).cannot_be_flipped() {
-                            prev_card.face_down = true;
+                            prev_card.face_down = !prev_card.face_down;
                         }
                     }
                     if prev_slot != placed_slot && grid.stacks[prev_slot].len() < MAX_STACK {
@@ -186,7 +186,7 @@ pub fn execute_player_flip(
                 if let Some((prev_slot, prev_depth)) = last_placed {
                     if let Some(prev_card) = grid.stacks[prev_slot].get_mut(prev_depth) {
                         if !registry.get(prev_card.card).cannot_be_flipped() {
-                            prev_card.face_down = true;
+                            prev_card.face_down = !prev_card.face_down;
                         }
                     }
                 }
@@ -367,7 +367,7 @@ pub fn execute_player_flip(
             OnFlipKind::DismissBottomDeckAddTopToon => {
                 if let Some(bottom) = deck.peek_bottom() {
                     let bdef = registry.get(bottom.card);
-                    if !bdef.cannot_be_dismissed() {
+                    if !bdef.cannot_be_dismissed() && dismissed.len() < DISMISSED_CAP {
                         let popped = deck.pop_bottom().unwrap();
                         dismissed.push(popped);
                         if bdef.on_dismiss != OnDismissKind::None {
@@ -376,8 +376,10 @@ pub fn execute_player_flip(
                     }
                 }
                 if let Some(ref mut td) = toon_deck {
-                    if let Some(top_toon) = td.pop_top() {
-                        deck.push_top(top_toon);
+                    if deck.len() < PLAYER_DECK_CAP {
+                        if let Some(top_toon) = td.pop_top() {
+                            deck.push_top(top_toon);
+                        }
                     }
                 }
                 last_placed = Some((placed_slot, placed_depth));
@@ -386,11 +388,13 @@ pub fn execute_player_flip(
             OnFlipKind::DismissTopDeckStackTopToon => {
                 if let Some(top) = deck.pop_top() {
                     let tdef = registry.get(top.card);
-                    if !tdef.cannot_be_dismissed() {
+                    if !tdef.cannot_be_dismissed() && dismissed.len() < DISMISSED_CAP {
                         dismissed.push(top);
                         if tdef.on_dismiss != OnDismissKind::None {
                             outcome.push_deferred_dismiss(top.card);
                         }
+                    } else if !tdef.cannot_be_dismissed() {
+                        deck.push_bottom(top);
                     } else if placed_slot < NUM_GRID_SLOTS - 1
                         && grid.stacks[placed_slot + 1].is_empty()
                     {
@@ -402,24 +406,28 @@ pub fn execute_player_flip(
                     }
                 }
                 if let Some(ref mut td) = toon_deck {
-                    if let Some(top_toon) = td.pop_top() {
-                        let tt_def = registry.get(top_toon.card);
-                        if let Some(new_depth) =
-                            grid.stacks[placed_slot].push(GridCard::from_instance(top_toon))
-                        {
-                            last_placed = Some((placed_slot, new_depth));
+                    if grid.stacks[placed_slot].len() < MAX_STACK || deck.len() < PLAYER_DECK_CAP {
+                        if let Some(top_toon) = td.pop_top() {
+                            let tt_def = registry.get(top_toon.card);
+                            if let Some(new_depth) =
+                                grid.stacks[placed_slot].push(GridCard::from_instance(top_toon))
+                            {
+                                last_placed = Some((placed_slot, new_depth));
+                            } else {
+                                deck.push_bottom(top_toon);
+                                last_placed = Some((placed_slot, placed_depth));
+                            }
+                            if let OnHireKind::GainFameAndBonusAction {
+                                bonus_fame,
+                                bonus_actions,
+                            } = tt_def.on_hire
+                            {
+                                outcome.bonus_fame_from_snake_peacock +=
+                                    bonus_fame.unwrap_or(0) as i16;
+                                outcome.bonus_actions_from_snake_peacock += bonus_actions;
+                            }
                         } else {
-                            deck.push_bottom(top_toon);
                             last_placed = Some((placed_slot, placed_depth));
-                        }
-                        if let OnHireKind::GainFameAndBonusAction {
-                            bonus_fame,
-                            bonus_actions,
-                        } = tt_def.on_hire
-                        {
-                            outcome.bonus_fame_from_snake_peacock +=
-                                bonus_fame.unwrap_or(0) as i16;
-                            outcome.bonus_actions_from_snake_peacock += bonus_actions;
                         }
                     } else {
                         last_placed = Some((placed_slot, placed_depth));

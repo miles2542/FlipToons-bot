@@ -245,13 +245,9 @@ impl Bot for McEvBot {
 
         let eval_seed = splitmix64(rng.next_u64() ^ ((state.round as u64) << 16) ^ (state.active_player as u64));
 
-        // Canonicalize and shuffle a private toon_deck copy so Horse/Crow/Pass refills
-        // never leak hidden draw order into planning.
-        let mut search_state = *state;
-        search_state.toon_deck.canonicalize();
-        let mut toon_rng =
-            Xoshiro256PlusPlus::seed_from_u64(splitmix64(eval_seed ^ 0x51A7_E234_9876_5432));
-        search_state.toon_deck.shuffle(&mut toon_rng);
+        // Sanitize hidden toon_deck, all players' hidden deck orders, and live RNG
+        // so BFS refills and MC rollouts never leak hidden order into planning.
+        let search_state = crate::solver::sanitize_search_state(state, eval_seed);
 
         // Automatic handoff to the Final-Flip Solver on the Final Market Turn.
         let is_final_market_turn =

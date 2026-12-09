@@ -173,6 +173,28 @@ impl DeckBuf {
         }
         None
     }
+
+    pub fn canonicalize(&mut self) {
+        let n = self.len as usize;
+        if n == 0 {
+            self.head = 0;
+            self.buf = [CardInstance::EMPTY; PLAYER_DECK_CAP];
+            return;
+        }
+        if self.head != 0 {
+            let mut tmp = [CardInstance::EMPTY; PLAYER_DECK_CAP];
+            for i in 0..n {
+                tmp[i] = self.buf[(self.head as usize + i) & PLAYER_DECK_MASK];
+            }
+            self.buf = tmp;
+            self.head = 0;
+        } else {
+            for slot in &mut self.buf[n..] {
+                *slot = CardInstance::EMPTY;
+            }
+        }
+        self.buf[..n].sort_unstable_by_key(|c| (c.card.0, c.instance_id));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +267,9 @@ impl ToonDeck {
     pub fn canonicalize(&mut self) {
         let n = self.len as usize;
         self.buf[..n].sort_unstable_by_key(|c| (c.card.0, c.instance_id));
+        for slot in &mut self.buf[n..] {
+            *slot = CardInstance::EMPTY;
+        }
     }
 }
 
