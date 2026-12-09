@@ -1,0 +1,1180 @@
+{
+  "schemaVersion": 1,
+  "season": 1,
+  "name": "FlipToons (Season 1)",
+  "expectedStarterSpecies": 5,
+  "expectedStarterDeckSize": 6,
+  "expectedToonSpecies": 25,
+  "expectedToonDeckSize": 53,
+  "priceSlots": [
+    3,
+    4,
+    7,
+    10,
+    15
+  ],
+  "verifiedCompleteCount": 11,
+  "partialCount": 19,
+  "cards": [
+    {
+      "typeArg": 1,
+      "type": "Caterpillar",
+      "name": "CATERPILLAR",
+      "season": 1,
+      "isStarter": true,
+      "rank": 0,
+      "cardCount": 2,
+      "baseFame": 0,
+      "cardColor": "#818181",
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "market_cost",
+          "kind": "self_dismiss_cost_override",
+          "params": {
+            "cost": 3,
+            "defaultCost": 5
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": "COSTS 3 TO DISMISS INSTEAD OF 5",
+        "abilityText": null,
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "verified",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": []
+      }
+    },
+    {
+      "typeArg": 2,
+      "type": "Skunk",
+      "name": "SKUNK",
+      "season": 1,
+      "isStarter": true,
+      "rank": 0,
+      "cardCount": 1,
+      "baseFame": 0,
+      "cardColor": "#818181",
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "after_check_fame",
+          "kind": "least_fame_dismiss_card",
+          "params": {
+            "cost": 0,
+            "strictlyLowestOnly": true,
+            "tieNoEffect": true,
+            "canDismissSelf": true,
+            "costsAction": false
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "IF you have the least fame after the Check Fame phase, dismiss a card in your grid for 0",
+        "fullDescription": "Only one player can benefit from the skunk’s ability each round. In case of a tie, the skunk has no effect. The skunk’s ability can be used to dismiss itself. This ability does not cost an action. If a player benefits from the skunk’s ability, they still take up to two actions in the Market phase."
+      },
+      "verification": {
+        "status": "verified",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": []
+      }
+    },
+    {
+      "typeArg": 3,
+      "type": "Dragonfly",
+      "name": "DRAGONFLY",
+      "season": 1,
+      "isStarter": true,
+      "rank": 0,
+      "cardCount": 1,
+      "baseFame": 0,
+      "cardColor": "#818181",
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "per_unique_adjacent_card",
+          "params": {
+            "famePerMatch": 1,
+            "faceUpOnly": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "+1 PER unique adjacent card",
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "verified",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": []
+      }
+    },
+    {
+      "typeArg": 4,
+      "type": "Bee",
+      "name": "BEE",
+      "season": 1,
+      "isStarter": true,
+      "rank": 0,
+      "cardCount": 1,
+      "baseFame": 1,
+      "cardColor": "#818181",
+      "tags": [],
+      "triggers": [],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": null,
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "verified",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": []
+      }
+    },
+    {
+      "typeArg": 5,
+      "type": "Snail",
+      "name": "SNAIL",
+      "season": 1,
+      "isStarter": true,
+      "rank": 0,
+      "cardCount": 1,
+      "baseFame": 2,
+      "cardColor": "#818181",
+      "tags": [],
+      "triggers": [],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": null,
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "verified",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": []
+      }
+    },
+    {
+      "typeArg": 6,
+      "type": "Ostrich",
+      "name": "OSTRICH",
+      "season": 1,
+      "isStarter": false,
+      "rank": 1,
+      "cardCount": 3,
+      "baseFame": 1,
+      "cardColor": "#4A5F72",
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "on_flip",
+          "kind": "stack_next_revealed_on_self",
+          "params": {
+            "ignoreIfFinalSlot": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "Stack the next revealed card on this card",
+        "fullDescription": "If an ostrich is placed as the final card of a player’s grid, do not reveal or place another card."
+      },
+      "verification": {
+        "status": "verified",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": []
+      }
+    },
+    {
+      "typeArg": 7,
+      "type": "Eagle",
+      "name": "EAGLE",
+      "season": 1,
+      "isStarter": false,
+      "rank": 2,
+      "cardCount": 2,
+      "baseFame": 4,
+      "cardColor": null,
+      "tags": [
+        "cannotBeFlipped"
+      ],
+      "triggers": [
+        {
+          "phase": "on_flip",
+          "kind": "flip_next_placed",
+          "params": {
+            "respectCannotBeFlipped": true,
+            "suppressFlippedAbility": true,
+            "ignoreIfFinalSlot": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": "CANNOT BE FLIPPED",
+        "abilityText": "Flip the next placed card unless it cannotBeFlipped (its ability does not activate)",
+        "fullDescription": "If an eagle is placed as the final card of a player’s grid, do not reveal or place another card."
+      },
+      "verification": {
+        "status": "verified",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [],
+        "notes": "Verified from FlipToons.pdf p.2 Card Anatomy diagram and FAQ; cardColor not in BGA probe."
+      }
+    },
+    {
+      "typeArg": 8,
+      "type": "Donkey",
+      "name": "DONKEY",
+      "season": 1,
+      "isStarter": false,
+      "rank": 3,
+      "cardCount": null,
+      "baseFame": 1,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "if_in_row",
+          "params": {
+            "row": "lower",
+            "slots": [
+              3,
+              4,
+              5
+            ],
+            "bonusFame": 5
+          }
+        },
+        {
+          "phase": "after_market",
+          "kind": "dismiss_self_if_in_row",
+          "params": {
+            "row": "lower",
+            "slots": [
+              3,
+              4,
+              5
+            ],
+            "mandatory": true,
+            "costsAction": false
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "+5 IF in the lower row. If so, dismiss this card after the Market phase",
+        "fullDescription": "If a donkey is placed in the upper row of a grid, it is not dismissed."
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount"
+        ],
+        "notes": "baseFame=1 and bonusFame=+5 read from FlipToons.pdf p.9; cardCount obscured by red X."
+      }
+    },
+    {
+      "typeArg": 9,
+      "type": "Butterfly",
+      "name": "BUTTERFLY",
+      "season": 1,
+      "isStarter": false,
+      "rank": 4,
+      "cardCount": null,
+      "baseFame": 2,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "on_hire",
+          "kind": "dismiss_species_in_grid",
+          "params": {
+            "targetType": "Caterpillar",
+            "cost": 0,
+            "optional": true,
+            "faceUpOnly": true,
+            "costsAction": false
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": "WHEN HIRED, YOU MAY DISMISS A CATERPILLAR",
+        "abilityText": null,
+        "fullDescription": "The butterfly’s ability may only dismiss a face-up caterpillar in the player’s grid."
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount"
+        ],
+        "notes": "baseFame=2 read from FlipToons.pdf p.3; cardCount icon too small to verify unambiguously."
+      }
+    },
+    {
+      "typeArg": 10,
+      "type": "Dog",
+      "name": "DOG",
+      "season": 1,
+      "isStarter": false,
+      "rank": 5,
+      "cardCount": 4,
+      "baseFame": 0,
+      "cardColor": "#8F7E91",
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "if_species_in_market_or_other_grid",
+          "params": {
+            "speciesTypes": [
+              "Dog"
+            ],
+            "bonusFame": 5,
+            "lockedAtCheckFame": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "+5 IF there is at least one DOG in the market or any other player’s grid",
+        "fullDescription": "Fame generated by the dog is not affected by changes to the market in the Market phase."
+      },
+      "verification": {
+        "status": "verified",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": []
+      }
+    },
+    {
+      "typeArg": 11,
+      "type": "Goat",
+      "name": "GOAT",
+      "season": 1,
+      "isStarter": false,
+      "rank": 6,
+      "cardCount": null,
+      "baseFame": 1,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "if_in_row",
+          "params": {
+            "row": "upper",
+            "slots": [
+              0,
+              1,
+              2
+            ],
+            "bonusFame": null,
+            "activeWithMonkeyExtraRow": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "IF in the upper row",
+        "fullDescription": "If a monkey creates a new row above the upper row, the goat’s ability still activates."
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount",
+          "triggers[0].params.bonusFame"
+        ],
+        "notes": "baseFame=1 read from FlipToons.pdf p.5/p.6; bonusFame coin (+2 vs +3) and cardCount too blurry to assert."
+      }
+    },
+    {
+      "typeArg": 12,
+      "type": "Sheep",
+      "name": "SHEEP",
+      "season": 1,
+      "isStarter": false,
+      "rank": 7,
+      "cardCount": null,
+      "baseFame": 1,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "if_in_column",
+          "params": {
+            "column": 1,
+            "bonusFame": 4
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "+4 IF in the middle column",
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount"
+        ],
+        "notes": "baseFame=1 and bonusFame=+4 verified by explicit text in FlipToons.pdf p.4 Check Fame example."
+      }
+    },
+    {
+      "typeArg": 13,
+      "type": "Camel",
+      "name": "CAMEL",
+      "season": 1,
+      "isStarter": false,
+      "rank": 8,
+      "cardCount": null,
+      "baseFame": 2,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "if_most_of_species_across_grids_and_market",
+          "params": {
+            "speciesType": "Camel",
+            "bonusFame": 2,
+            "tiesCountAsMost": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "+2 IF no other player or the market has more CAMELS than you",
+        "fullDescription": "If there is a tie for the most camels in the players’ grids and/or the market, all tied players’ camels generate four fame."
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount"
+        ],
+        "notes": "baseFame=2 and bonusFame=+2 verified by explicit text in FlipToons.pdf p.4 Check Fame example and p.7 FAQ."
+      }
+    },
+    {
+      "typeArg": 14,
+      "type": "Rabbit",
+      "name": "RABBIT",
+      "season": 1,
+      "isStarter": false,
+      "rank": 9,
+      "cardCount": 4,
+      "baseFame": 3,
+      "cardColor": "#AD6871",
+      "tags": [
+        "cannotBeFlipped"
+      ],
+      "triggers": [
+        {
+          "phase": "on_flip",
+          "kind": "stack_on_first_species_or_facedown",
+          "params": {
+            "speciesType": "Rabbit"
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": "CANNOT BE FLIPPED",
+        "abilityText": "Stack this card on top of the first RABBIT or face-down card in your grid, if possible",
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "verified",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": []
+      }
+    },
+    {
+      "typeArg": 15,
+      "type": "Horse",
+      "name": "HORSE",
+      "season": 1,
+      "isStarter": false,
+      "rank": 10,
+      "cardCount": null,
+      "baseFame": null,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "on_hire",
+          "kind": "discard_any_market_and_refill",
+          "params": {
+            "optional": true,
+            "resortByRank": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": "WHEN HIRED, DISCARD ANY NUMBER OF CARDS IN THE MARKET AND REFILL",
+        "abilityText": null,
+        "fullDescription": "If a player hires a horse, immediately discard any number of cards in the market, reveal an equal number of new cards from the deck, and arrange them by rank. Place the discarded cards face-up next to the toon deck."
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": [
+          "cardCount",
+          "baseFame",
+          "tags"
+        ]
+      }
+    },
+    {
+      "typeArg": 16,
+      "type": "Snake",
+      "name": "SNAKE",
+      "season": 1,
+      "isStarter": false,
+      "rank": 11,
+      "cardCount": null,
+      "baseFame": 1,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "on_flip",
+          "kind": "dismiss_top_of_deck_and_stack_top_toon",
+          "params": {
+            "respectCannotBeDismissed": true,
+            "ifCannotDismissPlaceRightOrReturn": true,
+            "activateStackedAsIfHired": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "Dismiss the top card of your deck and stack the top card from the toon deck on this card",
+        "fullDescription": "If the card on top of the player’s deck cannot be dismissed, place it to the right of the snake instead, or return it to the player’s deck if the snake is in the final space of the player’s grid. Activate any special effects and abilities on the stacked card, as if hired in the Market phase. If the stacked card is a peacock, add the fame to the player’s total and take an additional action in the Market phase. If it is a rabbit or turkey, stack it on the snake."
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount"
+        ],
+        "notes": "baseFame=1 read from FlipToons.pdf p.9; cardCount box too low-res to assert with 100% certainty."
+      }
+    },
+    {
+      "typeArg": 17,
+      "type": "Elephant",
+      "name": "ELEPHANT",
+      "season": 1,
+      "isStarter": false,
+      "rank": 12,
+      "cardCount": 2,
+      "baseFame": 7,
+      "cardColor": "#787A89",
+      "tags": [
+        "cannotBeFlipped"
+      ],
+      "triggers": [
+        {
+          "phase": "on_flip",
+          "kind": "flip_previous_placed",
+          "params": {
+            "respectCannotBeFlipped": true,
+            "ignoreIfFirstCard": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": "CANNOT BE FLIPPED",
+        "abilityText": "Flip the previously placed card (unless it cannotBeFlipped)",
+        "fullDescription": "If an elephant is the first card placed in a player’s grid, ignore its ability."
+      },
+      "verification": {
+        "status": "verified",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": []
+      }
+    },
+    {
+      "typeArg": 18,
+      "type": "Rooster",
+      "name": "ROOSTER",
+      "season": 1,
+      "isStarter": false,
+      "rank": 13,
+      "cardCount": null,
+      "baseFame": 0,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "per_card_rank_lte",
+          "params": {
+            "maxRank": 13,
+            "famePerMatch": 1,
+            "includeSelf": true,
+            "faceUpOnly": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "+1 PER card rank 13 or lower (including this card)",
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount"
+        ],
+        "notes": "baseFame=0 and famePerMatch=+1 read from FlipToons.pdf p.3/p.5/p.6."
+      }
+    },
+    {
+      "typeArg": 19,
+      "type": "Cat",
+      "name": "CAT",
+      "season": 1,
+      "isStarter": false,
+      "rank": 14,
+      "cardCount": null,
+      "baseFame": null,
+      "cardColor": null,
+      "tags": [
+        "cannotBeDismissed"
+      ],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "per_starting_card_in_dismissed",
+          "params": {
+            "famePerMatch": null
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": "CANNOT BE DISMISSED",
+        "abilityText": "PER Starting Card in your dismissed Cards",
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount",
+          "baseFame",
+          "triggers[0].params.famePerMatch"
+        ]
+      }
+    },
+    {
+      "typeArg": 20,
+      "type": "Alligator",
+      "name": "ALLIGATOR",
+      "season": 1,
+      "isStarter": false,
+      "rank": 15,
+      "cardCount": 2,
+      "baseFame": 6,
+      "cardColor": "#5D7953",
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "after_market",
+          "kind": "dismiss_adjacent_right",
+          "params": {
+            "chooseOneIfStack": true,
+            "targetGeneratesFameBeforeDismiss": true,
+            "mandatory": true,
+            "costsAction": false
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "After the Market phase, dismiss one card adjacent to the right of this card",
+        "fullDescription": "The target of the alligator’s ability generates fame in the Check Fame phase which can be spent in the Market phase, even though the target is dismissed at the end of the Market phase. If the target of the alligator’s ability is a stack, dismiss any one card in the stack."
+      },
+      "verification": {
+        "status": "verified",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": []
+      }
+    },
+    {
+      "typeArg": 21,
+      "type": "Lion",
+      "name": "LION",
+      "season": 1,
+      "isStarter": false,
+      "rank": 16,
+      "cardCount": null,
+      "baseFame": null,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "if_all_adjacent_rank_lte",
+          "params": {
+            "maxRank": 16,
+            "bonusFame": null
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "IF all adjacent cards are rank 16 or lower",
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount",
+          "baseFame",
+          "tags",
+          "triggers[0].params.bonusFame"
+        ]
+      }
+    },
+    {
+      "typeArg": 22,
+      "type": "Monkey",
+      "name": "MONKEY",
+      "season": 1,
+      "isStarter": false,
+      "rank": 17,
+      "cardCount": null,
+      "baseFame": null,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "on_flip",
+          "kind": "move_self_to_row_above_if_upper_row",
+          "params": {
+            "upperRowSlots": [
+              0,
+              1,
+              2
+            ],
+            "slotStep": -3,
+            "vacatesOriginalSlot": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "If placed in the upper row, move this card to a row above",
+        "fullDescription": "When a monkey is placed in the upper row of a player’s grid, move the card above the upper row, creating an additional row. Place the next revealed card in the space the monkey was originally placed. This additional row is considered part of the player’s grid, but does not fill one of the six slots of the player’s grid and is not considered the “upper row”."
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": [
+          "cardCount",
+          "baseFame",
+          "tags"
+        ]
+      }
+    },
+    {
+      "typeArg": 23,
+      "type": "Pig",
+      "name": "PIG",
+      "season": 1,
+      "isStarter": false,
+      "rank": 18,
+      "cardCount": null,
+      "baseFame": null,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "on_hire",
+          "kind": "place_in_any_deck",
+          "params": {
+            "allowAnyPlayerDeck": true,
+            "allowToonDeckWithShuffle": true
+          }
+        },
+        {
+          "phase": "on_dismiss",
+          "kind": "place_in_any_deck",
+          "params": {
+            "allowAnyPlayerDeck": true,
+            "allowToonDeckWithShuffle": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": "WHEN HIRED OR DISMISSED, PLACE THIS CARD IN ANY DECK",
+        "abilityText": null,
+        "fullDescription": "The pig can be placed in any player’s deck or back in the toon deck. Shuffle the deck if placed in the toon deck."
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": [
+          "cardCount",
+          "baseFame",
+          "tags"
+        ]
+      }
+    },
+    {
+      "typeArg": 24,
+      "type": "Peacock",
+      "name": "PEACOCK",
+      "season": 1,
+      "isStarter": false,
+      "rank": 19,
+      "cardCount": null,
+      "baseFame": 5,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "on_hire",
+          "kind": "gain_fame_and_bonus_market_action",
+          "params": {
+            "bonusFame": null,
+            "bonusActions": 1
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": "WHEN HIRED, GAIN ? AND TAKE A BONUS MARKET ACTION",
+        "abilityText": null,
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount",
+          "triggers[0].params.bonusFame"
+        ],
+        "notes": "baseFame=5 read from FlipToons.pdf p.9; on-hire bonusFame coin inside dark banner and cardCount too low-res to assert."
+      }
+    },
+    {
+      "typeArg": 25,
+      "type": "Turkey",
+      "name": "TURKEY",
+      "season": 1,
+      "isStarter": false,
+      "rank": 20,
+      "cardCount": null,
+      "baseFame": null,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "on_flip",
+          "kind": "stack_on_previous",
+          "params": {
+            "ignoreIfFirstCard": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "Stack this card on the previous placed card",
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount",
+          "baseFame",
+          "tags"
+        ]
+      }
+    },
+    {
+      "typeArg": 26,
+      "type": "Bull",
+      "name": "BULL",
+      "season": 1,
+      "isStarter": false,
+      "rank": 21,
+      "cardCount": null,
+      "baseFame": 3,
+      "cardColor": null,
+      "tags": [
+        "cannotBeFlipped"
+      ],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "if_any_facedown_in_grid",
+          "params": {
+            "bonusFame": null
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": "CANNOT BE FLIPPED",
+        "abilityText": "IF one or more cards in your grid are face down",
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount",
+          "triggers[0].params.bonusFame"
+        ],
+        "notes": "baseFame=3 and cannotBeFlipped read from FlipToons.pdf p.5; bonusFame coin and cardCount too blurry to assert."
+      }
+    },
+    {
+      "typeArg": 27,
+      "type": "Tiger",
+      "name": "TIGER",
+      "season": 1,
+      "isStarter": false,
+      "rank": 22,
+      "cardCount": null,
+      "baseFame": 3,
+      "cardColor": null,
+      "tags": [
+        "cannotBeDismissed"
+      ],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "per_card_in_dismissed",
+          "params": {
+            "famePerMatch": 1
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": "CANNOT BE DISMISSED",
+        "abilityText": "+1 PER card in your dismissed cards",
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount"
+        ],
+        "notes": "baseFame=3, famePerMatch=+1, and cannotBeDismissed read from FlipToons.pdf p.9; cardCount obscured by red X."
+      }
+    },
+    {
+      "typeArg": 28,
+      "type": "Deer",
+      "name": "DEER",
+      "season": 1,
+      "isStarter": false,
+      "rank": 23,
+      "cardCount": null,
+      "baseFame": null,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "if_all_faceup_in_grid_unique",
+          "params": {
+            "bonusFame": null
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "IF each face-up card in your grid is unique",
+        "fullDescription": null
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount",
+          "baseFame",
+          "tags",
+          "triggers[0].params.bonusFame"
+        ]
+      }
+    },
+    {
+      "typeArg": 29,
+      "type": "Bear",
+      "name": "BEAR",
+      "season": 1,
+      "isStarter": false,
+      "rank": 24,
+      "cardCount": null,
+      "baseFame": 1,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "per_faceup_card_in_grid",
+          "params": {
+            "famePerMatch": 1,
+            "includeSelf": true,
+            "countStackedFaceUp": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "+1 PER face-up card in your grid",
+        "fullDescription": "The bear counts all face-up stacked cards as well as itself."
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          ".scratch/FlipToons.pdf",
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+        ],
+        "missingFields": [
+          "cardCount"
+        ],
+        "notes": "baseFame=1 and famePerMatch=+1 read from FlipToons.pdf p.3."
+      }
+    },
+    {
+      "typeArg": 30,
+      "type": "Cow",
+      "name": "COW",
+      "season": 1,
+      "isStarter": false,
+      "rank": 25,
+      "cardCount": null,
+      "baseFame": null,
+      "cardColor": null,
+      "tags": [],
+      "triggers": [
+        {
+          "phase": "check_fame",
+          "kind": "copy_one_adjacent_card_fame",
+          "params": {
+            "chooseAnyInAdjacentStack": true
+          }
+        }
+      ],
+      "raw": {
+        "specialAbilityText": null,
+        "abilityText": "Copy the fame of one adjacent card",
+        "fullDescription": "If there is a stack adjacent to a cow, you may copy any one card’s fame in the stack."
+      },
+      "verification": {
+        "status": "partial",
+        "sources": [
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js",
+          ".scratch/FlipToons.pdf"
+        ],
+        "missingFields": [
+          "cardCount",
+          "baseFame",
+          "tags"
+        ]
+      }
+    }
+  ]
+}
