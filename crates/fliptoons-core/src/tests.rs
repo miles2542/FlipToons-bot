@@ -740,3 +740,216 @@ fn s1_skunk_eagle_butterfly_dog_horse_snake_pig_invariants() {
     assert_eq!(sg.stacks[bga_slot_to_idx(0).unwrap()].len(), 2); // Snake + Peacock stacked!
     assert_eq!(out.bonus_actions_from_snake_peacock, 1);
 }
+
+#[test]
+fn final_flip_solver_dedup_critics_choice_peacock_raccoon_and_joint_path() {
+    use crate::solver::{enumerate_market_turn_candidates, solve_final_flip};
+
+    let r = reg();
+    // 1. Deduplication & Critic's Choice effect on identical decks.
+    let mut gs = GameState::new(&r, Season::Season2, 2, 7, 11);
+    gs.final_flip_triggered = true;
+    gs.phase = Phase::Market;
+    gs.subphase = SubPhase::MarketAction;
+    gs.active_player = 0;
+    gs.players[0].deck = deck_of(&[
+        CardId::LADYBUG, CardId::GRASSHOPPER, CardId::SPIDER,
+        CardId::GOLDFISH, CardId::MOLE, CardId::HEN,
+    ]);
+    gs.players[1].deck = deck_of(&[
+        CardId::LADYBUG, CardId::GRASSHOPPER, CardId::SPIDER,
+        CardId::GOLDFISH, CardId::MOLE, CardId::HEN,
+    ]);
+    gs.players[0].grid.clear();
+    gs.players[1].grid.clear();
+    gs.players[0].spendable_fame = 20;
+    gs.players[0].actions_remaining = 2;
+    gs.players[0].total_actions = 2;
+    gs.market = [
+        Some(CardInstance::new(CardId::SALAMANDER, 200)),
+        Some(CardInstance::new(CardId::GOLDFISH, 201)),
+        None,
+        None,
+        None,
+    ];
+
+    // Hiring slot 0 then 1 vs slot 1 then 0 should deduplicate to a single candidate!
+    let (cands, explored) = enumerate_market_turn_candidates(&gs, &r, 256);
+    assert!(cands.len() < explored || cands.len() == 4); // Pass, Hire0, Hire1, Hire0+Hire1
+    assert_eq!(cands.len(), 4);
+
+    // Critic's Choice (+3) strictly increases win probability for seat 0 vs identical opponent.
+    gs.critics_choice = None;
+    let sol_no_cc = solve_final_flip(&gs, &r, 1_000, 99);
+    gs.critics_choice = Some(0);
+    let sol_with_cc = solve_final_flip(&gs, &r, 1_000, 99);
+    assert!(sol_with_cc.candidates[0].win_prob > sol_no_cc.candidates[0].win_prob);
+
+    // Verify descending sort by (win_prob, expected_margin).
+    for w in sol_with_cc.candidates.windows(2) {
+        assert!(
+            w[0].win_prob > w[1].win_prob
+                || (w[0].win_prob == w[1].win_prob && w[0].expected_margin >= w[1].expected_margin)
+        );
+    }
+
+    // 2. Peacock (+1 bonus action) + Raccoon (free hire from dismissed) enumeration.
+    let mut gs_pr = GameState::new(&r, Season::Combined, 2, 13, 17);
+    gs_pr.final_flip_triggered = true;
+    gs_pr.phase = Phase::Market;
+    gs_pr.subphase = SubPhase::MarketAction;
+    gs_pr.active_player = 0;
+    gs_pr.players[0].grid.clear();
+    gs_pr.players[1].grid.clear();
+    gs_pr.players[0].spendable_fame = 30;
+    gs_pr.players[0].actions_remaining = 1;
+    gs_pr.players[0].total_actions = 1;
+    gs_pr.players[1].dismissed.push(CardInstance::new(CardId::SHARK, 300));
+    gs_pr.market = [
+        Some(CardInstance::new(CardId::PEACOCK, 301)),
+        Some(CardInstance::new(CardId::RACCOON, 302)),
+        None,
+        None,
+        None,
+    ];
+    let (pr_cands, _) = enumerate_market_turn_candidates(&gs_pr, &r, 256);
+    // Must find the Peacock -> Raccoon -> RaccoonChoose(Some((1, 0))) -> Pass combo!
+    let found_combo = pr_cands.iter().any(|c| {
+        c.actions.contains(&Action::HireMarketSlot(0))
+            && c.actions.contains(&Action::HireMarketSlot(1))
+            && c.actions.contains(&Action::RaccoonChoose(Some((1, 0))))
+    });
+    assert!(found_combo, "Peacock + Raccoon multi-action combo not enumerated");
+
+    // 3. Joint rollout path with cross-player Fox/Hen and Pig placement.
+    let mut gs_joint = GameState::new(&r, Season::Combined, 2, 19, 23);
+    gs_joint.final_flip_triggered = true;
+    gs_joint.phase = Phase::Market;
+    gs_joint.subphase = SubPhase::MarketAction;
+    gs_joint.active_player = 0;
+    gs_joint.players[0].deck = deck_of(&[
+        CardId::FOX, CardId::HEN, CardId::LADYBUG, CardId::SPIDER, CardId::GOLDFISH, CardId::SHARK,
+    ]);
+    gs_joint.players[1].deck = deck_of(&[
+        CardId::FOX, CardId::LADYBUG, CardId::SPIDER, CardId::GOLDFISH, CardId::MOLE, CardId::RAT,
+    ]);
+    gs_joint.players[0].grid.clear();
+    gs_joint.players[1].grid.clear();
+    gs_joint.players[0].spendable_fame = 10;
+    gs_joint.players[0].actions_remaining = 1;
+    gs_joint.players[0].total_actions = 1;
+    gs_joint.market = [
+        Some(CardInstance::new(CardId::PIG, 400)),
+        None,
+        None,
+        None,
+        None,
+    ];
+    let sol_joint = solve_final_flip(&gs_joint, &r, 500, 123);
+    assert!(sol_joint.unique_candidates >= 4); // Pass + Pig->{0, 1, None}
+    // Placing Pig in opponent's deck (seat 1) should beat placing Pig in own deck (seat 0).
+    let wp_opp = sol_joint
+        .candidates
+        .iter()
+        .find(|c| c.actions.contains(&Action::PigPlaceInDeck(Some(1))))
+        .unwrap()
+        .win_prob;
+    let wp_self = sol_joint
+        .candidates
+        .iter()
+        .find(|c| c.actions.contains(&Action::PigPlaceInDeck(Some(0))))
+        .unwrap()
+        .win_prob;
+    assert!(wp_opp >= wp_self);
+}
+
+#[test]
+fn crn_tournament_determinism_and_stats_contracts() {
+    use crate::bot::{Bot, McEvBot, McEvBotConfig, RandomBot};
+    use crate::eval::{elo_delta, run_crn_tournament, wilson_ci_95, CrnTournamentConfig};
+
+    let (lo, hi) = wilson_ci_95(95, 100);
+    assert!(lo > 0.88 && lo < 0.95 && hi > 0.95 && hi < 0.99);
+    assert!((elo_delta(0.5, 2)).abs() < 1e-6);
+    assert!((elo_delta(0.25, 4)).abs() < 1e-6);
+
+    let r = reg();
+    let cfg = CrnTournamentConfig {
+        num_players: 2,
+        season: Season::Season2,
+        verified_only: false,
+        num_seeds: 4,
+        base_seed: 2026,
+    };
+    let bot_cfg = McEvBotConfig {
+        midgame_rollouts: 16,
+        final_flip_rollouts: 64,
+        max_candidates: 64,
+    };
+
+    let run1 = run_crn_tournament(
+        cfg,
+        &r,
+        || Box::new(McEvBot::with_config(bot_cfg)) as Box<dyn Bot>,
+        || Box::new(RandomBot::new()) as Box<dyn Bot>,
+    );
+    let run2 = run_crn_tournament(
+        cfg,
+        &r,
+        || Box::new(McEvBot::with_config(bot_cfg)) as Box<dyn Bot>,
+        || Box::new(RandomBot::new()) as Box<dyn Bot>,
+    );
+    assert_eq!(run1, run2);
+    assert_eq!(run1.total_games, 8);
+}
+
+#[test]
+fn regression_4p_market_depletion_stalemate_and_stack_overflow_conservation() {
+    use crate::eval::run_fuzz_suite;
+    use crate::grid::MAX_STACK;
+
+    let r = reg();
+
+    // Regression 1: 4P structural stalemate (toon_deck=0, market_count=1 at price 15,
+    // all 4 players have 3 cards (<4 manual dismiss floor) and max fame < 15) must terminate cleanly.
+    let mut gs = GameState::new(&r, Season::Season2, 4, 1, 2);
+    gs.toon_deck.clear();
+    gs.market = [None, None, None, None, Some(CardInstance::new(CardId::SLOTH, 999))];
+    for s in 0..4 {
+        gs.players[s].deck = deck_of(&[CardId::MOSQUITO, CardId::MOSQUITO, CardId::LADYBUG]);
+        gs.players[s].grid.clear();
+        gs.players[s].dismissed.clear();
+    }
+    let expected_cards = gs.total_card_count();
+    let mut steps = 0usize;
+    loop {
+        gs.advance_until_decision(&r);
+        assert_eq!(gs.total_card_count(), expected_cards);
+        if gs.phase == Phase::GameOver {
+            break;
+        }
+        let legal = gs.legal_actions(&r, false);
+        assert_eq!(legal, vec![Action::PassMarketTurn]);
+        gs.apply_action(&r, Action::PassMarketTurn).unwrap();
+        steps += 1;
+        assert!(steps < 100, "Stalemate did not terminate cleanly");
+    }
+    assert!(gs.winner.is_some());
+
+    // Regression 2: Stack overflow (> MAX_STACK) never drops cards.
+    let mut overflow_cards = vec![CardId::LADYBUG];
+    for _ in 0..(MAX_STACK + 4) {
+        overflow_cards.push(CardId::RAT);
+    }
+    let mut d = deck_of(&overflow_cards);
+    let initial_len = d.len();
+    let mut g = PlayerGrid::new();
+    let mut dis = DismissedPile::new();
+    execute_player_flip(&r, &mut d, &mut g, &mut dis, None);
+    assert_eq!(d.len() + g.total_cards() + dis.len(), initial_len);
+
+    // Fuzz smoke suite across 2P/3P/4P (Season 2 + verified Season 1).
+    let fuzz = run_fuzz_suite(&r, 300, 1337).expect("Fuzz smoke test failed");
+    assert_eq!(fuzz.games_completed, 300);
+    assert!(fuzz.total_steps > 5_000);
+}

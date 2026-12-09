@@ -107,6 +107,7 @@ pub fn execute_player_flip(
         gcard.face_down = flipped_by_prev;
 
         let Some(placed_depth) = grid.stacks[placed_slot].push(gcard) else {
+            deck.push_bottom(inst);
             break;
         };
 
@@ -125,10 +126,14 @@ pub fn execute_player_flip(
             }
             OnFlipKind::StackOnPrevious => {
                 if let Some((prev_slot, _)) = last_placed {
-                    if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
-                        if let Some(new_depth) = grid.stacks[prev_slot].push(moved) {
-                            last_placed = Some((prev_slot, new_depth));
+                    if prev_slot != placed_slot && grid.stacks[prev_slot].len() < MAX_STACK {
+                        if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
+                            if let Some(new_depth) = grid.stacks[prev_slot].push(moved) {
+                                last_placed = Some((prev_slot, new_depth));
+                            }
                         }
+                    } else {
+                        last_placed = Some((placed_slot, placed_depth));
                     }
                 } else {
                     last_placed = Some((placed_slot, placed_depth));
@@ -163,10 +168,14 @@ pub fn execute_player_flip(
                             prev_card.face_down = true;
                         }
                     }
-                    if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
-                        if let Some(new_depth) = grid.stacks[prev_slot].push(moved) {
-                            last_placed = Some((prev_slot, new_depth));
+                    if prev_slot != placed_slot && grid.stacks[prev_slot].len() < MAX_STACK {
+                        if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
+                            if let Some(new_depth) = grid.stacks[prev_slot].push(moved) {
+                                last_placed = Some((prev_slot, new_depth));
+                            }
                         }
+                    } else {
+                        last_placed = Some((placed_slot, placed_depth));
                     }
                 } else {
                     last_placed = Some((placed_slot, placed_depth));
@@ -188,10 +197,14 @@ pub fn execute_player_flip(
             OnFlipKind::StackAboveIfLowerRow => {
                 if is_lower_row(placed_slot) {
                     let target_slot = placed_slot - 3;
-                    if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
-                        if let Some(new_depth) = grid.stacks[target_slot].push(moved) {
-                            last_placed = Some((target_slot, new_depth));
+                    if grid.stacks[target_slot].len() < MAX_STACK {
+                        if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
+                            if let Some(new_depth) = grid.stacks[target_slot].push(moved) {
+                                last_placed = Some((target_slot, new_depth));
+                            }
                         }
+                    } else {
+                        last_placed = Some((placed_slot, placed_depth));
                     }
                 } else {
                     last_placed = Some((placed_slot, placed_depth));
@@ -203,10 +216,14 @@ pub fn execute_player_flip(
                     let target_slot = grid
                         .find_empty_slot_above(placed_slot)
                         .unwrap_or(placed_slot - 3);
-                    if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
-                        if let Some(new_depth) = grid.stacks[target_slot].push(moved) {
-                            last_placed = Some((target_slot, new_depth));
+                    if target_slot != placed_slot && grid.stacks[target_slot].len() < MAX_STACK {
+                        if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
+                            if let Some(new_depth) = grid.stacks[target_slot].push(moved) {
+                                last_placed = Some((target_slot, new_depth));
+                            }
                         }
+                    } else {
+                        last_placed = Some((placed_slot, placed_depth));
                     }
                 } else {
                     last_placed = Some((placed_slot, placed_depth));
@@ -249,15 +266,19 @@ pub fn execute_player_flip(
                         .get(prev_depth)
                         .map(|c| registry.get(c.card).cannot_be_returned())
                         .unwrap_or(false);
-                    if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
-                        if !prev_cannot_return {
-                            if let Some(ret) = grid.stacks[prev_slot].remove_at(prev_depth) {
-                                deck.push_bottom(ret.to_instance());
+                    if prev_slot != placed_slot && (!prev_cannot_return || grid.stacks[prev_slot].len() < MAX_STACK) {
+                        if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
+                            if !prev_cannot_return {
+                                if let Some(ret) = grid.stacks[prev_slot].remove_at(prev_depth) {
+                                    deck.push_bottom(ret.to_instance());
+                                }
+                            }
+                            if let Some(new_depth) = grid.stacks[prev_slot].push(moved) {
+                                last_placed = Some((prev_slot, new_depth));
                             }
                         }
-                        if let Some(new_depth) = grid.stacks[prev_slot].push(moved) {
-                            last_placed = Some((prev_slot, new_depth));
-                        }
+                    } else {
+                        last_placed = Some((placed_slot, placed_depth));
                     }
                 } else {
                     last_placed = Some((placed_slot, placed_depth));
@@ -274,15 +295,19 @@ pub fn execute_player_flip(
                         .get(low_depth)
                         .map(|c| registry.get(c.card).cannot_be_returned())
                         .unwrap_or(false);
-                    if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
-                        if !low_cannot_return {
-                            if let Some(ret) = grid.stacks[low_slot].remove_at(low_depth) {
-                                deck.push_bottom(ret.to_instance());
+                    if low_slot != placed_slot && (!low_cannot_return || grid.stacks[low_slot].len() < MAX_STACK) {
+                        if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
+                            if !low_cannot_return {
+                                if let Some(ret) = grid.stacks[low_slot].remove_at(low_depth) {
+                                    deck.push_bottom(ret.to_instance());
+                                }
+                            }
+                            if let Some(new_depth) = grid.stacks[low_slot].push(moved) {
+                                last_placed = Some((low_slot, new_depth));
                             }
                         }
-                        if let Some(new_depth) = grid.stacks[low_slot].push(moved) {
-                            last_placed = Some((low_slot, new_depth));
-                        }
+                    } else {
+                        last_placed = Some((placed_slot, placed_depth));
                     }
                 } else {
                     last_placed = Some((placed_slot, placed_depth));
@@ -343,7 +368,9 @@ pub fn execute_player_flip(
                     } else if placed_slot < NUM_GRID_SLOTS - 1
                         && grid.stacks[placed_slot + 1].is_empty()
                     {
-                        grid.stacks[placed_slot + 1].push(GridCard::from_instance(top));
+                        if grid.stacks[placed_slot + 1].push(GridCard::from_instance(top)).is_none() {
+                            deck.push_bottom(top);
+                        }
                     } else {
                         deck.push_bottom(top);
                     }
@@ -355,6 +382,9 @@ pub fn execute_player_flip(
                             grid.stacks[placed_slot].push(GridCard::from_instance(top_toon))
                         {
                             last_placed = Some((placed_slot, new_depth));
+                        } else {
+                            deck.push_bottom(top_toon);
+                            last_placed = Some((placed_slot, placed_depth));
                         }
                         if let OnHireKind::GainFameAndBonusAction {
                             bonus_fame,

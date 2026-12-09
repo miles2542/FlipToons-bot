@@ -208,6 +208,9 @@ pub struct GameState {
     pub rng: SplitRng,
     pub horse_discard_mask: u8,
     pub pending_after_flip_crows: [u8; MAX_PLAYERS],
+    pub tiebreaker_rounds: u8,
+    pub stale_rounds: u8,
+    pub any_market_action_this_round: bool,
 }
 
 impl GameState {
@@ -217,6 +220,17 @@ impl GameState {
         num_players: u8,
         market_seed: u64,
         flip_seed: u64,
+    ) -> Self {
+        Self::new_with_options(registry, season, num_players, market_seed, flip_seed, false)
+    }
+
+    pub fn new_with_options(
+        registry: &CardRegistry,
+        season: Season,
+        num_players: u8,
+        market_seed: u64,
+        flip_seed: u64,
+        verified_only: bool,
     ) -> Self {
         assert!(
             (2..=MAX_PLAYERS as u8).contains(&num_players),
@@ -237,6 +251,9 @@ impl GameState {
         let mut toon_deck = ToonDeck::new();
         for def in registry.all_cards() {
             if def.is_starter {
+                continue;
+            }
+            if verified_only && !def.verified {
                 continue;
             }
             let include = match season {
@@ -275,6 +292,9 @@ impl GameState {
             rng,
             horse_discard_mask: 0,
             pending_after_flip_crows: [0; MAX_PLAYERS],
+            tiebreaker_rounds: 0,
+            stale_rounds: 0,
+            any_market_action_this_round: false,
         };
         state.refill_and_sort_market(registry);
         state
@@ -460,8 +480,29 @@ impl GameState {
                 self.winner = Some(best_seat);
                 self.phase = Phase::GameOver;
                 self.subphase = SubPhase::None;
+            } else if self.tiebreaker_rounds >= 32 {
+                // Guard against deterministic infinite tiebreakers (e.g. identical 4-card decks).
+                let mut fallback_seat = best_seat;
+                if let Some(cc) = self.critics_choice {
+                    if self.players[cc as usize].in_tiebreaker && fames[cc as usize] == best_fame {
+                        fallback_seat = cc;
+                    }
+                } else {
+                    for offset in 0..n {
+                        let s = ((self.first_player as usize) + offset) % n;
+                        if self.players[s].in_tiebreaker && fames[s] == best_fame {
+                            fallback_seat = s as u8;
+                            break;
+                        }
+                    }
+                }
+                self.players[fallback_seat as usize].score += 1;
+                self.winner = Some(fallback_seat);
+                self.phase = Phase::GameOver;
+                self.subphase = SubPhase::None;
             } else {
                 // Tiebreaker: only tied players collect & reshuffle for another Final Flip.
+                self.tiebreaker_rounds += 1;
                 for seat in 0..n {
                     self.players[seat].in_tiebreaker =
                         self.players[seat].in_tiebreaker && fames[seat] == best_fame;
@@ -773,6 +814,7 @@ impl GameState {
                 p.spendable_fame -= MARKET_PRICES[slot];
                 p.actions_remaining -= 1;
                 p.actions_performed += 1;
+                self.any_market_action_this_round = true;
 
                 let def = registry.get(card.card);
                 match def.on_hire {
@@ -846,6 +888,7 @@ impl GameState {
                 p.spendable_fame -= cost;
                 p.actions_remaining -= 1;
                 p.actions_performed += 1;
+                self.any_market_action_this_round = true;
 
                 let def = registry.get(gc.card);
                 match def.on_dismiss {
@@ -1190,10 +1233,20 @@ impl GameState {
             self.refill_and_sort_market(registry);
         }
 
+        if self.any_market_action_this_round {
+            self.stale_rounds = 0;
+        } else {
+            self.stale_rounds = self.stale_rounds.saturating_add(1);
+        }
+        self.any_market_action_this_round = false;
+
+        let stalemate = (self.toon_deck.is_empty() && self.stale_rounds >= 3)
+            || self.stale_rounds >= 10;
+
         self.first_player = ((self.first_player as usize + 1) % n) as u8;
         self.round += 1;
 
-        if self.final_flip_triggered || self.market_count() == 0 {
+        if self.final_flip_triggered || self.market_count() == 0 || stalemate {
             self.is_final_flip = true;
             for seat in 0..n {
                 self.players[seat].in_tiebreaker = true;
@@ -1203,5 +1256,160 @@ impl GameState {
             self.phase = Phase::Flip;
         }
         self.subphase = SubPhase::None;
+    }
+
+    /// Exact total number of cards across all zones (including any in-flight Pig card).
+    pub fn total_card_count(&self) -> usize {
+        let mut total = self.market_count() + self.toon_deck.len() + self.market_discard_count as usize;
+        for seat in 0..self.num_players as usize {
+            let p = &self.players[seat];
+            total += p.deck.len() + p.grid.total_cards() + p.dismissed.len();
+        }
+        if matches!(self.subphase, SubPhase::PigPlacement { .. }) {
+            total += 1;
+        }
+        total
+    }
+
+    /// Enumerates all legal actions for the active player in the current phase/subphase.
+    pub fn legal_actions(&self, registry: &CardRegistry, include_undo: bool) -> Vec<Action> {
+        let mut out = Vec::with_capacity(20);
+        match self.subphase {
+            SubPhase::None => {}
+            SubPhase::MarketAction => {
+                if self.phase != Phase::Market {
+                    return out;
+                }
+                let p = &self.players[self.active_player as usize];
+                if p.actions_remaining > 0 {
+                    for slot in 0..MARKET_SLOTS {
+                        if self.market[slot].is_some() && p.spendable_fame >= MARKET_PRICES[slot] {
+                            out.push(Action::HireMarketSlot(slot));
+                        }
+                    }
+                    if p.total_owned_cards() >= MIN_DECK_SIZE_FOR_MANUAL_DISMISS {
+                        for slot_idx in 0..NUM_GRID_SLOTS {
+                            let slen = p.grid.stacks[slot_idx].len();
+                            for depth in 0..slen {
+                                if let Some(cost) = p.grid.dismiss_cost(registry, slot_idx, depth) {
+                                    if p.spendable_fame >= cost {
+                                        out.push(Action::DismissGridCard { slot_idx, depth });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if include_undo && !self.undo_stack.is_empty() {
+                    out.push(Action::UndoLast);
+                }
+                out.push(Action::PassMarketTurn);
+            }
+            SubPhase::CrowHire { .. } => {
+                for slot in 0..MARKET_SLOTS {
+                    if self.market[slot].is_some() {
+                        out.push(Action::CrowChoose(Some(slot)));
+                    }
+                }
+                out.push(Action::CrowChoose(None));
+            }
+            SubPhase::PantherDismiss { seat } => {
+                let grid = &self.players[seat as usize].grid;
+                for slot_idx in 0..NUM_GRID_SLOTS {
+                    for (depth, gc) in grid.stacks[slot_idx].as_slice().iter().enumerate() {
+                        if !gc.face_down && !registry.get(gc.card).cannot_be_dismissed() {
+                            out.push(Action::TargetGridCard(Some((slot_idx, depth))));
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    out.push(Action::TargetGridCard(None));
+                }
+            }
+            SubPhase::SkunkDismiss { seat } => {
+                let grid = &self.players[seat as usize].grid;
+                for slot_idx in 0..NUM_GRID_SLOTS {
+                    for (depth, gc) in grid.stacks[slot_idx].as_slice().iter().enumerate() {
+                        if !gc.face_down && !registry.get(gc.card).cannot_be_dismissed() {
+                            out.push(Action::TargetGridCard(Some((slot_idx, depth))));
+                        }
+                    }
+                }
+                out.push(Action::TargetGridCard(None));
+            }
+            SubPhase::ButterflyDismiss { seat } => {
+                let grid = &self.players[seat as usize].grid;
+                for slot_idx in 0..NUM_GRID_SLOTS {
+                    for (depth, gc) in grid.stacks[slot_idx].as_slice().iter().enumerate() {
+                        if !gc.face_down && gc.card == CardId::CATERPILLAR {
+                            out.push(Action::TargetGridCard(Some((slot_idx, depth))));
+                        }
+                    }
+                }
+                out.push(Action::TargetGridCard(None));
+            }
+            SubPhase::AlligatorDismiss { seat, target_slot } => {
+                let slot_idx = target_slot as usize;
+                let stack = &self.players[seat as usize].grid.stacks[slot_idx];
+                for (depth, gc) in stack.as_slice().iter().enumerate() {
+                    if !registry.get(gc.card).cannot_be_dismissed() {
+                        out.push(Action::TargetGridCard(Some((slot_idx, depth))));
+                    }
+                }
+            }
+            SubPhase::RaccoonHire { .. } => {
+                for owner in 0..self.num_players {
+                    let dlen = self.players[owner as usize].dismissed.len();
+                    for idx in 0..dlen {
+                        out.push(Action::RaccoonChoose(Some((owner, idx))));
+                    }
+                }
+                out.push(Action::RaccoonChoose(None));
+            }
+            SubPhase::HorseMarketCycle { .. } => {
+                out.push(Action::HorseDiscardSlot(false));
+                out.push(Action::HorseDiscardSlot(true));
+            }
+            SubPhase::PigPlacement { .. } => {
+                for seat in 0..self.num_players {
+                    out.push(Action::PigPlaceInDeck(Some(seat)));
+                }
+                out.push(Action::PigPlaceInDeck(None));
+            }
+        }
+        out
+    }
+
+    /// Advances all automatic (non-decision) phases until either `Phase::GameOver`
+    /// or a player decision is required (`subphase != SubPhase::None`).
+    pub fn advance_until_decision(&mut self, registry: &CardRegistry) {
+        loop {
+            match self.phase {
+                Phase::Flip | Phase::FinalFlip => {
+                    self.run_flip_phase(registry);
+                }
+                Phase::CheckFame => {
+                    self.resolve_check_fame(registry);
+                }
+                Phase::AfterMarket => {
+                    self.resolve_after_market(registry);
+                }
+                Phase::Cleanup => {
+                    self.resolve_cleanup(registry);
+                }
+                Phase::AfterFlip | Phase::Market => {
+                    if self.subphase != SubPhase::None {
+                        return;
+                    }
+                    // Defensive fallback if subphase is None in Market/AfterFlip.
+                    if self.phase == Phase::AfterFlip {
+                        self.phase = Phase::CheckFame;
+                    } else {
+                        self.phase = Phase::AfterMarket;
+                    }
+                }
+                Phase::GameOver => return,
+            }
+        }
     }
 }
