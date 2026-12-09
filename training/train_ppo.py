@@ -1,0 +1,930 @@
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+import random
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+import fliptoons_py
+from .export_weights import export_f16_file
+from .model import (
+    F_GLOBAL,
+    F_SEAT,
+    MAX_PLAYERS,
+    NUM_ACTIONS,
+    SUBPHASE_HORSE_MARKET_CYCLE,
+    PolicyValueNet,
+)
+
+
+@dataclass
+class PPOConfig:
+    seed: int = 42
+    season: str = "s2"
+    num_envs: int = 128
+    num_steps: int = 64
+    total_steps: int = 200_000
+    m_flips: int = 64
+    player_mix: Tuple[float, float, float, float] = (0.50, 0.25, 0.20, 0.05)
+    num_threads: Optional[int] = None
+
+    # Optimization
+    lr: float = 3e-4
+    anneal_lr: bool = True
+    update_epochs: int = 4
+    minibatch_size: int = 512
+    clip_coef: float = 0.2
+    ent_coef: float = 0.015
+    vf_coef: float = 0.5
+    aux_fame_coef: float = 0.1
+    aux_ge30_coef: float = 0.1
+    aux_rem_coef: float = 0.05
+    max_grad_norm: float = 0.5
+
+    # Locked v2 RL invariants
+    gamma: float = 1.0
+    lambda_gae: float = 0.93
+    lambda_v: float = 1.0
+
+    # PFSP opponent pool
+    mirror_prob: float = 0.85
+    pfsp_save_interval: int = 10
+    pfsp_max_size: int = 16
+    pfsp_power: float = 2.0
+
+    # Checkpointing & logging
+    save_dir: str = ".scratch/smoke"
+    save_interval: int = 10
+    log_interval: int = 1
+    resume: Optional[str] = None
+    device: str = "auto"
+
+
+def rotate_rel_to_abs(
+    vec_rel: np.ndarray,
+    active_seat: np.ndarray,
+    num_players: np.ndarray,
+) -> np.ndarray:
+    """Rotate relative-seat array [..., 8] (k=0 is active_seat) to absolute seat order [..., 8]."""
+    out = np.zeros_like(vec_rel)
+    flat_in = vec_rel.reshape(-1, MAX_PLAYERS)
+    flat_out = out.reshape(-1, MAX_PLAYERS)
+    act = active_seat.reshape(-1)
+    npl = num_players.reshape(-1)
+    for k in range(MAX_PLAYERS):
+        valid = k < npl
+        if not np.any(valid):
+            continue
+        abs_idx = (act[valid] + k) % npl[valid]
+        flat_out[valid, abs_idx] = flat_in[valid, k]
+    return out
+
+
+def rotate_abs_to_rel(
+    vec_abs: np.ndarray,
+    active_seat: np.ndarray,
+    num_players: np.ndarray,
+) -> np.ndarray:
+    """Rotate absolute-seat array [..., 8] to relative seat order (k=0 is active_seat)."""
+    out = np.zeros_like(vec_abs)
+    flat_in = vec_abs.reshape(-1, MAX_PLAYERS)
+    flat_out = out.reshape(-1, MAX_PLAYERS)
+    act = active_seat.reshape(-1)
+    npl = num_players.reshape(-1)
+    for k in range(MAX_PLAYERS):
+        valid = k < npl
+        if not np.any(valid):
+            continue
+        abs_idx = (act[valid] + k) % npl[valid]
+        flat_out[valid, k] = flat_in[valid, abs_idx]
+    return out
+
+
+def compute_horse_substep_weights(
+    subphase: np.ndarray,
+    same_turn_next: np.ndarray,
+    done: np.ndarray,
+) -> np.ndarray:
+    """
+    Compute per-step weights for L_V and advantage mean/std:
+    Contiguous HorseMarketCycle (subphase == 7) substeps linked by same_turn_next
+    receive weight 1.0 / num_substeps_in_turn; all other steps receive 1.0.
+    Args:
+        subphase: [T, E] int32
+        same_turn_next: [T, E] bool
+        done: [T, E] bool
+    Returns:
+        weights: [T, E] float32
+    """
+    t_len, n_envs = subphase.shape
+    weights = np.ones((t_len, n_envs), dtype=np.float32)
+    is_horse = subphase == SUBPHASE_HORSE_MARKET_CYCLE
+    if not np.any(is_horse):
+        return weights
+
+    for e in range(n_envs):
+        t = 0
+        while t < t_len:
+            if not is_horse[t, e]:
+                t += 1
+                continue
+            start = t
+            while (
+                t + 1 < t_len
+                and not done[t, e]
+                and same_turn_next[t, e]
+                and is_horse[t + 1, e]
+            ):
+                t += 1
+            count = t - start + 1
+            weights[start : t + 1, e] = 1.0 / float(count)
+            t += 1
+    return weights
+
+
+def compute_turn_aware_gae_and_v_targets(
+    v_vec_rel: np.ndarray,
+    next_v_vec_rel: np.ndarray,
+    active_seat: np.ndarray,
+    next_active_seat: np.ndarray,
+    num_players: np.ndarray,
+    next_num_players: np.ndarray,
+    done: np.ndarray,
+    p_vec_abs: np.ndarray,
+    same_turn_next: np.ndarray,
+    hidden_reveal_occurred: np.ndarray,
+    gamma: float = 1.0,
+    lambda_gae: float = 0.93,
+    lambda_v: float = 1.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Compute turn-aware GAE advantages (for active seat at each step, scaled by N)
+    and V_vec probability targets (in active seat's relative frame).
+
+    Locked v2 invariants:
+      - gamma = 1.0
+      - lambda_t = 1.0 iff (same_turn_next and not hidden_reveal_occurred), else lambda_gae (0.93)
+      - V_vec target uses frozen pre-update V_vec with the same deterministic intra-turn gate:
+        lambda_v_t = 1.0 iff (same_turn_next and not hidden_reveal_occurred), else lambda_v.
+        When lambda_v == 1.0 (default), G_abs is pure MC terminal p_vec (bootstrapped only on truncation).
+
+    Shapes:
+      v_vec_rel: [T, E, 8]
+      next_v_vec_rel: [E, 8]
+      active_seat: [T, E], next_active_seat: [E]
+      num_players: [T, E], next_num_players: [E]
+      done, same_turn_next, hidden_reveal_occurred: [T, E] bool
+      p_vec_abs: [T, E, 8]
+    Returns:
+      advantages: [T, E] float32 (active player's advantage * num_players)
+      v_targets_rel: [T, E, 8] float32 (valid probability distribution in relative frame)
+    """
+    t_len, n_envs = done.shape
+    v_abs = rotate_rel_to_abs(v_vec_rel, active_seat, num_players)  # [T, E, 8]
+    next_v_abs = rotate_rel_to_abs(next_v_vec_rel, next_active_seat, next_num_players)  # [E, 8]
+
+    adv_abs = np.zeros((t_len, n_envs, MAX_PLAYERS), dtype=np.float32)
+    g_abs = np.zeros((t_len, n_envs, MAX_PLAYERS), dtype=np.float32)
+
+    last_gae = np.zeros((n_envs, MAX_PLAYERS), dtype=np.float32)
+    last_g = next_v_abs.copy()
+
+    intra_turn_det = same_turn_next & (~hidden_reveal_occurred)
+
+    for t in reversed(range(t_len)):
+        not_done = (~done[t]).astype(np.float32)[:, None]  # [E, 1]
+        v_next = next_v_abs if t == t_len - 1 else v_abs[t + 1]
+        target_next_v = np.where(done[t][:, None], p_vec_abs[t], v_next)
+
+        delta = gamma * target_next_v - v_abs[t]
+        lam_gae_t = np.where(intra_turn_det[t], 1.0, lambda_gae).astype(np.float32)[:, None]
+        last_gae = delta + gamma * lam_gae_t * not_done * last_gae
+        adv_abs[t] = last_gae
+
+        lam_v_t = np.where(intra_turn_det[t], 1.0, lambda_v).astype(np.float32)[:, None]
+        g_non_term = (1.0 - lam_v_t) * v_next + lam_v_t * last_g
+        last_g = np.where(done[t][:, None], p_vec_abs[t], g_non_term)
+        g_abs[t] = last_g
+
+    # Extract acting player's advantage and scale by N (matching r_i = N * p_i - 1 across 5P/6P)
+    env_idx = np.arange(n_envs)[None, :]
+    t_idx = np.arange(t_len)[:, None]
+    advantages = adv_abs[t_idx, env_idx, active_seat] * num_players.astype(np.float32)
+    v_targets_rel = rotate_abs_to_rel(g_abs, active_seat, num_players)
+    return advantages.astype(np.float32), v_targets_rel.astype(np.float32)
+
+
+def normalize_advantages_per_n_bucket(
+    advantages: np.ndarray,
+    num_players: np.ndarray,
+    weights: np.ndarray,
+    valid_mask: Optional[np.ndarray] = None,
+    eps: float = 1e-8,
+) -> np.ndarray:
+    """
+    Normalize advantages separately per N-bucket (2P, 3P, 4P, 5P+) using weighted mean/std.
+    Args:
+        advantages: [...] float32
+        num_players: [...] int32
+        weights: [...] float32 (e.g., 1 / num_substeps_in_turn for Horse substeps)
+        valid_mask: optional [...] bool mask (e.g., hero-controlled steps)
+    Returns:
+        norm_adv: same shape float32
+    """
+    out = np.zeros_like(advantages, dtype=np.float32)
+    vm = np.ones_like(advantages, dtype=bool) if valid_mask is None else valid_mask.astype(bool)
+
+    bucket_masks = [
+        (num_players == 2) & vm,
+        (num_players == 3) & vm,
+        (num_players == 4) & vm,
+        (num_players >= 5) & vm,
+    ]
+    for bmask in bucket_masks:
+        if not np.any(bmask):
+            continue
+        w = weights[bmask].astype(np.float64)
+        a = advantages[bmask].astype(np.float64)
+        w_sum = w.sum()
+        if w_sum <= 0.0:
+            continue
+        mean = (w * a).sum() / w_sum
+        var = (w * (a - mean) ** 2).sum() / w_sum
+        std = math.sqrt(var + eps)
+        out[bmask] = ((a - mean) / std).astype(np.float32)
+    return out
+
+
+def backfill_aux_targets(
+    flip_occurred: np.ndarray,
+    next_flip_fame_abs: np.ndarray,
+    done: np.ndarray,
+    step_round: np.ndarray,
+    term_round: np.ndarray,
+    active_seat: np.ndarray,
+    num_players: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Backfill auxiliary targets within each rollout:
+      - next_flip_fame_rel [T, E, 8] & aux_flip_valid [T, E]
+      - remaining_rounds [T, E] & aux_rem_valid [T, E]
+    """
+    t_len, n_envs = done.shape
+    fame_abs_target = np.zeros((t_len, n_envs, MAX_PLAYERS), dtype=np.float32)
+    flip_valid = np.zeros((t_len, n_envs), dtype=bool)
+    rem_rounds_target = np.zeros((t_len, n_envs), dtype=np.float32)
+    rem_valid = np.zeros((t_len, n_envs), dtype=bool)
+
+    cur_fame = np.zeros((n_envs, MAX_PLAYERS), dtype=np.float32)
+    has_fame = np.zeros(n_envs, dtype=bool)
+    cur_term_round = np.zeros(n_envs, dtype=np.int32)
+    has_term = np.zeros(n_envs, dtype=bool)
+
+    for t in reversed(range(t_len)):
+        # Episode boundary: done[t] ends the episode at step t (step t+1 was a new episode)
+        if t < t_len - 1:
+            reset_mask = done[t]
+            has_fame = np.where(reset_mask, False, has_fame)
+            has_term = np.where(reset_mask, False, has_term)
+
+        f_mask = flip_occurred[t]
+        if np.any(f_mask):
+            cur_fame[f_mask] = next_flip_fame_abs[t, f_mask]
+            has_fame[f_mask] = True
+
+        d_mask = done[t]
+        if np.any(d_mask):
+            cur_term_round[d_mask] = term_round[t, d_mask]
+            has_term[d_mask] = True
+
+        fame_abs_target[t] = cur_fame
+        flip_valid[t] = has_fame
+        rem_rounds_target[t] = np.maximum(0, cur_term_round - step_round[t]).astype(np.float32)
+        rem_valid[t] = has_term
+
+    fame_rel_target = rotate_abs_to_rel(fame_abs_target, active_seat, num_players)
+    return fame_rel_target, flip_valid, rem_rounds_target, rem_valid
+
+
+def compute_v_vec_ce_loss(
+    v_log_probs: torch.Tensor,
+    v_targets_rel: torch.Tensor,
+    seat_mask: torch.Tensor,
+    v_weights: torch.Tensor,
+    mirror_mask: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Mirror-only cross-entropy loss: -sum_k G_k * log V_k(s), weighted by v_weights (1/num_substeps),
+    strictly masked to 0 on all non-mirror PFSP games.
+    """
+    per_step_ce = -(v_targets_rel * v_log_probs * seat_mask.to(v_log_probs.dtype)).sum(dim=-1)
+    eff_w = v_weights * mirror_mask.to(v_log_probs.dtype)
+    denom = eff_w.sum()
+    if denom.item() <= 0.0:
+        return torch.zeros((), dtype=v_log_probs.dtype, device=v_log_probs.device)
+    return (per_step_ce * eff_w).sum() / denom
+
+
+class PFSPPool:
+    """Prioritized Fictitious Self-Play pool of historical PolicyValueNet snapshots."""
+
+    def __init__(self, max_size: int = 16, power: float = 2.0, device: torch.device = torch.device("cpu")) -> None:
+        self.max_size = max_size
+        self.power = power
+        self.device = device
+        self.entries: List[Dict[str, Any]] = []
+        self._models: List[PolicyValueNet] = []
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def add_snapshot(self, model: PolicyValueNet, step: int) -> None:
+        sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        snap = PolicyValueNet().to(self.device)
+        snap.load_state_dict(sd)
+        snap.eval()
+        for p in snap.parameters():
+            p.requires_grad_(False)
+
+        entry = {"step": int(step), "win_rate": 0.5, "games": 0, "state_dict": sd}
+        if len(self.entries) >= self.max_size:
+            self.entries.pop(0)
+            self._models.pop(0)
+        self.entries.append(entry)
+        self._models.append(snap)
+
+    def sample_opponent_idx(self, rng: np.random.Generator) -> int:
+        if not self.entries:
+            return -1
+        weights = np.array(
+            [(max(0.0, 1.0 - e["win_rate"]) ** self.power) + 0.05 for e in self.entries],
+            dtype=np.float64,
+        )
+        probs = weights / weights.sum()
+        return int(rng.choice(len(self.entries), p=probs))
+
+    def record_outcome(self, idx: int, hero_win_prob: float) -> None:
+        if 0 <= idx < len(self.entries):
+            e = self.entries[idx]
+            e["games"] += 1
+            alpha = max(0.05, 1.0 / min(e["games"], 20))
+            e["win_rate"] = (1.0 - alpha) * e["win_rate"] + alpha * float(hero_win_prob)
+
+    def get_model(self, idx: int) -> PolicyValueNet:
+        return self._models[idx]
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "max_size": self.max_size,
+            "power": self.power,
+            "entries": self.entries,
+        }
+
+    def load_state_dict(self, data: Dict[str, Any]) -> None:
+        self.max_size = int(data.get("max_size", self.max_size))
+        self.power = float(data.get("power", self.power))
+        self.entries = []
+        self._models = []
+        for e in data.get("entries", []):
+            sd = e["state_dict"]
+            snap = PolicyValueNet().to(self.device)
+            snap.load_state_dict(sd)
+            snap.eval()
+            for p in snap.parameters():
+                p.requires_grad_(False)
+            self.entries.append(
+                {
+                    "step": int(e["step"]),
+                    "win_rate": float(e["win_rate"]),
+                    "games": int(e["games"]),
+                    "state_dict": sd,
+                }
+            )
+            self._models.append(snap)
+
+
+def save_checkpoint(
+    path: Path,
+    model: PolicyValueNet,
+    optimizer: torch.optim.Optimizer,
+    pfsp: PFSPPool,
+    cfg: PPOConfig,
+    update: int,
+    global_step: int,
+    np_rng: np.random.Generator,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "pfsp_state": pfsp.state_dict(),
+        "config": asdict(cfg),
+        "update": int(update),
+        "global_step": int(global_step),
+        "py_rng_state": random.getstate(),
+        "np_rng_state": np_rng.bit_generator.state,
+        "torch_rng_state": torch.get_rng_state(),
+        "torch_cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+    return path
+
+
+def load_checkpoint(
+    path: Path,
+    model: PolicyValueNet,
+    optimizer: torch.optim.Optimizer,
+    pfsp: PFSPPool,
+    np_rng: np.random.Generator,
+    device: torch.device,
+) -> Tuple[int, int]:
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    model.load_state_dict(ckpt["model_state_dict"])
+    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    if "pfsp_state" in ckpt:
+        pfsp.load_state_dict(ckpt["pfsp_state"])
+    if "py_rng_state" in ckpt:
+        random.setstate(ckpt["py_rng_state"])
+    if "np_rng_state" in ckpt:
+        np_rng.bit_generator.state = ckpt["np_rng_state"]
+    if "torch_rng_state" in ckpt:
+        torch.set_rng_state(ckpt["torch_rng_state"].cpu())
+    if torch.cuda.is_available() and ckpt.get("torch_cuda_rng_state") is not None:
+        torch.cuda.set_rng_state_all([s.cpu() for s in ckpt["torch_cuda_rng_state"]])
+    return int(ckpt["update"]), int(ckpt["global_step"])
+
+
+def resolve_device(device_str: str) -> torch.device:
+    if device_str == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_str)
+
+
+def train(cfg: PPOConfig) -> Dict[str, Any]:
+    device = resolve_device(cfg.device)
+    random.seed(cfg.seed)
+    np.random.seed(cfg.seed)
+    torch.manual_seed(cfg.seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(cfg.seed)
+    np_rng = np.random.default_rng(cfg.seed)
+
+    save_dir = Path(cfg.save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = save_dir / "metrics.jsonl"
+
+    model = PolicyValueNet().to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, eps=1e-5, weight_decay=1e-4)
+    pfsp = PFSPPool(max_size=cfg.pfsp_max_size, power=cfg.pfsp_power, device=device)
+
+    start_update = 0
+    global_step = 0
+
+    resume_path: Optional[Path] = None
+    if cfg.resume == "auto":
+        cand = save_dir / "latest.pt"
+        if cand.exists():
+            resume_path = cand
+    elif cfg.resume:
+        resume_path = Path(cfg.resume)
+
+    if resume_path is not None and resume_path.exists():
+        start_update, global_step = load_checkpoint(resume_path, model, optimizer, pfsp, np_rng, device)
+        print(f"Resumed from {resume_path} at update={start_update}, global_step={global_step}")
+
+    batch_size = cfg.num_envs * cfg.num_steps
+    num_updates = max(1, math.ceil(cfg.total_steps / batch_size))
+
+    env = fliptoons_py.VecEnv(
+        num_envs=cfg.num_envs,
+        seed=cfg.seed + start_update * 1009,
+        season=cfg.season,
+        m_flips=cfg.m_flips,
+        player_mix=cfg.player_mix,
+        num_threads=cfg.num_threads,
+    )
+    out = env.reset()
+
+    # Per-env episode assignment (mirror vs PFSP historical opponent)
+    env_is_mirror = np.ones(cfg.num_envs, dtype=bool)
+    env_hero_seat = np.zeros(cfg.num_envs, dtype=np.int32)
+    env_opp_idx = np.full(cfg.num_envs, -1, dtype=np.int32)
+    curr_round = out["round_number"].copy()
+
+    def assign_env_mode(i: int, n_players_i: int) -> None:
+        if len(pfsp) == 0 or np_rng.random() < cfg.mirror_prob:
+            env_is_mirror[i] = True
+            env_hero_seat[i] = 0
+            env_opp_idx[i] = -1
+        else:
+            env_is_mirror[i] = False
+            env_hero_seat[i] = int(np_rng.integers(0, n_players_i))
+            env_opp_idx[i] = pfsp.sample_opponent_idx(np_rng)
+
+    for i in range(cfg.num_envs):
+        assign_env_mode(i, int(out["num_players"][i]))
+
+    # Pre-allocated rollout buffers (CPU numpy for zero-overhead step storage)
+    T, E = cfg.num_steps, cfg.num_envs
+    b_obs_seat = np.zeros((T, E, MAX_PLAYERS, F_SEAT), dtype=np.float32)
+    b_obs_global = np.zeros((T, E, F_GLOBAL), dtype=np.float32)
+    b_seat_mask = np.zeros((T, E, MAX_PLAYERS), dtype=bool)
+    b_action_mask = np.zeros((T, E, NUM_ACTIONS), dtype=bool)
+    b_subphase = np.zeros((T, E), dtype=np.int32)
+    b_active_seat = np.zeros((T, E), dtype=np.int32)
+    b_num_players = np.zeros((T, E), dtype=np.int32)
+    b_actions = np.zeros((T, E), dtype=np.int64)
+    b_log_probs = np.zeros((T, E), dtype=np.float32)
+    b_v_vec = np.zeros((T, E, MAX_PLAYERS), dtype=np.float32)
+    b_done = np.zeros((T, E), dtype=bool)
+    b_p_vec = np.zeros((T, E, MAX_PLAYERS), dtype=np.float32)
+    b_same_turn = np.zeros((T, E), dtype=bool)
+    b_hidden_reveal = np.zeros((T, E), dtype=bool)
+    b_flip_occ = np.zeros((T, E), dtype=bool)
+    b_next_flip_fame = np.zeros((T, E, MAX_PLAYERS), dtype=np.float32)
+    b_step_round = np.zeros((T, E), dtype=np.int32)
+    b_term_round = np.zeros((T, E), dtype=np.int32)
+    b_is_mirror = np.zeros((T, E), dtype=bool)
+    b_is_hero_step = np.zeros((T, E), dtype=bool)
+
+    start_time = time.perf_counter()
+    total_episodes = 0
+    history: List[Dict[str, Any]] = []
+
+    for update in range(start_update + 1, num_updates + 1):
+        if cfg.anneal_lr:
+            frac = 1.0 - (update - 1.0) / float(max(1, num_updates))
+            optimizer.param_groups[0]["lr"] = max(1e-6, cfg.lr * frac)
+
+        model.eval()
+        ep_in_update = 0
+
+        # 1. Rollout collection
+        for t in range(T):
+            b_obs_seat[t] = out["obs_seat"]
+            b_obs_global[t] = out["obs_global"]
+            b_seat_mask[t] = out["seat_mask"]
+            b_action_mask[t] = out["action_mask"]
+            b_subphase[t] = out["subphase"]
+            b_active_seat[t] = out["active_seat"]
+            b_num_players[t] = out["num_players"]
+            b_step_round[t] = curr_round
+            b_is_mirror[t] = env_is_mirror
+            is_hero = env_is_mirror | (out["active_seat"] == env_hero_seat)
+            b_is_hero_step[t] = is_hero
+
+            with torch.no_grad():
+                t_seat = torch.from_numpy(b_obs_seat[t]).to(device, non_blocking=True)
+                t_glob = torch.from_numpy(b_obs_global[t]).to(device, non_blocking=True)
+                t_sm = torch.from_numpy(b_seat_mask[t]).to(device, non_blocking=True)
+                t_sp = torch.from_numpy(b_subphase[t]).to(device, non_blocking=True)
+                t_am = torch.from_numpy(b_action_mask[t]).to(device, non_blocking=True)
+
+                res = model.get_action_and_value(t_seat, t_glob, t_sm, t_sp, t_am)
+                actions_np = res["action"].cpu().numpy()
+                log_probs_np = res["log_prob"].cpu().numpy()
+                v_vec_np = res["v_vec"].cpu().numpy()
+
+                # Override actions on opponent-controlled steps in PFSP games
+                opp_mask = ~is_hero
+                if np.any(opp_mask):
+                    opp_indices = np.nonzero(opp_mask)[0]
+                    by_ckpt: Dict[int, List[int]] = {}
+                    for idx_e in opp_indices:
+                        c_id = int(env_opp_idx[idx_e])
+                        by_ckpt.setdefault(c_id, []).append(int(idx_e))
+                    for c_id, idxs in by_ckpt.items():
+                        opp_model = pfsp.get_model(c_id)
+                        idx_arr = np.array(idxs, dtype=np.int64)
+                        o_res = opp_model.get_action_and_value(
+                            torch.from_numpy(b_obs_seat[t, idx_arr]).to(device),
+                            torch.from_numpy(b_obs_global[t, idx_arr]).to(device),
+                            torch.from_numpy(b_seat_mask[t, idx_arr]).to(device),
+                            torch.from_numpy(b_subphase[t, idx_arr]).to(device),
+                            torch.from_numpy(b_action_mask[t, idx_arr]).to(device),
+                        )
+                        actions_np[idx_arr] = o_res["action"].cpu().numpy()
+
+            b_actions[t] = actions_np
+            b_log_probs[t] = log_probs_np
+            b_v_vec[t] = v_vec_np
+
+            out = env.step(actions_np)
+            global_step += E
+
+            done_t = out["done"].copy()
+            b_done[t] = done_t
+            b_p_vec[t] = out["p_vec"]
+            b_same_turn[t] = out["same_turn_next"]
+            b_hidden_reveal[t] = out["hidden_reveal_occurred"]
+            b_flip_occ[t] = out["flip_occurred"]
+            b_next_flip_fame[t] = out["next_flip_fame"]
+            b_term_round[t] = out["round_number"]
+
+            # Track round number of the NEW state (done envs auto-reset to round 1)
+            curr_round = np.where(done_t, 1, out["round_number"]).astype(np.int32)
+
+            if np.any(done_t):
+                done_envs = np.nonzero(done_t)[0]
+                ep_in_update += len(done_envs)
+                total_episodes += len(done_envs)
+                for idx_e in done_envs:
+                    if not env_is_mirror[idx_e]:
+                        pfsp.record_outcome(
+                            int(env_opp_idx[idx_e]),
+                            float(out["p_vec"][idx_e, env_hero_seat[idx_e]]),
+                        )
+                    assign_env_mode(int(idx_e), int(out["num_players"][idx_e]))
+
+        # Bootstrap V_vec at T
+        with torch.no_grad():
+            next_out = model(
+                torch.from_numpy(out["obs_seat"]).to(device),
+                torch.from_numpy(out["obs_global"]).to(device),
+                torch.from_numpy(out["seat_mask"]).to(device),
+                torch.from_numpy(out["subphase"]).to(device),
+            )
+            next_v_vec = next_out["v_vec"].cpu().numpy()
+
+        # 2. Credit assignment & targets
+        v_weights = compute_horse_substep_weights(b_subphase, b_same_turn, b_done)
+        adv_raw, v_targets_rel = compute_turn_aware_gae_and_v_targets(
+            v_vec_rel=b_v_vec,
+            next_v_vec_rel=next_v_vec,
+            active_seat=b_active_seat,
+            next_active_seat=out["active_seat"].copy(),
+            num_players=b_num_players,
+            next_num_players=out["num_players"].copy(),
+            done=b_done,
+            p_vec_abs=b_p_vec,
+            same_turn_next=b_same_turn,
+            hidden_reveal_occurred=b_hidden_reveal,
+            gamma=cfg.gamma,
+            lambda_gae=cfg.lambda_gae,
+            lambda_v=cfg.lambda_v,
+        )
+        adv_norm = normalize_advantages_per_n_bucket(
+            adv_raw, b_num_players, v_weights, valid_mask=b_is_hero_step
+        )
+        aux_fame_rel, aux_flip_valid, aux_rem_rounds, aux_rem_valid = backfill_aux_targets(
+            flip_occurred=b_flip_occ,
+            next_flip_fame_abs=b_next_flip_fame,
+            done=b_done,
+            step_round=b_step_round,
+            term_round=b_term_round,
+            active_seat=b_active_seat,
+            num_players=b_num_players,
+        )
+
+        # Flatten [T, E, ...] -> [B, ...]
+        f_obs_seat = torch.from_numpy(b_obs_seat.reshape(batch_size, MAX_PLAYERS, F_SEAT))
+        f_obs_global = torch.from_numpy(b_obs_global.reshape(batch_size, F_GLOBAL))
+        f_seat_mask = torch.from_numpy(b_seat_mask.reshape(batch_size, MAX_PLAYERS))
+        f_action_mask = torch.from_numpy(b_action_mask.reshape(batch_size, NUM_ACTIONS))
+        f_subphase = torch.from_numpy(b_subphase.reshape(batch_size))
+        f_actions = torch.from_numpy(b_actions.reshape(batch_size))
+        f_old_logp = torch.from_numpy(b_log_probs.reshape(batch_size))
+        f_adv = torch.from_numpy(adv_norm.reshape(batch_size))
+        f_v_targets = torch.from_numpy(v_targets_rel.reshape(batch_size, MAX_PLAYERS))
+        f_v_weights = torch.from_numpy(v_weights.reshape(batch_size))
+        f_is_mirror = torch.from_numpy(b_is_mirror.reshape(batch_size))
+        f_is_hero = torch.from_numpy(b_is_hero_step.reshape(batch_size))
+        f_aux_fame = torch.from_numpy((aux_fame_rel / 30.0).reshape(batch_size, MAX_PLAYERS))
+        f_aux_ge30 = torch.from_numpy((aux_fame_rel >= 30.0).astype(np.float32).reshape(batch_size, MAX_PLAYERS))
+        f_aux_flip_valid = torch.from_numpy((aux_flip_valid & b_is_mirror).reshape(batch_size))
+        f_aux_rem = torch.from_numpy((aux_rem_rounds / 10.0).reshape(batch_size))
+        f_aux_rem_valid = torch.from_numpy((aux_rem_valid & b_is_mirror).reshape(batch_size))
+
+        # 3. PPO minibatch updates
+        model.train()
+        mb_size = min(cfg.minibatch_size, batch_size)
+        inds = np.arange(batch_size)
+
+        pg_losses, v_losses, aux_losses, entropies, kls, clipfracs = [], [], [], [], [], []
+        for _ in range(cfg.update_epochs):
+            np_rng.shuffle(inds)
+            for start in range(0, batch_size, mb_size):
+                mb = inds[start : start + mb_size]
+                mb_t = torch.from_numpy(mb)
+
+                mb_seat = f_obs_seat[mb_t].to(device, non_blocking=True)
+                mb_glob = f_obs_global[mb_t].to(device, non_blocking=True)
+                mb_sm = f_seat_mask[mb_t].to(device, non_blocking=True)
+                mb_am = f_action_mask[mb_t].to(device, non_blocking=True)
+                mb_sp = f_subphase[mb_t].to(device, non_blocking=True)
+                mb_act = f_actions[mb_t].to(device, non_blocking=True)
+                mb_old_lp = f_old_logp[mb_t].to(device, non_blocking=True)
+                mb_adv = f_adv[mb_t].to(device, non_blocking=True)
+                mb_vt = f_v_targets[mb_t].to(device, non_blocking=True)
+                mb_vw = f_v_weights[mb_t].to(device, non_blocking=True)
+                mb_mir = f_is_mirror[mb_t].to(device, non_blocking=True)
+                mb_hero = f_is_hero[mb_t].to(device, non_blocking=True)
+                mb_afame = f_aux_fame[mb_t].to(device, non_blocking=True)
+                mb_age30 = f_aux_ge30[mb_t].to(device, non_blocking=True)
+                mb_afval = f_aux_flip_valid[mb_t].to(device, non_blocking=True)
+                mb_arem = f_aux_rem[mb_t].to(device, non_blocking=True)
+                mb_arval = f_aux_rem_valid[mb_t].to(device, non_blocking=True)
+
+                fwd = model.get_action_and_value(
+                    mb_seat, mb_glob, mb_sm, mb_sp, mb_am, action=mb_act, return_aux=True
+                )
+
+                logratio = fwd["log_prob"] - mb_old_lp
+                ratio = logratio.exp()
+
+                hero_f = mb_hero.to(ratio.dtype)
+                hero_denom = hero_f.sum().clamp(min=1.0)
+
+                pg_loss1 = -mb_adv * ratio
+                pg_loss2 = -mb_adv * torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef)
+                pg_loss = (torch.maximum(pg_loss1, pg_loss2) * hero_f).sum() / hero_denom
+                ent_loss = (fwd["entropy"] * hero_f).sum() / hero_denom
+
+                # Mirror-only V_vec cross-entropy loss weighted by 1/num_substeps
+                v_loss = compute_v_vec_ce_loss(fwd["v_log_probs"], mb_vt, mb_sm, mb_vw, mb_mir)
+
+                # Training-only Aux losses
+                seat_flip_mask = mb_sm & mb_afval.unsqueeze(-1)
+                if seat_flip_mask.any():
+                    aux_fame_loss = F.huber_loss(
+                        fwd["aux_next_flip_fame"][seat_flip_mask],
+                        mb_afame[seat_flip_mask],
+                        delta=0.5,
+                    )
+                    aux_ge30_loss = F.binary_cross_entropy_with_logits(
+                        fwd["aux_p_ge_30_logit"][seat_flip_mask],
+                        mb_age30[seat_flip_mask],
+                    )
+                else:
+                    aux_fame_loss = torch.zeros((), device=device)
+                    aux_ge30_loss = torch.zeros((), device=device)
+
+                if mb_arval.any():
+                    aux_rem_loss = F.huber_loss(
+                        fwd["aux_rem_rounds"][mb_arval],
+                        mb_arem[mb_arval],
+                        delta=0.5,
+                    )
+                else:
+                    aux_rem_loss = torch.zeros((), device=device)
+
+                aux_total = (
+                    cfg.aux_fame_coef * aux_fame_loss
+                    + cfg.aux_ge30_coef * aux_ge30_loss
+                    + cfg.aux_rem_coef * aux_rem_loss
+                )
+                loss = pg_loss - cfg.ent_coef * ent_loss + cfg.vf_coef * v_loss + aux_total
+
+                if not torch.isfinite(loss):
+                    raise RuntimeError(
+                        f"Non-finite loss detected at update={update}, step={global_step}: "
+                        f"pg={pg_loss.item()}, v={v_loss.item()}, aux={aux_total.item()}"
+                    )
+
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                optimizer.step()
+
+                with torch.no_grad():
+                    approx_kl = (((ratio - 1.0) - logratio) * hero_f).sum() / hero_denom
+                    clipfrac = (((ratio - 1.0).abs() > cfg.clip_coef).to(ratio.dtype) * hero_f).sum() / hero_denom
+                    pg_losses.append(float(pg_loss.item()))
+                    v_losses.append(float(v_loss.item()))
+                    aux_losses.append(float((aux_fame_loss + aux_ge30_loss + aux_rem_loss).item()))
+                    entropies.append(float(ent_loss.item()))
+                    kls.append(float(approx_kl.item()))
+                    clipfracs.append(float(clipfrac.item()))
+
+        if update % cfg.pfsp_save_interval == 0:
+            pfsp.add_snapshot(model, global_step)
+
+        elapsed = time.perf_counter() - start_time
+        sps = (global_step - start_update * batch_size) / max(1e-6, elapsed)
+        pfsp_mean_wr = (
+            float(np.mean([e["win_rate"] for e in pfsp.entries])) if len(pfsp) > 0 else float("nan")
+        )
+        rec = {
+            "update": update,
+            "global_step": global_step,
+            "episodes": total_episodes,
+            "sps": round(sps, 1),
+            "lr": float(optimizer.param_groups[0]["lr"]),
+            "pg_loss": float(np.mean(pg_losses)),
+            "v_ce": float(np.mean(v_losses)),
+            "aux_loss": float(np.mean(aux_losses)),
+            "entropy": float(np.mean(entropies)),
+            "approx_kl": float(np.mean(kls)),
+            "clipfrac": float(np.mean(clipfracs)),
+            "pfsp_pool": len(pfsp),
+            "pfsp_wr": None if math.isnan(pfsp_mean_wr) else round(pfsp_mean_wr, 4),
+        }
+        history.append(rec)
+
+        with open(metrics_path, "a", encoding="utf-8") as mf:
+            mf.write(json.dumps(rec) + "\n")
+
+        if update % cfg.log_interval == 0 or update == num_updates:
+            print(
+                f"upd {update:4d}/{num_updates} | step {global_step:8d} | sps {sps:7.0f} | "
+                f"ep {total_episodes:5d} | v_ce {rec['v_ce']:.4f} | aux {rec['aux_loss']:.4f} | "
+                f"ent {rec['entropy']:.3f} | kl {rec['approx_kl']:.4f} | pool {len(pfsp)}"
+            )
+
+        if update % cfg.save_interval == 0 or update == num_updates:
+            save_checkpoint(save_dir / "latest.pt", model, optimizer, pfsp, cfg, update, global_step, np_rng)
+            export_f16_file(model, save_dir / "latest.bin")
+
+    return {
+        "final_step": global_step,
+        "total_episodes": total_episodes,
+        "elapsed_sec": time.perf_counter() - start_time,
+        "latest_pt": str(save_dir / "latest.pt"),
+        "latest_bin": str(save_dir / "latest.bin"),
+        "history": history,
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="CleanRL-style Maskable PPO trainer for FlipToons v2")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--season", type=str, default="s2", choices=["s1", "s2", "combined"])
+    p.add_argument("--num-envs", type=int, default=128)
+    p.add_argument("--num-steps", type=int, default=64)
+    p.add_argument("--total-steps", type=int, default=200_000)
+    p.add_argument("--m-flips", type=int, default=64)
+    p.add_argument("--player-mix", type=float, nargs=4, default=[0.50, 0.25, 0.20, 0.05])
+    p.add_argument("--num-threads", type=int, default=None)
+
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--no-anneal-lr", action="store_true")
+    p.add_argument("--update-epochs", type=int, default=4)
+    p.add_argument("--minibatch-size", type=int, default=512)
+    p.add_argument("--clip-coef", type=float, default=0.2)
+    p.add_argument("--ent-coef", type=float, default=0.015)
+    p.add_argument("--vf-coef", type=float, default=0.5)
+    p.add_argument("--max-grad-norm", type=float, default=0.5)
+
+    p.add_argument("--lambda-gae", type=float, default=0.93)
+    p.add_argument("--lambda-v", type=float, default=1.0, help="V_vec target lambda (1.0=pure MC; 0.95/0.98 for Day-1 ablation)")
+
+    p.add_argument("--mirror-prob", type=float, default=0.85)
+    p.add_argument("--pfsp-save-interval", type=int, default=10)
+    p.add_argument("--pfsp-max-size", type=int, default=16)
+
+    p.add_argument("--save-dir", type=str, default=".scratch/smoke")
+    p.add_argument("--save-interval", type=int, default=10)
+    p.add_argument("--log-interval", type=int, default=1)
+    p.add_argument("--resume", type=str, default=None, help="Path to .pt checkpoint or 'auto'")
+    p.add_argument("--device", type=str, default="auto")
+    return p
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+    cfg = PPOConfig(
+        seed=args.seed,
+        season=args.season,
+        num_envs=args.num_envs,
+        num_steps=args.num_steps,
+        total_steps=args.total_steps,
+        m_flips=args.m_flips,
+        player_mix=tuple(args.player_mix),
+        num_threads=args.num_threads,
+        lr=args.lr,
+        anneal_lr=not args.no_anneal_lr,
+        update_epochs=args.update_epochs,
+        minibatch_size=args.minibatch_size,
+        clip_coef=args.clip_coef,
+        ent_coef=args.ent_coef,
+        vf_coef=args.vf_coef,
+        max_grad_norm=args.max_grad_norm,
+        lambda_gae=args.lambda_gae,
+        lambda_v=args.lambda_v,
+        mirror_prob=args.mirror_prob,
+        pfsp_save_interval=args.pfsp_save_interval,
+        pfsp_max_size=args.pfsp_max_size,
+        save_dir=args.save_dir,
+        save_interval=args.save_interval,
+        log_interval=args.log_interval,
+        resume=args.resume,
+        device=args.device,
+    )
+    train(cfg)
+
+
+if __name__ == "__main__":
+    main()
