@@ -12,6 +12,7 @@ from training.train_ppo import (
     PPOConfig,
     backfill_aux_targets,
     compute_horse_substep_weights,
+    compute_masked_ppo_policy_loss,
     compute_turn_aware_gae_and_v_targets,
     compute_v_vec_ce_loss,
     load_checkpoint,
@@ -170,10 +171,13 @@ def test_mirror_only_v_vec_ce_masking():
     v_tgt = torch.tensor([[1.0, 0.0, 0, 0, 0, 0, 0, 0], [0.0, 1.0, 0, 0, 0, 0, 0, 0]])
     v_w = torch.tensor([0.2, 1.0])
 
-    # All non-mirror -> exact 0.0 loss and zero gradient
+    # All non-mirror -> exact 0.0 loss and exact zero gradient (sync-free)
     loss_zero = compute_v_vec_ce_loss(v_lp, v_tgt, seat_mask, v_w, torch.tensor([False, False]))
     assert loss_zero.item() == 0.0
-    assert not loss_zero.requires_grad
+    if loss_zero.requires_grad:
+        loss_zero.backward(retain_graph=True)
+        assert torch.allclose(v_logits.grad, torch.zeros_like(v_logits), atol=1e-7)
+        v_logits.grad.zero_()
 
     # Only sample 0 is mirror -> matches -v_lp[0, 0] regardless of sample 1
     loss_m0 = compute_v_vec_ce_loss(v_lp, v_tgt, seat_mask, v_w, torch.tensor([True, False]))
@@ -267,3 +271,163 @@ def test_checkpoint_save_resume_bit_consistency(tmp_path: Path):
 
     for (k, pa), (_, pb) in zip(model_a.state_dict().items(), model_b.state_dict().items()):
         assert torch.equal(pa, pb), f"Parameter {k} diverged after checkpoint resume!"
+
+
+def test_multiplayer_3p_4p_gae_seat_perspective_and_episode_boundary():
+    """
+    Step-by-step 3P + 4P GAE audit across different acting seats (A -> B -> C -> D)
+    and across a terminal episode boundary transitioning from 4P (t=0..3) to 3P (t=4..5).
+    Proves:
+      1. Seat A never bootstraps Seat B's V_vec[0] as Seat A's value.
+      2. Terminal p_vec_abs rotates accurately into each acting seat's relative frame.
+      3. Zero advantage or V_target leakage across the episode boundary (even when N changes 4 -> 3).
+    """
+    T, E = 6, 1
+    # Episode 1 (4P): t=0 (seat 0), t=1 (seat 1), t=2 (seat 2), t=3 (seat 3, done=True)
+    # Episode 2 (3P): t=4 (seat 2), t=5 (seat 0, truncated -> bootstraps next_v_rel at seat 1)
+    active_seat = np.array([[0], [1], [2], [3], [2], [0]], dtype=np.int32)
+    next_active_seat = np.array([1], dtype=np.int32)
+    num_players = np.array([[4], [4], [4], [4], [3], [3]], dtype=np.int32)
+    next_num_players = np.array([3], dtype=np.int32)
+
+    # True V_abs at each step:
+    # Ep 1 (4P):
+    #   t=0 (act=0): abs=[0.10, 0.20, 0.30, 0.40] -> rel=[0.10, 0.20, 0.30, 0.40]
+    #   t=1 (act=1): abs=[0.15, 0.25, 0.35, 0.25] -> rel=[0.25, 0.35, 0.25, 0.15]
+    #   t=2 (act=2): abs=[0.20, 0.10, 0.50, 0.20] -> rel=[0.50, 0.20, 0.20, 0.10]
+    #   t=3 (act=3): abs=[0.05, 0.15, 0.20, 0.60] -> rel=[0.60, 0.05, 0.15, 0.20]
+    #   terminal p_vec_abs[3] = [0.00, 0.25, 0.00, 0.75]
+    # Ep 2 (3P):
+    #   t=4 (act=2): abs=[0.20, 0.30, 0.50] -> rel=[0.50, 0.20, 0.30]
+    #   t=5 (act=0): abs=[0.40, 0.20, 0.40] -> rel=[0.40, 0.20, 0.40]
+    #   next (act=1): abs=[0.60, 0.10, 0.30] -> rel=[0.10, 0.30, 0.60]
+    v_rel = np.zeros((T, E, MAX_PLAYERS), dtype=np.float32)
+    v_rel[0, 0, :4] = [0.10, 0.20, 0.30, 0.40]
+    v_rel[1, 0, :4] = [0.25, 0.35, 0.25, 0.15]
+    v_rel[2, 0, :4] = [0.50, 0.20, 0.20, 0.10]
+    v_rel[3, 0, :4] = [0.60, 0.05, 0.15, 0.20]
+    v_rel[4, 0, :3] = [0.50, 0.20, 0.30]
+    v_rel[5, 0, :3] = [0.40, 0.20, 0.40]
+
+    next_v_rel = np.zeros((E, MAX_PLAYERS), dtype=np.float32)
+    next_v_rel[0, :3] = [0.10, 0.30, 0.60]
+
+    done = np.array([[False], [False], [False], [True], [False], [False]], dtype=bool)
+    p_vec_abs = np.zeros((T, E, MAX_PLAYERS), dtype=np.float32)
+    p_vec_abs[3, 0, :4] = [0.00, 0.25, 0.00, 0.75]
+
+    same_turn_next = np.zeros((T, E), dtype=bool)
+    hidden_reveal = np.zeros((T, E), dtype=bool)
+    lam = 0.93
+
+    adv, v_tgt = compute_turn_aware_gae_and_v_targets(
+        v_vec_rel=v_rel,
+        next_v_vec_rel=next_v_rel,
+        active_seat=active_seat,
+        next_active_seat=next_active_seat,
+        num_players=num_players,
+        next_num_players=next_num_players,
+        done=done,
+        p_vec_abs=p_vec_abs,
+        same_turn_next=same_turn_next,
+        hidden_reveal_occurred=hidden_reveal,
+        gamma=1.0,
+        lambda_gae=lam,
+        lambda_v=1.0,
+    )
+
+    # Hand-computed Episode 1 (4P) per-seat GAE:
+    # t=3 (act=3, done): d3_s3 = 0.75 - 0.60 = +0.15 -> adv[3] = 0.15 * 4
+    # t=2 (act=2): d3_s2 = 0.00 - 0.20 = -0.20; d2_s2 = 0.20 - 0.50 = -0.30 -> A2_s2 = -0.30 + 0.93*(-0.20)
+    # t=1 (act=1): d3_s1 = 0.25 - 0.15 = +0.10; d2_s1 = 0.15 - 0.10 = +0.05; d1_s1 = 0.10 - 0.25 = -0.15
+    #              A2_s1 = 0.05 + 0.93*0.10 = 0.143; A1_s1 = -0.15 + 0.93*0.143 = -0.01701
+    # t=0 (act=0): d3_s0 = 0.00 - 0.05 = -0.05; d2_s0 = 0.05 - 0.20 = -0.15; d1_s0 = 0.20 - 0.15 = +0.05;
+    #              d0_s0 = 0.15 - 0.10 = +0.05
+    #              A2_s0 = -0.15 + 0.93*(-0.05) = -0.1965
+    #              A1_s0 = 0.05 + 0.93*(-0.1965) = -0.132745
+    #              A0_s0 = 0.05 + 0.93*(-0.132745) = -0.07345285
+    # Episode 2 (3P) per-seat GAE:
+    # t=5 (act=0): d5_s0 = 0.60 - 0.40 = +0.20 -> adv[5] = 0.20 * 3
+    # t=4 (act=2): d5_s2 = 0.30 - 0.40 = -0.10; d4_s2 = 0.40 - 0.50 = -0.10
+    #              A4_s2 = -0.10 + 0.93*(-0.10) = -0.193 -> adv[4] = -0.193 * 3
+    expected_adv = np.array(
+        [
+            -0.07345285 * 4.0,
+            -0.01701 * 4.0,
+            (-0.30 + 0.93 * -0.20) * 4.0,
+            0.15 * 4.0,
+            -0.193 * 3.0,
+            0.20 * 3.0,
+        ],
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(adv[:, 0], expected_adv, atol=1e-5)
+
+    # Check rotated V_targets for Episode 1 (p_vec_abs = [0.00, 0.25, 0.00, 0.75]):
+    np.testing.assert_allclose(v_tgt[0, 0, :4], [0.00, 0.25, 0.00, 0.75], atol=1e-6)  # act=0
+    np.testing.assert_allclose(v_tgt[1, 0, :4], [0.25, 0.00, 0.75, 0.00], atol=1e-6)  # act=1
+    np.testing.assert_allclose(v_tgt[2, 0, :4], [0.00, 0.75, 0.00, 0.25], atol=1e-6)  # act=2
+    np.testing.assert_allclose(v_tgt[3, 0, :4], [0.75, 0.00, 0.25, 0.00], atol=1e-6)  # act=3
+    # Check rotated V_targets for Episode 2 (bootstrapped next_v_abs = [0.60, 0.10, 0.30]):
+    np.testing.assert_allclose(v_tgt[4, 0, :3], [0.30, 0.60, 0.10], atol=1e-6)  # act=2
+    np.testing.assert_allclose(v_tgt[5, 0, :3], [0.60, 0.10, 0.30], atol=1e-6)  # act=0
+    assert np.all(v_tgt[4:, 0, 3:] == 0.0), "Inactive seat 3+ must stay 0 in 3P episode"
+
+
+def test_pfsp_opponent_step_zero_gradient_and_overflow_safety():
+    """
+    Verify PFSP opponent steps (is_hero=False):
+      1. Produce exact zero gradient into policy log_prob & entropy.
+      2. Never overflow to NaN even when old_log_prob is extreme (-120.0, which would make exp(logratio)=inf).
+      3. Produce identical pg_loss, ent_loss, approx_kl, clipfrac to a hero-only batch.
+    """
+    lp = torch.tensor([-0.5, -0.1, -1.2, -0.2], requires_grad=True)
+    ent = torch.tensor([0.8, 0.3, 1.1, 0.4], requires_grad=True)
+    # Indices 1 and 3 are PFSP opponent steps with mismatched/extreme old_log_prob=-120.0
+    old_lp = torch.tensor([-0.6, -120.0, -1.0, -120.0])
+    adv = torch.tensor([1.5, 0.0, -0.7, 0.0])
+    is_hero = torch.tensor([True, False, True, False])
+
+    pg, ent_l, kl, cf = compute_masked_ppo_policy_loss(lp, old_lp, adv, ent, is_hero, clip_coef=0.2)
+    assert torch.isfinite(pg) and torch.isfinite(ent_l) and torch.isfinite(kl) and torch.isfinite(cf)
+
+    # Compare against hero-only slice
+    hero_idx = torch.tensor([0, 2])
+    pg_ref, ent_ref, kl_ref, cf_ref = compute_masked_ppo_policy_loss(
+        lp[hero_idx].detach(), old_lp[hero_idx], adv[hero_idx], ent[hero_idx].detach(),
+        torch.tensor([True, True]), clip_coef=0.2,
+    )
+    assert torch.allclose(pg, pg_ref, atol=1e-6)
+    assert torch.allclose(ent_l, ent_ref, atol=1e-6)
+    assert torch.allclose(kl, kl_ref, atol=1e-6)
+    assert torch.allclose(cf, cf_ref, atol=1e-6)
+
+    (pg - 0.015 * ent_l).backward()
+    assert torch.isfinite(lp.grad).all() and torch.isfinite(ent.grad).all()
+    assert lp.grad[1].item() == 0.0 and lp.grad[3].item() == 0.0
+    assert ent.grad[1].item() == 0.0 and ent.grad[3].item() == 0.0
+    assert lp.grad[0].abs().item() > 0.0 and lp.grad[2].abs().item() > 0.0
+
+
+def test_aux_target_backfill_multiplayer_rotation_and_reset_boundary():
+    """Verify 3P relative seat rotation and zero post-reset corruption in backfill_aux_targets."""
+    T, E = 4, 1
+    # Episode 1 (3P): t=0 (act=1, round 2), t=1 (act=2, round 2, done=True, term_round=3)
+    # Episode 2 (3P): t=2 (act=0, round 1, no flip/done yet), t=3 (act=1, round 1, no flip/done yet)
+    flip_occ = np.array([[False], [True], [False], [False]], dtype=bool)
+    fame_abs = np.zeros((T, E, MAX_PLAYERS), dtype=np.float32)
+    fame_abs[1, 0, :3] = [10.0, 20.0, 35.0]
+    done = np.array([[False], [True], [False], [False]], dtype=bool)
+    step_round = np.array([[2], [2], [1], [1]], dtype=np.int32)
+    term_round = np.array([[2], [3], [1], [1]], dtype=np.int32)
+    active_seat = np.array([[1], [2], [0], [1]], dtype=np.int32)
+    num_players = np.full((T, E), 3, dtype=np.int32)
+
+    fame_rel, flip_valid, rem, rem_valid = backfill_aux_targets(
+        flip_occ, fame_abs, done, step_round, term_round, active_seat, num_players
+    )
+    assert list(flip_valid[:, 0]) == [True, True, False, False]
+    assert list(rem_valid[:, 0]) == [True, True, False, False]
+    np.testing.assert_allclose(fame_rel[0, 0, :3], [20.0, 35.0, 10.0])  # act=1 -> [s1, s2, s0]
+    np.testing.assert_allclose(fame_rel[1, 0, :3], [35.0, 10.0, 20.0])  # act=2 -> [s2, s0, s1]
+    np.testing.assert_allclose(rem[:2, 0], [1.0, 1.0])

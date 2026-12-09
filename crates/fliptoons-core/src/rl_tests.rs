@@ -398,3 +398,85 @@ fn nn_f16_bin_round_trip_finite_zero_sum_and_param_count() {
         assert_eq!(&b_v[i * MAX_PLAYERS..(i + 1) * MAX_PLAYERS], &v1);
     }
 }
+
+#[test]
+fn rl_chained_raccoon_resets_selected_pile() {
+    let reg = CardRegistry::new();
+    let mut game = GameState::new(&reg, Season::Season1, 2, 11, 12);
+    game.advance_until_decision(&reg);
+    // Both seats have dismissed cards; seat 0 has a Raccoon plus another card, seat 1 has a Cat.
+    game.players[0].dismissed.push(CardInstance::new(CardId::RACCOON, 901));
+    game.players[0].dismissed.push(CardInstance::new(CardId::BEE, 902));
+    game.players[1].dismissed.push(CardInstance::new(CardId::CAT, 903));
+    game.phase = Phase::Market;
+    game.active_player = 0;
+    game.subphase = SubPhase::RaccoonHire { seat: 0 };
+
+    let mut rl = RlState::new(game);
+    assert_eq!(rl.rl_subphase(), RlSubphase::RaccoonPile);
+
+    // Step 1: pick seat 0's pile (rel_seat = 0).
+    let meta1 = rl
+        .step_until_decision_or_terminal(&reg, ACT_RACCOON_PILE_START)
+        .expect("selecting seat 0 pile must succeed");
+    assert!(!meta1.done);
+    assert!(meta1.same_turn_next);
+    assert_eq!(rl.rl_subphase(), RlSubphase::RaccoonCard);
+
+    // Step 2: hire the Raccoon from seat 0's pile -> chains into a second RaccoonHire.
+    let raccoon_act = ACT_RACCOON_CARD_START + local_card_idx(Season::Season1, CardId::RACCOON);
+    let meta2 = rl
+        .step_until_decision_or_terminal(&reg, raccoon_act)
+        .expect("hiring chained Raccoon must succeed");
+    assert!(!meta2.done);
+    assert!(meta2.same_turn_next);
+
+    // Must reset raccoon_selected_pile so the player can choose between seat 0 and seat 1 piles again.
+    assert_eq!(rl.raccoon_selected_pile, None);
+    assert_eq!(rl.rl_subphase(), RlSubphase::RaccoonPile);
+    let mut mask = [false; NUM_ACTIONS];
+    rl.fill_action_mask(&reg, &mut mask);
+    assert!(mask[ACT_RACCOON_PILE_START], "seat 0 pile must be selectable");
+    assert!(mask[ACT_RACCOON_PILE_START + 1], "seat 1 pile must be selectable");
+}
+
+#[test]
+fn rl_observation_edge_states_finite_0_unseen_0_dismissed_1_card_8p() {
+    let reg = CardRegistry::new();
+    let net = PolicyValueNet::new_deterministic(77);
+
+    // 8P edge state: 0 unseen toon cards, 0 dismissed cards, 1-card deck for seat 0, 0-card deck for seat 1.
+    let mut game = GameState::new(&reg, Season::Season2, 8, 55, 56);
+    game.advance_until_decision(&reg);
+    game.toon_deck.clear();
+    for s in 0..8 {
+        game.players[s].dismissed = crate::deck::DismissedPile::new();
+    }
+    game.players[0].grid.clear();
+    game.players[0].deck = crate::deck::DeckBuf::new();
+    game.players[0].deck.push_bottom(CardInstance::new(CardId::GOLDFISH, 950));
+    game.players[1].grid.clear();
+    game.players[1].deck = crate::deck::DeckBuf::new();
+
+    let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+    let mut xg = [0.0f32; F_GLOBAL];
+    let mut sm = [false; MAX_PLAYERS];
+    encode_observation(&game, &reg, &mut xs, &mut xg, &mut sm);
+
+    assert_eq!(sm, [true; MAX_PLAYERS]);
+    for row in &xs {
+        for &v in row {
+            assert!(v.is_finite(), "non-finite x_seat value {v}");
+        }
+    }
+    for &v in &xg {
+        assert!(v.is_finite(), "non-finite x_global value {v}");
+    }
+
+    let mut logits = [0.0f32; NUM_ACTIONS];
+    let mut v_vec = [0.0f32; MAX_PLAYERS];
+    net.forward_one(&xs, &xg, &sm, RlSubphase::MarketAction, &mut logits, &mut v_vec);
+    assert!(logits.iter().all(|v| v.is_finite()));
+    assert!(v_vec.iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert!((v_vec.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+}

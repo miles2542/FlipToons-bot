@@ -314,9 +314,8 @@ impl RlState {
         let is_pass_turn = matches!(engine_action, Action::PassMarketTurn);
 
         self.game.apply_action(registry, engine_action)?;
-        if !matches!(self.game.subphase, SubPhase::RaccoonHire { .. }) {
-            self.raccoon_selected_pile = None;
-        }
+        // Step-1 pile selection returns early above; any engine action completes the current RaccoonHire.
+        self.raccoon_selected_pile = None;
 
         let toon_drew = self.game.toon_deck.len() < prev_toon_len;
         let hidden_reveal = is_pig_toon || ((is_crow_hire || is_horse_last) && toon_drew);

@@ -27,6 +27,9 @@ from .model import (
     PolicyValueNet,
 )
 
+# Offset of state.round / 10.0 in obs_global (5*37 market + 30+30+1 unseen + 2 flags)
+GLOBAL_ROUND_IDX = 248
+
 
 @dataclass
 class PPOConfig:
@@ -325,15 +328,43 @@ def compute_v_vec_ce_loss(
     mirror_mask: torch.Tensor,
 ) -> torch.Tensor:
     """
-    Mirror-only cross-entropy loss: -sum_k G_k * log V_k(s), weighted by v_weights (1/num_substeps),
-    strictly masked to 0 on all non-mirror PFSP games.
+    Sync-free mirror-only cross-entropy loss: -sum_k G_k * log V_k(s), weighted by v_weights
+    (1/num_substeps), strictly masked to 0 on all non-mirror PFSP games.
     """
     per_step_ce = -(v_targets_rel * v_log_probs * seat_mask.to(v_log_probs.dtype)).sum(dim=-1)
     eff_w = v_weights * mirror_mask.to(v_log_probs.dtype)
     denom = eff_w.sum()
-    if denom.item() <= 0.0:
-        return torch.zeros((), dtype=v_log_probs.dtype, device=v_log_probs.device)
-    return (per_step_ce * eff_w).sum() / denom
+    return torch.where(denom > 0.0, (per_step_ce * eff_w).sum() / denom.clamp(min=1e-8), torch.zeros_like(denom))
+
+
+def compute_masked_ppo_policy_loss(
+    log_prob: torch.Tensor,
+    old_log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    entropy: torch.Tensor,
+    is_hero: torch.Tensor,
+    clip_coef: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Hero-only clipped PPO policy loss, entropy, approx_kl, and clipfrac.
+    Masks logratio before exp() so mismatched PFSP opponent log_probs can never overflow to inf*0=NaN.
+    """
+    hero_bool = is_hero.bool()
+    logratio = torch.where(hero_bool, log_prob - old_log_prob, torch.zeros_like(old_log_prob))
+    ratio = logratio.exp()
+
+    hero_f = hero_bool.to(ratio.dtype)
+    hero_denom = hero_f.sum().clamp(min=1.0)
+
+    pg_loss1 = -advantages * ratio
+    pg_loss2 = -advantages * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
+    pg_loss = (torch.maximum(pg_loss1, pg_loss2) * hero_f).sum() / hero_denom
+    ent_loss = (entropy * hero_f).sum() / hero_denom
+
+    with torch.no_grad():
+        approx_kl = (((ratio - 1.0) - logratio) * hero_f).sum() / hero_denom
+        clipfrac = (((ratio - 1.0).abs() > clip_coef).to(ratio.dtype) * hero_f).sum() / hero_denom
+    return pg_loss, ent_loss, approx_kl, clipfrac
 
 
 class PFSPPool:
@@ -609,12 +640,13 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
                     for c_id, idxs in by_ckpt.items():
                         opp_model = pfsp.get_model(c_id)
                         idx_arr = np.array(idxs, dtype=np.int64)
+                        idx_t = torch.from_numpy(idx_arr).to(device, non_blocking=True)
                         o_res = opp_model.get_action_and_value(
-                            torch.from_numpy(b_obs_seat[t, idx_arr]).to(device),
-                            torch.from_numpy(b_obs_global[t, idx_arr]).to(device),
-                            torch.from_numpy(b_seat_mask[t, idx_arr]).to(device),
-                            torch.from_numpy(b_subphase[t, idx_arr]).to(device),
-                            torch.from_numpy(b_action_mask[t, idx_arr]).to(device),
+                            t_seat[idx_t],
+                            t_glob[idx_t],
+                            t_sm[idx_t],
+                            t_sp[idx_t],
+                            t_am[idx_t],
                         )
                         actions_np[idx_arr] = o_res["action"].cpu().numpy()
 
@@ -634,8 +666,8 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
             b_next_flip_fame[t] = out["next_flip_fame"]
             b_term_round[t] = out["round_number"]
 
-            # Track round number of the NEW state (done envs auto-reset to round 1)
-            curr_round = np.where(done_t, 1, out["round_number"]).astype(np.int32)
+            # Track exact round number of the NEW state (handles auto-reset envs that skip round 1)
+            curr_round = np.rint(out["obs_global"][:, GLOBAL_ROUND_IDX] * 10.0).astype(np.int32)
 
             if np.any(done_t):
                 done_envs = np.nonzero(done_t)[0]
@@ -689,97 +721,90 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
             num_players=b_num_players,
         )
 
-        # Flatten [T, E, ...] -> [B, ...]
-        f_obs_seat = torch.from_numpy(b_obs_seat.reshape(batch_size, MAX_PLAYERS, F_SEAT))
-        f_obs_global = torch.from_numpy(b_obs_global.reshape(batch_size, F_GLOBAL))
-        f_seat_mask = torch.from_numpy(b_seat_mask.reshape(batch_size, MAX_PLAYERS))
-        f_action_mask = torch.from_numpy(b_action_mask.reshape(batch_size, NUM_ACTIONS))
-        f_subphase = torch.from_numpy(b_subphase.reshape(batch_size))
-        f_actions = torch.from_numpy(b_actions.reshape(batch_size))
-        f_old_logp = torch.from_numpy(b_log_probs.reshape(batch_size))
-        f_adv = torch.from_numpy(adv_norm.reshape(batch_size))
-        f_v_targets = torch.from_numpy(v_targets_rel.reshape(batch_size, MAX_PLAYERS))
-        f_v_weights = torch.from_numpy(v_weights.reshape(batch_size))
-        f_is_mirror = torch.from_numpy(b_is_mirror.reshape(batch_size))
-        f_is_hero = torch.from_numpy(b_is_hero_step.reshape(batch_size))
-        f_aux_fame = torch.from_numpy((aux_fame_rel / 30.0).reshape(batch_size, MAX_PLAYERS))
-        f_aux_ge30 = torch.from_numpy((aux_fame_rel >= 30.0).astype(np.float32).reshape(batch_size, MAX_PLAYERS))
-        f_aux_flip_valid = torch.from_numpy((aux_flip_valid & b_is_mirror).reshape(batch_size))
-        f_aux_rem = torch.from_numpy((aux_rem_rounds / 10.0).reshape(batch_size))
-        f_aux_rem_valid = torch.from_numpy((aux_rem_valid & b_is_mirror).reshape(batch_size))
+        # Flatten [T, E, ...] -> [B, ...] and transfer to device ONCE per update
+        f_obs_seat = torch.from_numpy(b_obs_seat.reshape(batch_size, MAX_PLAYERS, F_SEAT)).to(device, non_blocking=True)
+        f_obs_global = torch.from_numpy(b_obs_global.reshape(batch_size, F_GLOBAL)).to(device, non_blocking=True)
+        f_seat_mask = torch.from_numpy(b_seat_mask.reshape(batch_size, MAX_PLAYERS)).to(device, non_blocking=True)
+        f_action_mask = torch.from_numpy(b_action_mask.reshape(batch_size, NUM_ACTIONS)).to(device, non_blocking=True)
+        f_subphase = torch.from_numpy(b_subphase.reshape(batch_size)).to(device, non_blocking=True)
+        f_actions = torch.from_numpy(b_actions.reshape(batch_size)).to(device, non_blocking=True)
+        f_old_logp = torch.from_numpy(b_log_probs.reshape(batch_size)).to(device, non_blocking=True)
+        f_adv = torch.from_numpy(adv_norm.reshape(batch_size)).to(device, non_blocking=True)
+        f_v_targets = torch.from_numpy(v_targets_rel.reshape(batch_size, MAX_PLAYERS)).to(device, non_blocking=True)
+        f_v_weights = torch.from_numpy(v_weights.reshape(batch_size)).to(device, non_blocking=True)
+        f_is_mirror = torch.from_numpy(b_is_mirror.reshape(batch_size)).to(device, non_blocking=True)
+        f_is_hero = torch.from_numpy(b_is_hero_step.reshape(batch_size)).to(device, non_blocking=True)
+        f_aux_fame = torch.from_numpy((aux_fame_rel / 30.0).reshape(batch_size, MAX_PLAYERS)).to(device, non_blocking=True)
+        f_aux_ge30 = torch.from_numpy((aux_fame_rel >= 30.0).astype(np.float32).reshape(batch_size, MAX_PLAYERS)).to(device, non_blocking=True)
+        f_aux_flip_valid = torch.from_numpy((aux_flip_valid & b_is_mirror).reshape(batch_size)).to(device, non_blocking=True)
+        f_aux_rem = torch.from_numpy((aux_rem_rounds / 10.0).reshape(batch_size)).to(device, non_blocking=True)
+        f_aux_rem_valid = torch.from_numpy((aux_rem_valid & b_is_mirror).reshape(batch_size)).to(device, non_blocking=True)
 
-        # 3. PPO minibatch updates
+        # 3. PPO minibatch updates (zero per-minibatch GPU-CPU syncs)
         model.train()
         mb_size = min(cfg.minibatch_size, batch_size)
         inds = np.arange(batch_size)
 
-        pg_losses, v_losses, aux_losses, entropies, kls, clipfracs = [], [], [], [], [], []
+        acc_pg = torch.zeros((), device=device)
+        acc_v = torch.zeros((), device=device)
+        acc_aux = torch.zeros((), device=device)
+        acc_ent = torch.zeros((), device=device)
+        acc_kl = torch.zeros((), device=device)
+        acc_clip = torch.zeros((), device=device)
+        all_finite = torch.tensor(True, device=device)
+        mb_count = 0
+
         for _ in range(cfg.update_epochs):
             np_rng.shuffle(inds)
+            inds_t = torch.from_numpy(inds).to(device, non_blocking=True)
             for start in range(0, batch_size, mb_size):
-                mb = inds[start : start + mb_size]
-                mb_t = torch.from_numpy(mb)
+                mb_t = inds_t[start : start + mb_size]
 
-                mb_seat = f_obs_seat[mb_t].to(device, non_blocking=True)
-                mb_glob = f_obs_global[mb_t].to(device, non_blocking=True)
-                mb_sm = f_seat_mask[mb_t].to(device, non_blocking=True)
-                mb_am = f_action_mask[mb_t].to(device, non_blocking=True)
-                mb_sp = f_subphase[mb_t].to(device, non_blocking=True)
-                mb_act = f_actions[mb_t].to(device, non_blocking=True)
-                mb_old_lp = f_old_logp[mb_t].to(device, non_blocking=True)
-                mb_adv = f_adv[mb_t].to(device, non_blocking=True)
-                mb_vt = f_v_targets[mb_t].to(device, non_blocking=True)
-                mb_vw = f_v_weights[mb_t].to(device, non_blocking=True)
-                mb_mir = f_is_mirror[mb_t].to(device, non_blocking=True)
-                mb_hero = f_is_hero[mb_t].to(device, non_blocking=True)
-                mb_afame = f_aux_fame[mb_t].to(device, non_blocking=True)
-                mb_age30 = f_aux_ge30[mb_t].to(device, non_blocking=True)
-                mb_afval = f_aux_flip_valid[mb_t].to(device, non_blocking=True)
-                mb_arem = f_aux_rem[mb_t].to(device, non_blocking=True)
-                mb_arval = f_aux_rem_valid[mb_t].to(device, non_blocking=True)
+                mb_seat = f_obs_seat[mb_t]
+                mb_glob = f_obs_global[mb_t]
+                mb_sm = f_seat_mask[mb_t]
+                mb_am = f_action_mask[mb_t]
+                mb_sp = f_subphase[mb_t]
+                mb_act = f_actions[mb_t]
+                mb_old_lp = f_old_logp[mb_t]
+                mb_adv = f_adv[mb_t]
+                mb_vt = f_v_targets[mb_t]
+                mb_vw = f_v_weights[mb_t]
+                mb_mir = f_is_mirror[mb_t]
+                mb_hero = f_is_hero[mb_t]
+                mb_afame = f_aux_fame[mb_t]
+                mb_age30 = f_aux_ge30[mb_t]
+                mb_afval = f_aux_flip_valid[mb_t]
+                mb_arem = f_aux_rem[mb_t]
+                mb_arval = f_aux_rem_valid[mb_t]
 
                 fwd = model.get_action_and_value(
                     mb_seat, mb_glob, mb_sm, mb_sp, mb_am, action=mb_act, return_aux=True
                 )
 
-                logratio = fwd["log_prob"] - mb_old_lp
-                ratio = logratio.exp()
-
-                hero_f = mb_hero.to(ratio.dtype)
-                hero_denom = hero_f.sum().clamp(min=1.0)
-
-                pg_loss1 = -mb_adv * ratio
-                pg_loss2 = -mb_adv * torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef)
-                pg_loss = (torch.maximum(pg_loss1, pg_loss2) * hero_f).sum() / hero_denom
-                ent_loss = (fwd["entropy"] * hero_f).sum() / hero_denom
+                pg_loss, ent_loss, approx_kl, clipfrac = compute_masked_ppo_policy_loss(
+                    fwd["log_prob"], mb_old_lp, mb_adv, fwd["entropy"], mb_hero, cfg.clip_coef
+                )
 
                 # Mirror-only V_vec cross-entropy loss weighted by 1/num_substeps
                 v_loss = compute_v_vec_ce_loss(fwd["v_log_probs"], mb_vt, mb_sm, mb_vw, mb_mir)
 
-                # Training-only Aux losses
-                seat_flip_mask = mb_sm & mb_afval.unsqueeze(-1)
-                if seat_flip_mask.any():
-                    aux_fame_loss = F.huber_loss(
-                        fwd["aux_next_flip_fame"][seat_flip_mask],
-                        mb_afame[seat_flip_mask],
-                        delta=0.5,
-                    )
-                    aux_ge30_loss = F.binary_cross_entropy_with_logits(
-                        fwd["aux_p_ge_30_logit"][seat_flip_mask],
-                        mb_age30[seat_flip_mask],
-                    )
-                else:
-                    aux_fame_loss = torch.zeros((), device=device)
-                    aux_ge30_loss = torch.zeros((), device=device)
+                # Sync-free training-only Aux losses (reduction="none" avoids CUDA nonzero syncs)
+                seat_flip_f = (mb_sm & mb_afval.unsqueeze(-1)).to(mb_afame.dtype)
+                sf_denom = seat_flip_f.sum().clamp(min=1.0)
+                aux_fame_loss = (
+                    F.huber_loss(fwd["aux_next_flip_fame"], mb_afame, reduction="none", delta=0.5) * seat_flip_f
+                ).sum() / sf_denom
+                aux_ge30_loss = (
+                    F.binary_cross_entropy_with_logits(fwd["aux_p_ge_30_logit"], mb_age30, reduction="none")
+                    * seat_flip_f
+                ).sum() / sf_denom
 
-                if mb_arval.any():
-                    aux_rem_loss = F.huber_loss(
-                        fwd["aux_rem_rounds"][mb_arval],
-                        mb_arem[mb_arval],
-                        delta=0.5,
-                    )
-                else:
-                    aux_rem_loss = torch.zeros((), device=device)
+                ar_f = mb_arval.to(mb_arem.dtype)
+                ar_denom = ar_f.sum().clamp(min=1.0)
+                aux_rem_loss = (
+                    F.huber_loss(fwd["aux_rem_rounds"], mb_arem, reduction="none", delta=0.5) * ar_f
+                ).sum() / ar_denom
 
                 aux_total = (
                     cfg.aux_fame_coef * aux_fame_loss
@@ -788,26 +813,24 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
                 )
                 loss = pg_loss - cfg.ent_coef * ent_loss + cfg.vf_coef * v_loss + aux_total
 
-                if not torch.isfinite(loss):
-                    raise RuntimeError(
-                        f"Non-finite loss detected at update={update}, step={global_step}: "
-                        f"pg={pg_loss.item()}, v={v_loss.item()}, aux={aux_total.item()}"
-                    )
-
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                 optimizer.step()
 
                 with torch.no_grad():
-                    approx_kl = (((ratio - 1.0) - logratio) * hero_f).sum() / hero_denom
-                    clipfrac = (((ratio - 1.0).abs() > cfg.clip_coef).to(ratio.dtype) * hero_f).sum() / hero_denom
-                    pg_losses.append(float(pg_loss.item()))
-                    v_losses.append(float(v_loss.item()))
-                    aux_losses.append(float((aux_fame_loss + aux_ge30_loss + aux_rem_loss).item()))
-                    entropies.append(float(ent_loss.item()))
-                    kls.append(float(approx_kl.item()))
-                    clipfracs.append(float(clipfrac.item()))
+                    all_finite = all_finite & torch.isfinite(loss)
+                    acc_pg = acc_pg + pg_loss
+                    acc_v = acc_v + v_loss
+                    acc_aux = acc_aux + (aux_fame_loss + aux_ge30_loss + aux_rem_loss)
+                    acc_ent = acc_ent + ent_loss
+                    acc_kl = acc_kl + approx_kl
+                    acc_clip = acc_clip + clipfrac
+                    mb_count += 1
+
+        if not bool(all_finite.item()):
+            raise RuntimeError(f"Non-finite loss detected at update={update}, step={global_step}")
+        inv_mb = 1.0 / float(max(1, mb_count))
 
         if update % cfg.pfsp_save_interval == 0:
             pfsp.add_snapshot(model, global_step)
@@ -823,12 +846,12 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
             "episodes": total_episodes,
             "sps": round(sps, 1),
             "lr": float(optimizer.param_groups[0]["lr"]),
-            "pg_loss": float(np.mean(pg_losses)),
-            "v_ce": float(np.mean(v_losses)),
-            "aux_loss": float(np.mean(aux_losses)),
-            "entropy": float(np.mean(entropies)),
-            "approx_kl": float(np.mean(kls)),
-            "clipfrac": float(np.mean(clipfracs)),
+            "pg_loss": float(acc_pg.item() * inv_mb),
+            "v_ce": float(acc_v.item() * inv_mb),
+            "aux_loss": float(acc_aux.item() * inv_mb),
+            "entropy": float(acc_ent.item() * inv_mb),
+            "approx_kl": float(acc_kl.item() * inv_mb),
+            "clipfrac": float(acc_clip.item() * inv_mb),
             "pfsp_pool": len(pfsp),
             "pfsp_wr": None if math.isnan(pfsp_mean_wr) else round(pfsp_mean_wr, 4),
         }
