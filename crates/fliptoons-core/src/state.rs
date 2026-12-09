@@ -208,6 +208,7 @@ pub struct GameState {
     pub rng: SplitRng,
     pub horse_discard_mask: u8,
     pub pending_after_flip_crows: [u8; MAX_PLAYERS],
+    pub pending_skunk_seat: Option<u8>,
     pub tiebreaker_rounds: u8,
     pub stale_rounds: u8,
     pub any_market_action_this_round: bool,
@@ -292,6 +293,7 @@ impl GameState {
             rng,
             horse_discard_mask: 0,
             pending_after_flip_crows: [0; MAX_PLAYERS],
+            pending_skunk_seat: None,
             tiebreaker_rounds: 0,
             stale_rounds: 0,
             any_market_action_this_round: false,
@@ -368,6 +370,7 @@ impl GameState {
     pub fn run_flip_phase(&mut self, registry: &CardRegistry) {
         let n = self.num_players as usize;
         self.pending_after_flip_crows = [0; MAX_PLAYERS];
+        self.pending_skunk_seat = None;
 
         for offset in 0..n {
             let seat = ((self.first_player as usize) + offset) % n;
@@ -393,17 +396,12 @@ impl GameState {
             self.players[seat].spendable_fame = outcome.bonus_fame_from_snake_peacock;
         }
 
-        if let Some(seat) = self.next_after_flip_crow_seat() {
-            self.phase = Phase::AfterFlip;
-            self.active_player = seat;
-            self.subphase = SubPhase::CrowHire {
-                seat,
-                during_after_flip: true,
-            };
-        } else {
-            self.phase = Phase::CheckFame;
-            self.subphase = SubPhase::None;
+        if self.is_final_flip {
+            self.pending_after_flip_crows = [0; MAX_PLAYERS];
         }
+        // BGA executes Check Fame before After-Flip triggers (Crow hire / Skunk dismiss).
+        self.phase = Phase::CheckFame;
+        self.subphase = SubPhase::None;
     }
 
     fn next_after_flip_crow_seat(&self) -> Option<u8> {
@@ -576,15 +574,138 @@ impl GameState {
             self.players[min_seat].spendable_fame += firefly_bonus;
         }
 
-        // Begin Market phase clockwise from first_player.
-        self.phase = Phase::Market;
-        self.active_player = self.first_player;
-        self.start_player_market_turn(self.first_player);
+        self.pending_skunk_seat =
+            skunk_seat.filter(|&ss| self.has_any_dismissible_in_grid(registry, ss as usize));
+        self.advance_after_flip_or_start_market(registry);
+    }
 
-        if let Some(ss) = skunk_seat {
+    fn advance_after_flip_or_start_market(&mut self, registry: &CardRegistry) {
+        if let Some(seat) = self.next_after_flip_crow_seat() {
+            self.phase = Phase::AfterFlip;
+            self.active_player = seat;
+            self.subphase = SubPhase::CrowHire {
+                seat,
+                during_after_flip: true,
+            };
+            return;
+        }
+        if let Some(ss) = self.pending_skunk_seat.take() {
             if self.has_any_dismissible_in_grid(registry, ss as usize) {
+                self.phase = Phase::AfterFlip;
                 self.active_player = ss;
                 self.subphase = SubPhase::SkunkDismiss { seat: ss };
+                return;
+            }
+        }
+        self.phase = Phase::Market;
+        self.start_player_market_turn(self.first_player);
+    }
+
+    fn return_from_subphase(&mut self, registry: &CardRegistry) {
+        if self.phase == Phase::AfterFlip {
+            self.advance_after_flip_or_start_market(registry);
+        } else {
+            self.subphase = SubPhase::MarketAction;
+        }
+    }
+
+    fn resolve_on_hire(&mut self, registry: &CardRegistry, seat: u8, card: CardInstance) {
+        let def = registry.get(card.card);
+        match def.on_hire {
+            OnHireKind::None => {
+                self.players[seat as usize].deck.push_bottom(card);
+                self.return_from_subphase(registry);
+            }
+            OnHireKind::DismissFaceUpInGridFree => {
+                self.players[seat as usize].deck.push_bottom(card);
+                if self.has_any_dismissible_in_grid(registry, seat as usize) {
+                    self.active_player = seat;
+                    self.subphase = SubPhase::PantherDismiss { seat };
+                } else {
+                    self.return_from_subphase(registry);
+                }
+            }
+            OnHireKind::HireAnyDismissedFree => {
+                self.players[seat as usize].deck.push_bottom(card);
+                if self.any_player_has_dismissed() {
+                    self.active_player = seat;
+                    self.subphase = SubPhase::RaccoonHire { seat };
+                } else {
+                    self.return_from_subphase(registry);
+                }
+            }
+            OnHireKind::DismissCaterpillarInGrid => {
+                self.players[seat as usize].deck.push_bottom(card);
+                if self.has_face_up_caterpillar(seat as usize) {
+                    self.active_player = seat;
+                    self.subphase = SubPhase::ButterflyDismiss { seat };
+                } else {
+                    self.return_from_subphase(registry);
+                }
+            }
+            OnHireKind::DiscardAnyMarketAndRefill => {
+                self.players[seat as usize].deck.push_bottom(card);
+                self.horse_discard_mask = 0;
+                self.active_player = seat;
+                self.subphase = SubPhase::HorseMarketCycle {
+                    seat,
+                    market_slot: 0,
+                };
+            }
+            OnHireKind::PlaceInAnyDeck => {
+                self.active_player = seat;
+                self.subphase = SubPhase::PigPlacement { seat, card };
+            }
+            OnHireKind::GainFameAndBonusAction {
+                bonus_fame,
+                bonus_actions,
+            } => {
+                let p = &mut self.players[seat as usize];
+                p.deck.push_bottom(card);
+                p.spendable_fame += bonus_fame.unwrap_or(0) as i16;
+                p.total_actions += bonus_actions;
+                if self.phase == Phase::Market {
+                    p.actions_remaining += bonus_actions;
+                }
+                self.return_from_subphase(registry);
+            }
+        }
+    }
+
+    fn resolve_free_dismiss(
+        &mut self,
+        registry: &CardRegistry,
+        seat: u8,
+        slot_idx: usize,
+        depth: usize,
+    ) {
+        let gc = self.players[seat as usize].grid.stacks[slot_idx]
+            .remove_at(depth)
+            .unwrap();
+        let def = registry.get(gc.card);
+        match def.on_dismiss {
+            OnDismissKind::HireFromMarketAndRefillFree => {
+                self.players[seat as usize].dismissed.push(gc.to_instance());
+                if self.market_count() > 0 {
+                    self.active_player = seat;
+                    self.subphase = SubPhase::CrowHire {
+                        seat,
+                        during_after_flip: false,
+                    };
+                } else {
+                    self.return_from_subphase(registry);
+                }
+            }
+            OnDismissKind::PlaceInAnyDeck => {
+                self.active_player = seat;
+                self.subphase = SubPhase::PigPlacement {
+                    seat,
+                    card: gc.to_instance(),
+                };
+            }
+            OnDismissKind::None => {
+                self.players[seat as usize].dismissed.push(gc.to_instance());
+                self.return_from_subphase(registry);
             }
         }
     }
@@ -816,62 +937,18 @@ impl GameState {
                 p.actions_performed += 1;
                 self.any_market_action_this_round = true;
 
-                let def = registry.get(card.card);
-                match def.on_hire {
-                    OnHireKind::None => {
-                        p.deck.push_bottom(card);
-                        self.undo_stack.push(UndoEntry::Hired {
-                            market_slot: slot,
-                            card,
-                            prev_spendable_fame: prev_fame,
-                            prev_actions_remaining: prev_rem,
-                            prev_actions_performed: prev_perf,
-                        });
-                    }
-                    OnHireKind::DismissFaceUpInGridFree => {
-                        p.deck.push_bottom(card);
-                        self.undo_stack.clear();
-                        if self.has_any_dismissible_in_grid(registry, seat as usize) {
-                            self.subphase = SubPhase::PantherDismiss { seat };
-                        }
-                    }
-                    OnHireKind::HireAnyDismissedFree => {
-                        p.deck.push_bottom(card);
-                        self.undo_stack.clear();
-                        if self.any_player_has_dismissed() {
-                            self.subphase = SubPhase::RaccoonHire { seat };
-                        }
-                    }
-                    OnHireKind::DismissCaterpillarInGrid => {
-                        p.deck.push_bottom(card);
-                        self.undo_stack.clear();
-                        if self.has_face_up_caterpillar(seat as usize) {
-                            self.subphase = SubPhase::ButterflyDismiss { seat };
-                        }
-                    }
-                    OnHireKind::DiscardAnyMarketAndRefill => {
-                        p.deck.push_bottom(card);
-                        self.undo_stack.clear();
-                        self.horse_discard_mask = 0;
-                        self.subphase = SubPhase::HorseMarketCycle {
-                            seat,
-                            market_slot: 0,
-                        };
-                    }
-                    OnHireKind::PlaceInAnyDeck => {
-                        self.undo_stack.clear();
-                        self.subphase = SubPhase::PigPlacement { seat, card };
-                    }
-                    OnHireKind::GainFameAndBonusAction {
-                        bonus_fame,
-                        bonus_actions,
-                    } => {
-                        p.deck.push_bottom(card);
-                        p.spendable_fame += bonus_fame.unwrap_or(0) as i16;
-                        p.actions_remaining += bonus_actions;
-                        p.total_actions += bonus_actions;
-                        self.undo_stack.clear();
-                    }
+                if registry.get(card.card).on_hire == OnHireKind::None {
+                    p.deck.push_bottom(card);
+                    self.undo_stack.push(UndoEntry::Hired {
+                        market_slot: slot,
+                        card,
+                        prev_spendable_fame: prev_fame,
+                        prev_actions_remaining: prev_rem,
+                        prev_actions_performed: prev_perf,
+                    });
+                } else {
+                    self.undo_stack.clear();
+                    self.resolve_on_hire(registry, seat, card);
                 }
             }
             (SubPhase::MarketAction, Action::DismissGridCard { slot_idx, depth }) => {
@@ -967,84 +1044,46 @@ impl GameState {
                 },
                 Action::CrowChoose(opt_slot),
             ) => {
-                if let Some(slot) = opt_slot {
-                    let card = self.market[slot].take().unwrap();
-                    self.players[seat as usize].deck.push_bottom(card);
-                    self.refill_and_sort_market(registry);
-                }
                 if during_after_flip {
                     self.pending_after_flip_crows[seat as usize] =
                         self.pending_after_flip_crows[seat as usize].saturating_sub(1);
-                    if let Some(next_seat) = self.next_after_flip_crow_seat() {
-                        self.active_player = next_seat;
-                        self.subphase = SubPhase::CrowHire {
-                            seat: next_seat,
-                            during_after_flip: true,
-                        };
-                    } else {
-                        self.phase = Phase::CheckFame;
-                        self.subphase = SubPhase::None;
-                    }
+                }
+                if let Some(slot) = opt_slot {
+                    let card = self.market[slot].take().unwrap();
+                    self.refill_and_sort_market(registry);
+                    self.resolve_on_hire(registry, seat, card);
                 } else {
-                    self.subphase = SubPhase::MarketAction;
+                    self.return_from_subphase(registry);
                 }
             }
             (SubPhase::PantherDismiss { seat }, Action::TargetGridCard(opt_target)) => {
                 if let Some((slot_idx, depth)) = opt_target {
-                    let gc = self.players[seat as usize].grid.stacks[slot_idx]
-                        .remove_at(depth)
-                        .unwrap();
-                    let def = registry.get(gc.card);
-                    match def.on_dismiss {
-                        OnDismissKind::HireFromMarketAndRefillFree => {
-                            self.players[seat as usize].dismissed.push(gc.to_instance());
-                            if self.market_count() > 0 {
-                                self.subphase = SubPhase::CrowHire {
-                                    seat,
-                                    during_after_flip: false,
-                                };
-                                return Ok(());
-                            }
-                        }
-                        OnDismissKind::PlaceInAnyDeck => {
-                            self.subphase = SubPhase::PigPlacement {
-                                seat,
-                                card: gc.to_instance(),
-                            };
-                            return Ok(());
-                        }
-                        OnDismissKind::None => {
-                            self.players[seat as usize].dismissed.push(gc.to_instance());
-                        }
-                    }
+                    self.resolve_free_dismiss(registry, seat, slot_idx, depth);
+                } else {
+                    self.return_from_subphase(registry);
                 }
-                self.subphase = SubPhase::MarketAction;
             }
             (SubPhase::SkunkDismiss { seat }, Action::TargetGridCard(opt_target)) => {
                 if let Some((slot_idx, depth)) = opt_target {
-                    let gc = self.players[seat as usize].grid.stacks[slot_idx]
-                        .remove_at(depth)
-                        .unwrap();
-                    self.players[seat as usize].dismissed.push(gc.to_instance());
+                    self.resolve_free_dismiss(registry, seat, slot_idx, depth);
+                } else {
+                    self.return_from_subphase(registry);
                 }
-                self.active_player = self.first_player;
-                self.subphase = SubPhase::MarketAction;
             }
             (SubPhase::ButterflyDismiss { seat }, Action::TargetGridCard(opt_target)) => {
                 if let Some((slot_idx, depth)) = opt_target {
-                    let gc = self.players[seat as usize].grid.stacks[slot_idx]
-                        .remove_at(depth)
-                        .unwrap();
-                    self.players[seat as usize].dismissed.push(gc.to_instance());
+                    self.resolve_free_dismiss(registry, seat, slot_idx, depth);
+                } else {
+                    self.return_from_subphase(registry);
                 }
-                self.subphase = SubPhase::MarketAction;
             }
             (SubPhase::RaccoonHire { seat }, Action::RaccoonChoose(opt_choice)) => {
                 if let Some((owner, idx)) = opt_choice {
                     let card = self.players[owner as usize].dismissed.remove_at(idx).unwrap();
-                    self.players[seat as usize].deck.push_bottom(card);
+                    self.resolve_on_hire(registry, seat, card);
+                } else {
+                    self.return_from_subphase(registry);
                 }
-                self.subphase = SubPhase::MarketAction;
             }
             (SubPhase::HorseMarketCycle { seat, market_slot }, Action::HorseDiscardSlot(discard)) => {
                 if discard && self.market[market_slot as usize].is_some() {
@@ -1063,7 +1102,7 @@ impl GameState {
                     }
                     self.horse_discard_mask = 0;
                     self.refill_and_sort_market(registry);
-                    self.subphase = SubPhase::MarketAction;
+                    self.return_from_subphase(registry);
                 }
             }
             (SubPhase::PigPlacement { card, .. }, Action::PigPlaceInDeck(opt_dest)) => {
@@ -1073,7 +1112,7 @@ impl GameState {
                     self.toon_deck.push(card);
                     self.toon_deck.shuffle(&mut self.rng.market_rng);
                 }
-                self.subphase = SubPhase::MarketAction;
+                self.return_from_subphase(registry);
             }
             (SubPhase::AlligatorDismiss { seat, .. }, Action::TargetGridCard(Some((slot_idx, depth)))) => {
                 let gc = self.players[seat as usize].grid.stacks[slot_idx]
@@ -1403,7 +1442,7 @@ impl GameState {
                     }
                     // Defensive fallback if subphase is None in Market/AfterFlip.
                     if self.phase == Phase::AfterFlip {
-                        self.phase = Phase::CheckFame;
+                        self.advance_after_flip_or_start_market(registry);
                     } else {
                         self.phase = Phase::AfterMarket;
                     }

@@ -264,9 +264,20 @@ pub fn execute_player_flip(
                 if let Some((prev_slot, prev_depth)) = last_placed {
                     let prev_cannot_return = grid.stacks[prev_slot]
                         .get(prev_depth)
-                        .map(|c| registry.get(c.card).cannot_be_returned())
+                        .map(|c| !c.face_down && registry.get(c.card).cannot_be_returned())
                         .unwrap_or(false);
-                    if prev_slot != placed_slot && (!prev_cannot_return || grid.stacks[prev_slot].len() < MAX_STACK) {
+                    if prev_slot == placed_slot {
+                        if !prev_cannot_return && prev_depth < placed_depth {
+                            if let Some(ret) = grid.stacks[prev_slot].remove_at(prev_depth) {
+                                deck.push_bottom(ret.to_instance());
+                                last_placed = Some((placed_slot, placed_depth - 1));
+                            } else {
+                                last_placed = Some((placed_slot, placed_depth));
+                            }
+                        } else {
+                            last_placed = Some((placed_slot, placed_depth));
+                        }
+                    } else if !prev_cannot_return || grid.stacks[prev_slot].len() < MAX_STACK {
                         if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
                             if !prev_cannot_return {
                                 if let Some(ret) = grid.stacks[prev_slot].remove_at(prev_depth) {
@@ -293,9 +304,20 @@ pub fn execute_player_flip(
                 {
                     let low_cannot_return = grid.stacks[low_slot]
                         .get(low_depth)
-                        .map(|c| registry.get(c.card).cannot_be_returned())
+                        .map(|c| !c.face_down && registry.get(c.card).cannot_be_returned())
                         .unwrap_or(false);
-                    if low_slot != placed_slot && (!low_cannot_return || grid.stacks[low_slot].len() < MAX_STACK) {
+                    if low_slot == placed_slot {
+                        if !low_cannot_return && low_depth < placed_depth {
+                            if let Some(ret) = grid.stacks[low_slot].remove_at(low_depth) {
+                                deck.push_bottom(ret.to_instance());
+                                last_placed = Some((placed_slot, placed_depth - 1));
+                            } else {
+                                last_placed = Some((placed_slot, placed_depth));
+                            }
+                        } else {
+                            last_placed = Some((placed_slot, placed_depth));
+                        }
+                    } else if !low_cannot_return || grid.stacks[low_slot].len() < MAX_STACK {
                         if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
                             if !low_cannot_return {
                                 if let Some(ret) = grid.stacks[low_slot].remove_at(low_depth) {

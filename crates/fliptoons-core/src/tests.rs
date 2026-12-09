@@ -953,3 +953,205 @@ fn regression_4p_market_depletion_stalemate_and_stack_overflow_conservation() {
     assert_eq!(fuzz.games_completed, 300);
     assert!(fuzz.total_steps > 5_000);
 }
+
+#[test]
+fn pre_rl_audit_after_flip_runs_after_check_fame_and_skipped_in_final_flip() {
+    let r = reg();
+
+    // 1. Standard round: Mongoose dismisses Crow during Flip, with Hippopotamus + 2 cards left in deck.
+    // CheckFame MUST run before AfterFlip CrowHire so Hippopotamus scores the exact pre-hire deck size.
+    let mut gs = GameState::new(&r, Season::Season2, 2, 11, 22);
+    gs.players[0].grid.clear();
+    gs.players[0].deck = deck_of(&[CardId::MOSQUITO, CardId::MOSQUITO]); // 2 remaining cards -> Hippo = +4
+    place(&mut gs.players[0].grid, 0, CardId::HIPPOPOTAMUS, false); // base 0 + 2*2 = 4
+    gs.players[1].grid.clear();
+    place(&mut gs.players[1].grid, 0, CardId::LADYBUG, false); // base 1
+    gs.pending_after_flip_crows[0] = 1;
+    gs.phase = Phase::CheckFame;
+    gs.subphase = SubPhase::None;
+
+    gs.resolve_check_fame(&r);
+    // Hippopotamus scored 4 (0 base + 2*2), BEFORE CrowHire could add a 3rd card (which would be 6)!
+    assert_eq!(gs.players[0].fame, 4);
+    assert_eq!(gs.phase, Phase::AfterFlip);
+    assert_eq!(gs.active_player, 0);
+    assert_eq!(
+        gs.subphase,
+        SubPhase::CrowHire {
+            seat: 0,
+            during_after_flip: true
+        }
+    );
+
+    // 2. Final Flip: pending_after_flip_crows must be suppressed; no AfterFlip prompt before GameOver.
+    let mut gf = GameState::new(&r, Season::Season2, 2, 33, 44);
+    gf.is_final_flip = true;
+    gf.phase = Phase::FinalFlip;
+    gf.players[0].deck = deck_of(&[
+        CardId::MONGOOSE,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::CROW,
+    ]);
+    gf.players[1].deck = deck_of(&[
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+    ]);
+    gf.run_flip_phase(&r);
+    assert_eq!(gf.phase, Phase::CheckFame);
+    assert_eq!(gf.pending_after_flip_crows, [0; crate::state::MAX_PLAYERS]);
+    gf.advance_until_decision(&r);
+    assert_eq!(gf.phase, Phase::GameOver);
+}
+
+#[test]
+fn pre_rl_audit_crow_raccoon_on_hire_and_skunk_on_dismiss_chaining() {
+    let mut r = reg();
+    r.set_base_fame(CardId::PIG, 0);
+
+    // 1. AfterFlip CrowHire hiring Peacock grants bonus Fame + bonus action for upcoming Market turn.
+    let mut gs = GameState::new(&r, Season::Season2, 2, 10, 20);
+    gs.players[0].grid.clear();
+    place(&mut gs.players[0].grid, 0, CardId::LADYBUG, false);
+    gs.players[1].grid.clear();
+    place(&mut gs.players[1].grid, 0, CardId::LADYBUG, false);
+    gs.market[0] = Some(CardInstance::new(CardId::PEACOCK, 700));
+    gs.pending_after_flip_crows[0] = 1;
+    gs.phase = Phase::CheckFame;
+    gs.resolve_check_fame(&r);
+    assert_eq!(gs.phase, Phase::AfterFlip);
+    gs.apply_action(&r, Action::CrowChoose(Some(0))).unwrap();
+    assert_eq!(gs.phase, Phase::Market);
+    assert_eq!(gs.subphase, SubPhase::MarketAction);
+    assert_eq!(gs.players[0].total_actions, 3);
+    assert_eq!(gs.players[0].actions_remaining, 3);
+
+    // 2. Market RaccoonHire hiring Panther chains into PantherDismiss.
+    let mut gr = GameState::new(&r, Season::Season2, 2, 12, 24);
+    gr.phase = Phase::Market;
+    gr.subphase = SubPhase::RaccoonHire { seat: 0 };
+    gr.active_player = 0;
+    gr.players[0].grid.clear();
+    place(&mut gr.players[0].grid, 0, CardId::MOSQUITO, false);
+    gr.players[1].dismissed.push(CardInstance::new(CardId::PANTHER, 701));
+    gr.apply_action(&r, Action::RaccoonChoose(Some((1, 0)))).unwrap();
+    assert_eq!(gr.subphase, SubPhase::PantherDismiss { seat: 0 });
+    gr.apply_action(&r, Action::TargetGridCard(Some((bga_slot_to_idx(0).unwrap(), 0))))
+        .unwrap();
+    assert_eq!(gr.subphase, SubPhase::MarketAction);
+
+    // 3. AfterFlip SkunkDismiss dismissing Pig triggers PigPlacement, then enters Market.
+    let mut gk = GameState::new(&r, Season::Season1, 2, 14, 28);
+    gk.players[0].grid.clear();
+    gk.players[1].grid.clear();
+    place(&mut gk.players[0].grid, 0, CardId::SKUNK, false); // 0
+    place(&mut gk.players[0].grid, 1, CardId::PIG, false);   // 0
+    place(&mut gk.players[1].grid, 0, CardId::SNAIL, false); // 2
+    gk.resolve_check_fame(&r);
+    assert_eq!(gk.phase, Phase::AfterFlip);
+    assert_eq!(gk.subphase, SubPhase::SkunkDismiss { seat: 0 });
+    gk.apply_action(&r, Action::TargetGridCard(Some((bga_slot_to_idx(1).unwrap(), 0))))
+        .unwrap();
+    assert!(matches!(gk.subphase, SubPhase::PigPlacement { seat: 0, .. }));
+    gk.apply_action(&r, Action::PigPlaceInDeck(Some(1))).unwrap();
+    assert_eq!(gk.phase, Phase::Market);
+    assert_eq!(gk.subphase, SubPhase::MarketAction);
+    assert!((0..gk.players[1].deck.len()).any(|i| gk.players[1].deck.get(i).unwrap().card == CardId::PIG));
+}
+
+#[test]
+fn pre_rl_audit_solver_bfs_preserves_pass_and_slot4_under_tight_cap() {
+    let mut r = reg();
+    r.set_base_fame(CardId::HORSE, 2);
+    let mut gs = GameState::new(&r, Season::Season1, 2, 5, 6);
+    gs.phase = Phase::Market;
+    gs.subphase = SubPhase::MarketAction;
+    gs.active_player = 0;
+    gs.players[0].spendable_fame = 20;
+    gs.players[0].actions_remaining = 2;
+    gs.players[0].total_actions = 2;
+    gs.players[0].grid.clear();
+    place(&mut gs.players[0].grid, 0, CardId::BEE, false);
+    gs.market[0] = Some(CardInstance::new(CardId::HORSE, 800));
+    gs.market[1] = Some(CardInstance::new(CardId::BEE, 801));
+    gs.market[2] = Some(CardInstance::new(CardId::SNAIL, 802));
+    gs.market[3] = Some(CardInstance::new(CardId::DOG, 803));
+    gs.market[4] = Some(CardInstance::new(CardId::EAGLE, 804));
+
+    let (cands, _) = crate::solver::enumerate_market_turn_candidates(&gs, &r, 16);
+    assert!(
+        cands.iter().any(|c| c.actions == vec![Action::PassMarketTurn]),
+        "BFS must not drop PassMarketTurn under tight cap"
+    );
+    assert!(
+        cands
+            .iter()
+            .any(|c| c.actions == vec![Action::HireMarketSlot(4), Action::PassMarketTurn]),
+        "BFS must not drop HireMarketSlot(4) inside slot 0 Horse subtree"
+    );
+}
+
+#[test]
+fn pre_rl_audit_solver_shuffles_toon_deck_no_hidden_order_leak() {
+    let r = reg();
+    let deck = deck_of(&[
+        CardId::MONGOOSE,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+    ]);
+    let dismissed = DismissedPile::new();
+    let market = [None; crate::state::MARKET_SLOTS];
+
+    let mut toon_a = ToonDeck::new();
+    let mut toon_b = ToonDeck::new();
+    for i in 0..5u16 {
+        toon_a.push(CardInstance::new(CardId::MOSQUITO, 900 + i));
+        toon_b.push(CardInstance::new(CardId::SHARK, 910 + i));
+    }
+    for i in 0..5u16 {
+        toon_a.push(CardInstance::new(CardId::SHARK, 920 + i));
+        toon_b.push(CardInstance::new(CardId::MOSQUITO, 930 + i));
+    }
+
+    let stats_a = crate::solver::evaluate_deck_flip_ev(&r, &deck, &dismissed, &market, Some(&toon_a), 2000, 42);
+    let stats_b = crate::solver::evaluate_deck_flip_ev(&r, &deck, &dismissed, &market, Some(&toon_b), 2000, 42);
+    assert!(
+        (stats_a.mean_fame - stats_b.mean_fame).abs() < 0.5,
+        "ToonDeck order leaked into EV: a={} b={}",
+        stats_a.mean_fame,
+        stats_b.mean_fame
+    );
+}
+
+#[test]
+fn pre_rl_audit_coyote_returns_face_down_cannot_be_returned_card() {
+    let r = reg();
+    // Eagle at slot 0 flips Zebra face-down at slot 1; Coyote at slot 2 returns face-down Zebra
+    // because Zebra's cannot_be_returned tag is inactive while face-down.
+    let mut d = deck_of(&[
+        CardId::EAGLE,
+        CardId::ZEBRA,
+        CardId::COYOTE,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+        CardId::MOSQUITO,
+    ]);
+    let mut g = PlayerGrid::new();
+    execute_player_flip(&r, &mut d, &mut g, &mut DismissedPile::new(), None);
+    let slot1 = &g.stacks[bga_slot_to_idx(1).unwrap()];
+    assert_eq!(slot1.len(), 1);
+    assert_eq!(slot1.get(0).unwrap().card, CardId::COYOTE);
+    assert!((0..d.len()).any(|i| d.get(i).unwrap().card == CardId::ZEBRA));
+}

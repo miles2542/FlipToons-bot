@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use crate::card::{CardId, CardRegistry, NUM_CARDS};
 use crate::deck::{CardInstance, DeckBuf, DismissedPile, ToonDeck};
@@ -66,12 +66,19 @@ pub fn evaluate_deck_flip_ev(
     let mut sum_sq: f64 = 0.0;
     let mut ge_30: u32 = 0;
 
+    let needs_toon = toon_deck.is_some() && deck_uses_toon_deck(deck);
     for _ in 0..rollouts {
         let mut scratch_deck = *deck;
         scratch_deck.shuffle(&mut rng);
         let mut grid = PlayerGrid::new();
         let mut scratch_dismissed = *dismissed;
-        let mut scratch_toon = toon_deck.copied();
+        let mut scratch_toon = if needs_toon {
+            let mut t = *toon_deck.unwrap();
+            t.shuffle(&mut rng);
+            Some(t)
+        } else {
+            None
+        };
         let _ = execute_player_flip(
             registry,
             &mut scratch_deck,
@@ -304,50 +311,50 @@ pub fn enumerate_market_turn_candidates(
     }
 
     let market_scoring_present = has_market_scoring_card(state);
-    let mut path: Vec<Action> = Vec::with_capacity(12);
+    let max_queue = max_candidates.saturating_mul(8).max(64);
+    let mut queue: VecDeque<(GameState, Vec<Action>)> = VecDeque::with_capacity(64);
+    queue.push_back((*state, Vec::new()));
 
-    fn dfs(
-        cur: &GameState,
-        registry: &CardRegistry,
-        hero: u8,
-        market_scoring_present: bool,
-        max_candidates: usize,
-        path: &mut Vec<Action>,
-        seen_intermediate: &mut HashSet<u64>,
-        seen_leaves: &mut HashSet<u64>,
-        candidates: &mut Vec<TurnCandidate>,
-        total_explored: &mut usize,
-    ) {
+    while let Some((cur, path)) = queue.pop_front() {
         if candidates.len() >= max_candidates {
-            return;
+            break;
         }
         // Check if hero's turn has ended.
         if cur.phase != Phase::Market || cur.active_player != hero {
-            *total_explored += 1;
-            let (decks, dismissed, market, toon_deck) = build_post_cleanup_snapshot(cur, registry);
+            total_explored += 1;
+            let (decks, dismissed, market, toon_deck) = build_post_cleanup_snapshot(&cur, registry);
             let lhash = leaf_state_hash(cur.num_players as usize, &decks, &dismissed, &market);
             if seen_leaves.insert(lhash) {
                 candidates.push(TurnCandidate {
-                    actions: path.clone(),
-                    post_turn_state: *cur,
+                    actions: path,
+                    post_turn_state: cur,
                     final_decks: decks,
                     final_dismissed: dismissed,
                     final_market: market,
                     final_toon_deck: toon_deck,
                 });
             }
-            return;
+            continue;
         }
 
-        let ihash = intermediate_state_hash(cur, hero as usize);
+        let ihash = intermediate_state_hash(&cur, hero as usize);
         if !seen_intermediate.insert(ihash) {
-            return;
+            continue;
         }
 
         let actions = cur.legal_actions(registry, false);
+        let mut seen_raccoon_types: HashSet<(u8, u8)> = HashSet::new();
         for action in actions {
             if candidates.len() >= max_candidates {
                 break;
+            }
+            // Deduplicate identical card types from the same dismissed pile during RaccoonHire.
+            if let Action::RaccoonChoose(Some((owner, idx))) = action {
+                if let Some(inst) = cur.players[owner as usize].dismissed.as_slice().get(idx) {
+                    if !seen_raccoon_types.insert((owner, inst.card.0)) {
+                        continue;
+                    }
+                }
             }
             // Prune no-op Horse market discards when no actions remain and no market-scoring cards exist.
             if let (SubPhase::HorseMarketCycle { .. }, Action::HorseDiscardSlot(true)) =
@@ -357,40 +364,46 @@ pub fn enumerate_market_turn_candidates(
                     continue;
                 }
             }
-            let mut next = *cur;
+            let mut next = cur;
             if next.apply_action(registry, action).is_ok() {
-                path.push(action);
-                dfs(
-                    &next,
-                    registry,
-                    hero,
-                    market_scoring_present,
-                    max_candidates,
-                    path,
-                    seen_intermediate,
-                    seen_leaves,
-                    candidates,
-                    total_explored,
-                );
-                path.pop();
+                let mut next_path = Vec::with_capacity(path.len() + 1);
+                next_path.extend_from_slice(&path);
+                next_path.push(action);
+                if next.phase != Phase::Market || next.active_player != hero {
+                    total_explored += 1;
+                    let (decks, dismissed, market, toon_deck) =
+                        build_post_cleanup_snapshot(&next, registry);
+                    let lhash =
+                        leaf_state_hash(next.num_players as usize, &decks, &dismissed, &market);
+                    if seen_leaves.insert(lhash) {
+                        candidates.push(TurnCandidate {
+                            actions: next_path,
+                            post_turn_state: next,
+                            final_decks: decks,
+                            final_dismissed: dismissed,
+                            final_market: market,
+                            final_toon_deck: toon_deck,
+                        });
+                    }
+                } else if queue.len() < max_queue {
+                    queue.push_back((next, next_path));
+                }
             }
         }
     }
 
-    dfs(
-        state,
-        registry,
-        hero,
-        market_scoring_present,
-        max_candidates,
-        &mut path,
-        &mut seen_intermediate,
-        &mut seen_leaves,
-        &mut candidates,
-        &mut total_explored,
-    );
-
     (candidates, total_explored)
+}
+
+fn deck_uses_toon_deck(deck: &DeckBuf) -> bool {
+    for i in 0..deck.len() {
+        if let Some(c) = deck.get(i) {
+            if matches!(c.card, CardId::MONGOOSE | CardId::SNAKE) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn deck_has_cross_player_card(deck: &DeckBuf) -> bool {
@@ -511,10 +524,14 @@ fn evaluate_candidate_joint(
     let mut dismissed_buf = [DismissedPile::new(); MAX_PLAYERS];
     let mut scores = [0i16; MAX_PLAYERS];
 
+    let needs_toon = (0..num_players).any(|s| deck_uses_toon_deck(&cand.final_decks[s]));
     for r in 0..rollouts {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(splitmix64(seed ^ (r as u64)));
         let mut active_mask: u8 = (1u8 << num_players) - 1;
         let mut toon = cand.final_toon_deck;
+        if needs_toon {
+            toon.shuffle(&mut rng);
+        }
 
         for tb in 0..=MAX_TIEBREAKER_REFLIPS {
             for s in 0..num_players {
