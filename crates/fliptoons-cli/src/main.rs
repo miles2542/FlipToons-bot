@@ -1,11 +1,14 @@
 mod parity;
 
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
-use fliptoons_core::bot::{Bot, McEvBot, McEvBotConfig, RandomBot};
+use fliptoons_core::bot::{Bot, McEvBot, McEvBotConfig, NnBot, NnBotConfig, RandomBot};
+use fliptoons_core::nn::PolicyValueNet;
 use fliptoons_core::card::{CardId, CardRegistry, Season};
 use fliptoons_core::deck::{CardInstance, DeckBuf, DismissedPile};
 use fliptoons_core::eval::{run_crn_tournament, run_fuzz_suite, CrnTournamentConfig};
@@ -40,7 +43,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--mid-rollouts 64] [--final-rollouts 500]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
+        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>] [--opp random|mc-ev|nn:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
     );
 }
 
@@ -198,7 +201,61 @@ fn parse_season(s: &str) -> (Season, bool) {
     }
 }
 
+enum BotSpec {
+    Random,
+    McEv(McEvBotConfig),
+    Nn {
+        label: String,
+        net: Arc<PolicyValueNet>,
+        cfg: NnBotConfig,
+    },
+}
+
+impl BotSpec {
+    fn parse(spec: &str, mcev_cfg: McEvBotConfig, nn_cfg: NnBotConfig) -> Result<Self, String> {
+        if spec == "random" {
+            Ok(Self::Random)
+        } else if spec == "mc-ev" {
+            Ok(Self::McEv(mcev_cfg))
+        } else if let Some(path) = spec.strip_prefix("nn:") {
+            let bytes = fs::read(path)
+                .map_err(|e| format!("failed to read NN weights '{path}': {e}"))?;
+            let net = PolicyValueNet::from_f16_bytes(&bytes)
+                .map_err(|e| format!("failed to parse FTN2 weights '{path}': {e}"))?;
+            Ok(Self::Nn {
+                label: spec.to_string(),
+                net: Arc::new(net),
+                cfg: nn_cfg,
+            })
+        } else {
+            Err(format!("unknown bot spec '{spec}' (expected random, mc-ev, or nn:<path.bin>)"))
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Random => "random",
+            Self::McEv(_) => "mc-ev",
+            Self::Nn { label, .. } => label.as_str(),
+        }
+    }
+
+    fn make_bot(&self) -> Box<dyn Bot> {
+        match self {
+            Self::Random => Box::new(RandomBot::new()),
+            Self::McEv(cfg) => Box::new(McEvBot::with_config(*cfg)),
+            Self::Nn { label, net, cfg } => Box::new(NnBot::new(Arc::clone(net), *cfg, label.clone())),
+        }
+    }
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
 fn run_bench(args: &[String]) -> ExitCode {
+    let hero_arg = parse_flag(args, "--hero").unwrap_or("mc-ev");
+    let opp_arg = parse_flag(args, "--opp").unwrap_or("random");
     let players_arg = parse_flag(args, "--players").unwrap_or("all");
     let games_target: u64 = parse_flag(args, "--games")
         .and_then(|s| s.parse().ok())
@@ -213,6 +270,10 @@ fn run_bench(args: &[String]) -> ExitCode {
     let final_rollouts: u32 = parse_flag(args, "--final-rollouts")
         .and_then(|s| s.parse().ok())
         .unwrap_or(500);
+    let nn_temp: f32 = parse_flag(args, "--nn-temp")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let nn_final_solver = has_flag(args, "--nn-final-solver");
 
     let player_counts: Vec<u8> = match players_arg {
         "all" => vec![2, 3, 4],
@@ -226,10 +287,30 @@ fn run_bench(args: &[String]) -> ExitCode {
     };
 
     let registry = CardRegistry::default();
-    let bot_cfg = McEvBotConfig {
+    let mcev_cfg = McEvBotConfig {
         midgame_rollouts: mid_rollouts,
         final_flip_rollouts: final_rollouts,
         max_candidates: 128,
+    };
+    let nn_cfg = NnBotConfig {
+        temperature: nn_temp,
+        final_flip_solver: nn_final_solver,
+        final_flip_rollouts: final_rollouts,
+    };
+
+    let hero_spec = match BotSpec::parse(hero_arg, mcev_cfg, nn_cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let opp_spec = match BotSpec::parse(opp_arg, mcev_cfg, nn_cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
     };
 
     for &n in &player_counts {
@@ -246,18 +327,20 @@ fn run_bench(args: &[String]) -> ExitCode {
         let res = run_crn_tournament(
             cfg,
             &registry,
-            || Box::new(McEvBot::with_config(bot_cfg)) as Box<dyn Bot>,
-            || Box::new(RandomBot::new()) as Box<dyn Bot>,
+            || hero_spec.make_bot(),
+            || opp_spec.make_bot(),
         );
         let secs = start.elapsed().as_secs_f64();
         let gps = (res.total_games as f64) / secs.max(1e-9);
 
         println!(
-            "bench [{n}P {:?}]: games={} ({} seeds x {} seats) hero=mc-ev vs opp=random wins={}/{} ({:.2}%) 95%_Wilson_CI=[{:.2}%, {:.2}%] elo={:+.1} elapsed={:.3}s games/sec={:.1} hash=0x{:016x}",
+            "bench [{n}P {:?}]: games={} ({} seeds x {} seats) hero={} vs opp={} wins={}/{} ({:.2}%) 95%_Wilson_CI=[{:.2}%, {:.2}%] elo={:+.1} elapsed={:.3}s games/sec={:.1} hash=0x{:016x}",
             season,
             res.total_games,
             res.num_seeds,
             n,
+            hero_spec.label(),
+            opp_spec.label(),
             res.hero_wins,
             res.total_games,
             res.hero_win_rate * 100.0,

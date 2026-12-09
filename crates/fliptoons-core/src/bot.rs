@@ -294,3 +294,275 @@ impl Bot for McEvBot {
         first
     }
 }
+
+use std::sync::Arc;
+use crate::nn::PolicyValueNet;
+use crate::rl::{
+    decode_canonical_action, encode_observation_with_raccoon, fill_action_mask_with_raccoon,
+    rl_subphase_of, RlSubphase, ACT_PASS, ACT_RACCOON_PILE_START, F_GLOBAL, F_SEAT, NUM_ACTIONS,
+};
+use crate::state::MAX_PLAYERS;
+
+#[derive(Clone, Copy, Debug)]
+pub struct NnBotConfig {
+    /// `<= 0.0` selects greedy argmax; `> 0.0` samples from `softmax(logits / temperature)`.
+    pub temperature: f32,
+    /// When true, hands off the Final Market Turn to the exact Final-Flip Solver.
+    pub final_flip_solver: bool,
+    pub final_flip_rollouts: u32,
+}
+
+impl Default for NnBotConfig {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            final_flip_solver: false,
+            final_flip_rollouts: 500,
+        }
+    }
+}
+
+/// Pure-Rust PolicyValueNet bot (greedy or sampled, with optional Final-Flip Solver handoff).
+#[derive(Clone, Debug)]
+pub struct NnBot {
+    net: Arc<PolicyValueNet>,
+    config: NnBotConfig,
+    label: String,
+    cached_plan: Vec<Action>,
+    plan_cursor: usize,
+    plan_round: u32,
+    plan_seat: u8,
+    expected_market: [Option<CardId>; MARKET_SLOTS],
+}
+
+impl NnBot {
+    pub fn new(net: Arc<PolicyValueNet>, config: NnBotConfig, label: impl Into<String>) -> Self {
+        Self {
+            net,
+            config,
+            label: label.into(),
+            cached_plan: Vec::new(),
+            plan_cursor: 0,
+            plan_round: 0,
+            plan_seat: 255,
+            expected_market: [None; MARKET_SLOTS],
+        }
+    }
+
+    fn select_from_logits(
+        &self,
+        logits: &[f32; NUM_ACTIONS],
+        mask: &[bool; NUM_ACTIONS],
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> usize {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for i in 0..NUM_ACTIONS {
+            if mask[i] && logits[i] > best_val {
+                best_val = logits[i];
+                best_idx = i;
+            }
+        }
+        if self.config.temperature <= 0.0 {
+            return best_idx;
+        }
+        let inv_t = 1.0f32 / self.config.temperature;
+        let mut probs = [0.0f32; NUM_ACTIONS];
+        let mut sum = 0.0f32;
+        for i in 0..NUM_ACTIONS {
+            if mask[i] {
+                let p = ((logits[i] - best_val) * inv_t).exp();
+                probs[i] = p;
+                sum += p;
+            }
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            return best_idx;
+        }
+        let u = ((rng.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32)) * sum;
+        let mut acc = 0.0f32;
+        for i in 0..NUM_ACTIONS {
+            if mask[i] {
+                acc += probs[i];
+                if acc >= u {
+                    return i;
+                }
+            }
+        }
+        best_idx
+    }
+
+    fn choose_canonical_step(
+        &self,
+        state: &GameState,
+        registry: &CardRegistry,
+        raccoon_pile: Option<u8>,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> usize {
+        let mut mask = [false; NUM_ACTIONS];
+        fill_action_mask_with_raccoon(state, registry, raccoon_pile, &mut mask);
+
+        let mut legal_count = 0usize;
+        let mut sole = 0usize;
+        for (i, &ok) in mask.iter().enumerate() {
+            if ok {
+                legal_count += 1;
+                sole = i;
+            }
+        }
+        if legal_count == 1 {
+            return sole;
+        }
+
+        let mut x_seat = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+        let mut x_global = [0.0f32; F_GLOBAL];
+        let mut seat_mask = [false; MAX_PLAYERS];
+        encode_observation_with_raccoon(state, registry, raccoon_pile, &mut x_seat, &mut x_global, &mut seat_mask);
+
+        let subphase = rl_subphase_of(state, raccoon_pile);
+        let mut logits = [0.0f32; NUM_ACTIONS];
+        let mut v_vec = [0.0f32; MAX_PLAYERS];
+        self.net
+            .forward_one(&x_seat, &x_global, &seat_mask, subphase, &mut logits, &mut v_vec);
+
+        self.select_from_logits(&logits, &mask, rng)
+    }
+}
+
+impl Bot for NnBot {
+    fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn reset_for_game(&mut self) {
+        self.cached_plan.clear();
+        self.plan_cursor = 0;
+        self.plan_round = 0;
+        self.plan_seat = 255;
+        self.expected_market = [None; MARKET_SLOTS];
+    }
+
+    fn choose_action(
+        &mut self,
+        state: &GameState,
+        registry: &CardRegistry,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> Action {
+        if self.config.final_flip_solver {
+            if self.plan_cursor < self.cached_plan.len()
+                && self.plan_round == state.round
+                && self.plan_seat == state.active_player
+                && McEvBot::market_ids(state) == self.expected_market
+            {
+                let next_act = self.cached_plan[self.plan_cursor];
+                if state.is_action_legal(registry, next_act).is_ok() {
+                    self.plan_cursor += 1;
+                    let mut probe = *state;
+                    probe.toon_deck.clear();
+                    if probe.apply_action(registry, next_act).is_ok() {
+                        if probe.market_count() != state.market_count()
+                            && matches!(next_act, Action::CrowChoose(Some(_)) | Action::HorseDiscardSlot(_))
+                        {
+                            self.cached_plan.clear();
+                            self.plan_cursor = 0;
+                        } else {
+                            self.expected_market = McEvBot::market_ids(&probe);
+                        }
+                    }
+                    return next_act;
+                }
+            }
+            self.cached_plan.clear();
+            self.plan_cursor = 0;
+
+            let is_final_market_turn =
+                state.phase == Phase::Market && (state.final_flip_triggered || state.market_count() == 0);
+            if is_final_market_turn {
+                let eval_seed = splitmix64(
+                    rng.next_u64() ^ ((state.round as u64) << 16) ^ (state.active_player as u64),
+                );
+                let search_state = crate::solver::sanitize_search_state(state, eval_seed);
+                let sol = solve_final_flip(
+                    &search_state,
+                    registry,
+                    self.config.final_flip_rollouts,
+                    eval_seed,
+                );
+                if let Some(best) = sol.candidates.first() {
+                    let first = best.actions[0];
+                    if best.actions.len() > 1 {
+                        let mut probe = search_state;
+                        let pre_toon_len = probe.toon_deck.len();
+                        if probe.apply_action(registry, first).is_ok()
+                            && probe.toon_deck.len() == pre_toon_len
+                        {
+                            self.cached_plan = best.actions.clone();
+                            self.plan_cursor = 1;
+                            self.plan_round = state.round;
+                            self.plan_seat = state.active_player;
+                            self.expected_market = McEvBot::market_ids(&probe);
+                        }
+                    }
+                    return first;
+                }
+            }
+        }
+
+        // Handle 2-step RaccoonHire (RaccoonPile -> RaccoonCard) atomically for the engine Bot trait
+        if rl_subphase_of(state, None) == RlSubphase::RaccoonPile {
+            let pile_act = self.choose_canonical_step(state, registry, None, rng);
+            if pile_act == ACT_PASS {
+                return Action::RaccoonChoose(None);
+            }
+            let rel_seat = pile_act - ACT_RACCOON_PILE_START;
+            let abs_pile = (((state.active_player as usize) + rel_seat) % (state.num_players as usize)) as u8;
+            let card_act = self.choose_canonical_step(state, registry, Some(abs_pile), rng);
+            return decode_canonical_action(state, registry, Some(abs_pile), card_act)
+                .expect("NnBot RaccoonCard canonical action must decode cleanly");
+        }
+
+        let act_id = self.choose_canonical_step(state, registry, None, rng);
+        decode_canonical_action(state, registry, None, act_id)
+            .expect("NnBot canonical action must decode cleanly")
+    }
+}
+
+#[cfg(test)]
+mod nn_bot_tests {
+    use super::*;
+    use crate::card::Season;
+    use crate::eval::{run_crn_tournament, CrnTournamentConfig};
+
+    #[test]
+    fn nn_bot_plays_complete_games_greedy_sampled_and_with_solver() {
+        let registry = CardRegistry::new();
+        let net = Arc::new(PolicyValueNet::new_deterministic(77));
+        for &(temp, use_solver, n_players) in &[(0.0f32, false, 2u8), (0.5f32, false, 3u8), (0.0f32, true, 4u8)] {
+            let cfg = CrnTournamentConfig {
+                num_players: n_players,
+                season: Season::Season2,
+                verified_only: false,
+                num_seeds: 1,
+                base_seed: 100 + n_players as u64,
+            };
+            let res = run_crn_tournament(
+                cfg,
+                &registry,
+                || {
+                    Box::new(NnBot::new(
+                        Arc::clone(&net),
+                        NnBotConfig {
+                            temperature: temp,
+                            final_flip_solver: use_solver,
+                            final_flip_rollouts: 32,
+                        },
+                        "nn:test",
+                    )) as Box<dyn Bot>
+                },
+                || Box::new(RandomBot::new()) as Box<dyn Bot>,
+            );
+            assert_eq!(res.total_games, n_players as u64);
+            assert!(res.total_rounds >= n_players as u64);
+        }
+    }
+}
