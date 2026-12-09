@@ -805,12 +805,12 @@
       "verification": {
         "status": "partial",
         "sources": [
-          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js",
+          "BGA Season 1 card-frame spritesheet (6x5, typeArg 1..30)"
         ],
         "missingFields": [
           "cardCount",
           "baseFame",
-          "tags",
           "triggers[0].params.bonusFame"
         ]
       }
@@ -850,12 +850,12 @@
         "status": "partial",
         "sources": [
           "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js",
-          ".scratch/FlipToons.pdf"
+          ".scratch/FlipToons.pdf",
+          "BGA Season 1 card-frame spritesheet (6x5, typeArg 1..30)"
         ],
         "missingFields": [
           "cardCount",
-          "baseFame",
-          "tags"
+          "baseFame"
         ]
       }
     },
@@ -973,12 +973,12 @@
       "verification": {
         "status": "partial",
         "sources": [
-          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js",
+          "BGA Season 1 card-frame spritesheet (6x5, typeArg 1..30)"
         ],
         "missingFields": [
           "cardCount",
-          "baseFame",
-          "tags"
+          "baseFame"
         ]
       }
     },
@@ -1089,12 +1089,12 @@
       "verification": {
         "status": "partial",
         "sources": [
-          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js"
+          "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js",
+          "BGA Season 1 card-frame spritesheet (6x5, typeArg 1..30)"
         ],
         "missingFields": [
           "cardCount",
           "baseFame",
-          "tags",
           "triggers[0].params.bonusFame"
         ]
       }
@@ -1167,12 +1167,12 @@
         "status": "partial",
         "sources": [
           "fixtures/probes/fliptoons_probe_tutorial_701920431.json#en_lang_fliptoons-20250716.js",
-          ".scratch/FlipToons.pdf"
+          ".scratch/FlipToons.pdf",
+          "BGA Season 1 card-frame spritesheet (6x5, typeArg 1..30)"
         ],
         "missingFields": [
           "cardCount",
-          "baseFame",
-          "tags"
+          "baseFame"
         ]
       }
     }
