@@ -31,6 +31,7 @@ Extends Gemini Web's global preferences with coding-specific standards:
 ## Where Code Lives
 
 - `tools/bga_fliptoons_capture.user.js`: Read-only ScriptCat userscript for lossless BGA gameplay capture (`v0.2.0`). Static check: `node skills/scriptcat-userscript/scripts/check.mjs tools/bga_fliptoons_capture.user.js`.
+- `fixtures/catalog/`: Structured card catalogs (`cards_s1.json`, `cards_s2.json`) and `tools/validate_catalog.py` validator.
 - `fixtures/games/`: Real completed BGA gameplay captures (`fliptoons_play_table_960577811.json`, `fliptoons_play_table_960578538.json` — both 2P Season 2).
 - `fixtures/probes/`: BGA client JS & DOM/gamedatas probes (`fliptoons_probe_tutorial_701920431.json` — includes Season 1 tutorial `gamedatas` and full `fliptoons.js`).
 - `skills/`: Repo-local skills (`scriptcat-userscript`, `sctl`, `hck-orchestrate`, `hck-fleet`, `hck-repo-agents-md`, `hck-writing-for-agents`).
