@@ -33,6 +33,7 @@ Extends Gemini Web's global preferences with coding-specific standards:
 - `crates/fliptoons-core/`: Pure-Rust rules engine (zero external deps, `wasm32`-clean, 3.43M Flips/sec).
 - `crates/fliptoons-cli/`: Parity replay (`parity`) and Flip throughput benchmark (`bench-flip`).
 - `crates/fliptoons-py/`: Multi-threaded zero-copy PyO3 `VecEnv` (~510k steps/sec) installed in `/home/spark/.venv`.
+- `training/`: v2 PyTorch Maskable PPO (`train_ppo.py`), `model.py`, `FTN2` `f16` exporter (`export_weights.py`), cloud/local runner (`run_cloud.sh`), and `training/tests/`.
 - `tools/bga_fliptoons_capture.user.js`: Read-only ScriptCat userscript for lossless BGA gameplay capture (`v0.2.0`). Static check: `node skills/scriptcat-userscript/scripts/check.mjs tools/bga_fliptoons_capture.user.js`.
 - `fixtures/catalog/`: Structured card catalogs (`cards_s1.json`, `cards_s2.json`) and `tools/validate_catalog.py` validator.
 - `fixtures/games/`: Real completed BGA gameplay captures (`fliptoons_play_table_960577811.json`, `fliptoons_play_table_960578538.json` — both 2P Season 2).
