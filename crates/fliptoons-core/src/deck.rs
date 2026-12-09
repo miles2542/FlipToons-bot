@@ -241,6 +241,11 @@ impl ToonDeck {
     pub fn as_slice(&self) -> &[CardInstance] {
         &self.buf[..self.len as usize]
     }
+
+    pub fn canonicalize(&mut self) {
+        let n = self.len as usize;
+        self.buf[..n].sort_unstable_by_key(|c| (c.card.0, c.instance_id));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

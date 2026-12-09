@@ -888,6 +888,9 @@ impl GameState {
                 let Some(gc) = self.players[seat as usize].grid.stacks[slot_idx].get(depth) else {
                     return Err(IllegalActionReason::InvalidTarget);
                 };
+                if gc.face_down {
+                    return Err(IllegalActionReason::CardFaceDown);
+                }
                 if registry.get(gc.card).cannot_be_dismissed() {
                     return Err(IllegalActionReason::CannotBeDismissed);
                 }
@@ -1219,7 +1222,7 @@ impl GameState {
                 for d in (0..stack_len).rev() {
                     let can_dismiss = self.players[seat].grid.stacks[target_slot]
                         .get(d)
-                        .map(|c| !registry.get(c.card).cannot_be_dismissed())
+                        .map(|c| !c.face_down && !registry.get(c.card).cannot_be_dismissed())
                         .unwrap_or(false);
                     if can_dismiss {
                         if let Some(gc) = self.players[seat].grid.stacks[target_slot].remove_at(d) {
@@ -1391,7 +1394,7 @@ impl GameState {
                 let slot_idx = target_slot as usize;
                 let stack = &self.players[seat as usize].grid.stacks[slot_idx];
                 for (depth, gc) in stack.as_slice().iter().enumerate() {
-                    if !registry.get(gc.card).cannot_be_dismissed() {
+                    if !gc.face_down && !registry.get(gc.card).cannot_be_dismissed() {
                         out.push(Action::TargetGridCard(Some((slot_idx, depth))));
                     }
                 }

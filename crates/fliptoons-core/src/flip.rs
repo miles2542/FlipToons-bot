@@ -350,10 +350,14 @@ pub fn execute_player_flip(
                     }
                 }
                 if let Some(target_slot) = target {
-                    if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
-                        if let Some(new_depth) = grid.stacks[target_slot].push(moved) {
-                            last_placed = Some((target_slot, new_depth));
+                    if target_slot != placed_slot && grid.stacks[target_slot].len() < MAX_STACK {
+                        if let Some(moved) = grid.stacks[placed_slot].remove_at(placed_depth) {
+                            if let Some(new_depth) = grid.stacks[target_slot].push(moved) {
+                                last_placed = Some((target_slot, new_depth));
+                            }
                         }
+                    } else {
+                        last_placed = Some((placed_slot, placed_depth));
                     }
                 } else {
                     last_placed = Some((placed_slot, placed_depth));

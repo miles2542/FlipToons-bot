@@ -225,8 +225,16 @@ impl Bot for McEvBot {
             if state.is_action_legal(registry, next_act).is_ok() {
                 self.plan_cursor += 1;
                 let mut probe = *state;
+                probe.toon_deck.clear();
                 if probe.apply_action(registry, next_act).is_ok() {
-                    self.expected_market = Self::market_ids(&probe);
+                    if probe.market_count() != state.market_count()
+                        && matches!(next_act, Action::CrowChoose(Some(_)) | Action::HorseDiscardSlot(_))
+                    {
+                        self.cached_plan.clear();
+                        self.plan_cursor = 0;
+                    } else {
+                        self.expected_market = Self::market_ids(&probe);
+                    }
                 }
                 return next_act;
             }
@@ -237,27 +245,35 @@ impl Bot for McEvBot {
 
         let eval_seed = splitmix64(rng.next_u64() ^ ((state.round as u64) << 16) ^ (state.active_player as u64));
 
+        // Canonicalize and shuffle a private toon_deck copy so Horse/Crow/Pass refills
+        // never leak hidden draw order into planning.
+        let mut search_state = *state;
+        search_state.toon_deck.canonicalize();
+        let mut toon_rng =
+            Xoshiro256PlusPlus::seed_from_u64(splitmix64(eval_seed ^ 0x51A7_E234_9876_5432));
+        search_state.toon_deck.shuffle(&mut toon_rng);
+
         // Automatic handoff to the Final-Flip Solver on the Final Market Turn.
         let is_final_market_turn =
-            state.phase == Phase::Market && (state.final_flip_triggered || state.market_count() == 0);
+            search_state.phase == Phase::Market && (search_state.final_flip_triggered || search_state.market_count() == 0);
 
         let chosen_seq: Vec<Action> = if is_final_market_turn {
-            let sol = solve_final_flip(state, registry, self.config.final_flip_rollouts, eval_seed);
+            let sol = solve_final_flip(&search_state, registry, self.config.final_flip_rollouts, eval_seed);
             if let Some(best) = sol.candidates.first() {
                 best.actions.clone()
             } else {
-                vec![state.legal_actions(registry, false)[0]]
+                vec![search_state.legal_actions(registry, false)[0]]
             }
         } else {
             let (candidates, _) =
-                enumerate_market_turn_candidates(state, registry, self.config.max_candidates);
+                enumerate_market_turn_candidates(&search_state, registry, self.config.max_candidates);
             if candidates.is_empty() {
-                vec![state.legal_actions(registry, false)[0]]
+                vec![search_state.legal_actions(registry, false)[0]]
             } else {
                 let mut best_idx = 0usize;
                 let mut best_score = f64::NEG_INFINITY;
                 for (i, cand) in candidates.iter().enumerate() {
-                    let sc = self.score_midgame_candidate(state, cand, registry, eval_seed);
+                    let sc = self.score_midgame_candidate(&search_state, cand, registry, eval_seed);
                     if sc > best_score {
                         best_score = sc;
                         best_idx = i;
@@ -269,12 +285,13 @@ impl Bot for McEvBot {
 
         let first = chosen_seq[0];
         if chosen_seq.len() > 1 {
-            self.cached_plan = chosen_seq;
-            self.plan_cursor = 1;
-            self.plan_round = state.round;
-            self.plan_seat = state.active_player;
-            let mut probe = *state;
-            if probe.apply_action(registry, first).is_ok() {
+            let mut probe = search_state;
+            let pre_toon_len = probe.toon_deck.len();
+            if probe.apply_action(registry, first).is_ok() && probe.toon_deck.len() == pre_toon_len {
+                self.cached_plan = chosen_seq;
+                self.plan_cursor = 1;
+                self.plan_round = state.round;
+                self.plan_seat = state.active_player;
                 self.expected_market = Self::market_ids(&probe);
             }
         }

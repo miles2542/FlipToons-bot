@@ -2,13 +2,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use fliptoons_core::card::{AfterCheckFameKind, CardId, CardRegistry, Season};
+use fliptoons_core::card::{CardId, CardRegistry, Season};
 use fliptoons_core::deck::CardInstance;
 use fliptoons_core::flip::{score_player_grid, ScoreContext};
 use fliptoons_core::grid::{bga_slot_to_idx, GridCard, PlayerGrid};
 use fliptoons_core::state::{
-    Action, GameState, Phase, SubPhase, CRITICS_CHOICE_BONUS, FINAL_FLIP_THRESHOLD, MARKET_SLOTS,
-    MAX_PLAYERS,
+    Action, GameState, Phase, SubPhase, CRITICS_CHOICE_BONUS, MARKET_SLOTS, MAX_PLAYERS,
 };
 use serde_json::Value;
 
@@ -36,6 +35,9 @@ impl ParityReport {
     pub fn is_perfect(&self) -> bool {
         self.mismatches.is_empty()
             && self.fame_checked_total > 0
+            && self.spendable_fame_total > 0
+            && self.market_sort_total > 0
+            && self.legal_actions_total > 0
             && self.fame_checked_matched == self.fame_checked_total
             && self.spendable_fame_matched == self.spendable_fame_total
             && self.critics_choice_matched == self.critics_choice_total
@@ -262,11 +264,17 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
         .and_then(|v| v.as_array())
         .ok_or("missing events array")?;
 
-    let mut round_fame_checked: [Option<i16>; MAX_PLAYERS] = [None; MAX_PLAYERS];
     let mut round_fame_count: usize = 0;
     let mut predicted_final_flip = false;
+    let mut final_flip_triggered_this_round = false;
+    let mut final_flip_activated_seen = false;
     let mut predicted_critics_choice: Option<u8> = state.critics_choice;
     let mut in_after_flip = false;
+    let mut market_turn_seat: Option<usize> = if state.phase == Phase::Market {
+        Some(state.active_player as usize)
+    } else {
+        None
+    };
 
     for ev in events {
         let seq = ev.get("seq").and_then(val_u64).unwrap_or(0);
@@ -281,8 +289,11 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                 match sname {
                     "flipStart" => {
                         in_after_flip = false;
-                        round_fame_checked = [None; MAX_PLAYERS];
                         round_fame_count = 0;
+                        final_flip_triggered_this_round = false;
+                        final_flip_activated_seen = false;
+                        market_turn_seat = None;
+                        state.pending_after_flip_crows = [0; MAX_PLAYERS];
                         if state.final_flip_triggered {
                             state.is_final_flip = true;
                         }
@@ -294,8 +305,14 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                         in_after_flip = false;
                     }
                     "marketStart" => {
-                        state.phase = Phase::Market;
-                        state.subphase = SubPhase::MarketAction;
+                        in_after_flip = false;
+                        market_turn_seat = None;
+                        if state.phase != Phase::Market || state.subphase != SubPhase::MarketAction {
+                            report.mismatches.push(format!(
+                                "seq={seq} marketStart expected Phase::Market/MarketAction, got {:?}/{:?}",
+                                state.phase, state.subphase
+                            ));
+                        }
                         state.undo_stack.clear();
                     }
                     "playerPerformAction" => {
@@ -312,8 +329,14 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                     .unwrap_or("");
                                 match act_type {
                                     "MarketAction" => {
-                                        state.phase = Phase::Market;
-                                        state.subphase = SubPhase::MarketAction;
+                                        if state.phase != Phase::Market
+                                            || state.subphase != SubPhase::MarketAction
+                                        {
+                                            report.mismatches.push(format!(
+                                                "seq={seq} MarketAction subphase mismatch seat={seat}: got {:?}/{:?}",
+                                                state.phase, state.subphase
+                                            ));
+                                        }
                                         let perf = s_args
                                             .and_then(|a| a.get("performedActions"))
                                             .and_then(val_usize)
@@ -324,10 +347,23 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                             .and_then(val_usize)
                                             .unwrap_or(2)
                                             as u8;
-                                        state.players[seat].actions_performed = perf;
-                                        state.players[seat].total_actions = tot;
-                                        state.players[seat].actions_remaining =
+                                        let expected_rem =
                                             tot.saturating_sub(perf.saturating_sub(1));
+                                        if market_turn_seat != Some(seat) {
+                                            market_turn_seat = Some(seat);
+                                            state.players[seat].total_actions = tot;
+                                            state.players[seat].actions_performed =
+                                                perf.saturating_sub(1);
+                                            state.players[seat].actions_remaining = expected_rem;
+                                            state.undo_stack.clear();
+                                        } else if state.players[seat].actions_remaining
+                                            != expected_rem
+                                        {
+                                            report.mismatches.push(format!(
+                                                "seq={seq} actions_remaining mismatch seat={seat}: ours={} bga={expected_rem}",
+                                                state.players[seat].actions_remaining
+                                            ));
+                                        }
                                         if let Some(bga_fame) =
                                             s_args.and_then(|a| a.get("iconFame")).and_then(val_i16)
                                         {
@@ -343,14 +379,25 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                         }
                                     }
                                     "CrowAction" => {
-                                        state.subphase = SubPhase::CrowHire {
+                                        let expected = SubPhase::CrowHire {
                                             seat: seat as u8,
                                             during_after_flip: in_after_flip,
                                         };
+                                        if state.subphase != expected {
+                                            report.mismatches.push(format!(
+                                                "seq={seq} CrowAction subphase mismatch seat={seat}: ours={:?} expected={expected:?}",
+                                                state.subphase
+                                            ));
+                                        }
                                     }
                                     "DismissAction" => {
-                                        state.subphase =
-                                            SubPhase::PantherDismiss { seat: seat as u8 };
+                                        let expected = SubPhase::PantherDismiss { seat: seat as u8 };
+                                        if state.subphase != expected {
+                                            report.mismatches.push(format!(
+                                                "seq={seq} DismissAction subphase mismatch seat={seat}: ours={:?} expected={expected:?}",
+                                                state.subphase
+                                            ));
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -361,6 +408,12 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                         // Player's market actions are complete pending confirm/undo.
                     }
                     "cleanup" => {
+                        if final_flip_triggered_this_round && !final_flip_activated_seen {
+                            report.mismatches.push(format!(
+                                "seq={seq} engine predicted finalFlipActivated this round but BGA did not emit it"
+                            ));
+                        }
+                        market_turn_seat = None;
                         state.undo_stack.clear();
                     }
                     _ => {}
@@ -497,67 +550,27 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                     ));
                                 }
 
-                                state.players[seat].fame = ours;
-                                state.players[seat].spendable_fame = ours;
-                                round_fame_checked[seat] = Some(ours);
                                 round_fame_count += 1;
 
-                                // Once all players have been checked this round, evaluate Final Flip trigger,
-                                // Critic's Choice, and Firefly after_check_fame bonus!
+                                // Once all players have been checked this round, invoke the engine's
+                                // real `resolve_check_fame` (Final Flip, Critic's Choice, Firefly +2, AfterFlip).
                                 if round_fame_count == num_players as usize && !state.is_final_flip {
-                                    let mut max_f = i16::MIN;
-                                    let mut max_c = 0usize;
-                                    let mut max_s = 0u8;
-                                    let mut min_f = i16::MAX;
-                                    let mut min_c = 0usize;
-                                    let mut min_s = 0usize;
+                                    let prev_ff = state.final_flip_triggered;
                                     for s in 0..num_players as usize {
-                                        let f = round_fame_checked[s].unwrap_or(0);
-                                        if f > max_f {
-                                            max_f = f;
-                                            max_c = 1;
-                                            max_s = s as u8;
-                                        } else if f == max_f {
-                                            max_c += 1;
-                                        }
-                                        if f < min_f {
-                                            min_f = f;
-                                            min_c = 1;
-                                            min_s = s;
-                                        } else if f == min_f {
-                                            min_c += 1;
-                                        }
+                                        state.players[s].spendable_fame = 0;
                                     }
-                                    if max_f >= FINAL_FLIP_THRESHOLD {
+                                    state.resolve_check_fame(&registry);
+                                    if !prev_ff && state.final_flip_triggered {
                                         predicted_final_flip = true;
-                                        state.final_flip_triggered = true;
-                                        predicted_critics_choice = if max_c == 1 {
-                                            Some(max_s)
-                                        } else {
-                                            None
-                                        };
-                                        state.critics_choice = predicted_critics_choice;
-                                    }
-                                    if min_c == 1 {
-                                        let mut ff_bonus = 0i16;
-                                        for stack in &state.players[min_s].grid.stacks {
-                                            for c in stack.as_slice() {
-                                                if !c.face_down {
-                                                    if let AfterCheckFameKind::LeastFameGain(b) =
-                                                        registry.get(c.card).after_check_fame
-                                                    {
-                                                        ff_bonus += b as i16;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        state.players[min_s].spendable_fame += ff_bonus;
+                                        final_flip_triggered_this_round = true;
+                                        predicted_critics_choice = state.critics_choice;
                                     }
                                 }
                             }
                         }
                     }
                     "finalFlipActivated" => {
+                        final_flip_activated_seen = true;
                         report.final_flip_total += 1;
                         if predicted_final_flip {
                             report.final_flip_matched += 1;
@@ -593,12 +606,14 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                             if let (Some(&seat), Some(card_v)) =
                                 (pid_to_seat.get(&pid), a.get("toonCard"))
                             {
-                                if let Some((inst_id, cid)) = resolve_card_id(card_v, &mut id_cache) {
+                                let Some((inst_id, cid)) = resolve_card_id(card_v, &mut id_cache) else {
+                                    report.mismatches.push(format!("seq={seq} toonCardHired unresolved card"));
+                                    continue;
+                                };
+                                {
                                     state.active_player = seat as u8;
                                     if is_undo {
                                         report.undo_actions_total += 1;
-                                        state.phase = Phase::Market;
-                                        state.subphase = SubPhase::MarketAction;
                                         match state.apply_action(&registry, Action::UndoLast) {
                                             Ok(()) => {
                                                 let expected_slot = card_v
@@ -633,10 +648,6 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                             });
                                         if source == "CROW" {
                                             report.legal_actions_total += 1;
-                                            state.subphase = SubPhase::CrowHire {
-                                                seat: seat as u8,
-                                                during_after_flip: in_after_flip,
-                                            };
                                             if let Some(s) = slot {
                                                 match state.is_action_legal(
                                                     &registry,
@@ -651,6 +662,19 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                                             seat,
                                                             deck_counts[seat],
                                                         );
+                                                        if let SubPhase::CrowHire {
+                                                            during_after_flip: true,
+                                                            ..
+                                                        } = state.subphase
+                                                        {
+                                                            state.pending_after_flip_crows[seat] =
+                                                                state.pending_after_flip_crows[seat]
+                                                                    .saturating_sub(1);
+                                                            state.phase = Phase::Market;
+                                                            state.subphase = SubPhase::MarketAction;
+                                                        } else {
+                                                            state.subphase = SubPhase::MarketAction;
+                                                        }
                                                     }
                                                     Err(e) => {
                                                         report.mismatches.push(format!(
@@ -666,8 +690,6 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                         } else {
                                             // Standard MarketAction hire
                                             report.legal_actions_total += 1;
-                                            state.phase = Phase::Market;
-                                            state.subphase = SubPhase::MarketAction;
                                             if let Some(s) = slot {
                                                 match state.apply_action(
                                                     &registry,
@@ -710,12 +732,14 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                             if let (Some(&seat), Some(card_v)) =
                                 (pid_to_seat.get(&pid), a.get("toonCard"))
                             {
-                                if let Some((inst_id, cid)) = resolve_card_id(card_v, &mut id_cache) {
+                                let Some((inst_id, cid)) = resolve_card_id(card_v, &mut id_cache) else {
+                                    report.mismatches.push(format!("seq={seq} toonCardDismissed unresolved card"));
+                                    continue;
+                                };
+                                {
                                     state.active_player = seat as u8;
                                     if is_undo {
                                         report.undo_actions_total += 1;
-                                        state.phase = Phase::Market;
-                                        state.subphase = SubPhase::MarketAction;
                                         match state.apply_action(&registry, Action::UndoLast) {
                                             Ok(()) => {
                                                 report.undo_actions_matched += 1;
@@ -732,10 +756,11 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                         state.players[seat]
                                             .dismissed
                                             .push(CardInstance::new(cid, inst_id));
+                                        if cid == CardId::CROW && !state.is_final_flip {
+                                            state.pending_after_flip_crows[seat] += 1;
+                                        }
                                     } else if source == "PANTHER" {
                                         report.legal_actions_total += 1;
-                                        state.subphase =
-                                            SubPhase::PantherDismiss { seat: seat as u8 };
                                         if let Some((s_idx, d_idx)) =
                                             state.players[seat].grid.find_by_instance_id(inst_id)
                                         {
@@ -755,8 +780,6 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                         }
                                     } else if source == "MARKET ACTION" {
                                         report.legal_actions_total += 1;
-                                        state.phase = Phase::Market;
-                                        state.subphase = SubPhase::MarketAction;
                                         if let Some((s_idx, d_idx)) =
                                             state.players[seat].grid.find_by_instance_id(inst_id)
                                         {

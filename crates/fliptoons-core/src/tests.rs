@@ -1155,3 +1155,148 @@ fn pre_rl_audit_coyote_returns_face_down_cannot_be_returned_card() {
     assert_eq!(slot1.get(0).unwrap().card, CardId::COYOTE);
     assert!((0..d.len()).any(|i| d.get(i).unwrap().card == CardId::ZEBRA));
 }
+
+#[test]
+fn pre_rl_audit_pass2_mc_ev_bot_no_hidden_toon_deck_order_leak() {
+    use crate::bot::{Bot, McEvBot, McEvBotConfig};
+    use crate::rng::Xoshiro256PlusPlus;
+    let mut r = reg();
+    r.set_base_fame(CardId::HORSE, 2);
+    let mut base = GameState::new(&r, Season::Season1, 2, 101, 202);
+    base.phase = Phase::Market;
+    base.subphase = SubPhase::MarketAction;
+    base.active_player = 0;
+    base.players[0].spendable_fame = 10;
+    base.players[0].actions_remaining = 2;
+    base.players[0].total_actions = 2;
+    base.players[0].grid.clear();
+    place(&mut base.players[0].grid, 0, CardId::BEE, false);
+    base.market[0] = Some(CardInstance::new(CardId::HORSE, 950));
+    base.market[1] = Some(CardInstance::new(CardId::BEE, 951));
+    base.market[2] = Some(CardInstance::new(CardId::SNAIL, 952));
+    base.market[3] = Some(CardInstance::new(CardId::DOG, 953));
+    base.market[4] = Some(CardInstance::new(CardId::EAGLE, 954));
+
+    let mut s_a = base;
+    let mut s_b = base;
+    s_a.toon_deck.clear();
+    s_b.toon_deck.clear();
+    for i in 0..5u16 {
+        s_a.toon_deck.push(CardInstance::new(CardId::CATERPILLAR, 960 + i));
+        s_b.toon_deck.push(CardInstance::new(CardId::ELEPHANT, 970 + i));
+    }
+    for i in 0..5u16 {
+        s_a.toon_deck.push(CardInstance::new(CardId::ELEPHANT, 970 + i));
+        s_b.toon_deck.push(CardInstance::new(CardId::CATERPILLAR, 960 + i));
+    }
+
+    let mut bot_a = McEvBot::with_config(McEvBotConfig {
+        midgame_rollouts: 32,
+        final_flip_rollouts: 64,
+        max_candidates: 64,
+    });
+    let mut bot_b = bot_a.clone();
+    let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(777);
+    let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(777);
+
+    let act_a = bot_a.choose_action(&s_a, &r, &mut rng_a);
+    let act_b = bot_b.choose_action(&s_b, &r, &mut rng_b);
+    assert_eq!(
+        act_a, act_b,
+        "McEvBot must be invariant to hidden toon_deck permutation"
+    );
+}
+
+#[test]
+fn pre_rl_audit_pass2_crn_mirror_match_exact_zero_variance() {
+    use crate::bot::RandomBot;
+    use crate::eval::{run_crn_tournament, CrnTournamentConfig};
+    let r = reg();
+    for num_players in [2u8, 3u8, 4u8] {
+        let num_seeds = 25u64;
+        let res = run_crn_tournament(
+            CrnTournamentConfig {
+                num_players,
+                season: Season::Season2,
+                verified_only: false,
+                num_seeds,
+                base_seed: 98765,
+            },
+            &r,
+            || Box::new(RandomBot::new()),
+            || Box::new(RandomBot::new()),
+        );
+        assert_eq!(
+            res.hero_wins, num_seeds,
+            "{num_players}P CRN mirror match must give hero exactly 1 win per seed"
+        );
+        assert!(
+            res.elo_delta.abs() < 1e-9,
+            "{num_players}P CRN mirror match Elo delta must be 0.0, got {}",
+            res.elo_delta
+        );
+    }
+}
+
+#[test]
+fn pre_rl_audit_pass2_rabbit_stack_overflow_preserves_card_and_same_slot_noop() {
+    use crate::grid::MAX_STACK;
+    let r = reg();
+    // Fill slot 0 with a Rabbit + (MAX_STACK - 1) Rats, then flip another Rabbit into slot 1.
+    // Rabbit must NOT be dropped when target_slot is already at MAX_STACK.
+    let mut cards = vec![CardId::RABBIT];
+    for _ in 0..(MAX_STACK - 1) {
+        cards.push(CardId::RAT);
+    }
+    cards.push(CardId::RABBIT);
+    let mut d = deck_of(&cards);
+    let initial_len = d.len();
+    let mut g = PlayerGrid::new();
+    let mut dis = DismissedPile::new();
+    execute_player_flip(&r, &mut d, &mut g, &mut dis, None);
+    assert_eq!(
+        d.len() + g.total_cards() + dis.len(),
+        initial_len,
+        "Rabbit must conserve card count when target stack is full"
+    );
+    assert_eq!(g.stacks[bga_slot_to_idx(0).unwrap()].len(), MAX_STACK);
+    assert_eq!(g.stacks[bga_slot_to_idx(1).unwrap()].len(), 1);
+    assert_eq!(
+        g.stacks[bga_slot_to_idx(1).unwrap()].get(0).unwrap().card,
+        CardId::RABBIT
+    );
+}
+
+#[test]
+fn pre_rl_audit_pass2_alligator_skips_face_down_card() {
+    let r = reg();
+    let mut gs = GameState::new(&r, Season::Season1, 2, 55, 66);
+    gs.players[0].grid.clear();
+    gs.players[1].grid.clear();
+    // Slot 0: Alligator (face-up). Slot 1: face-down Caterpillar on top of face-up Bee? No, first test
+    // sole face-down Caterpillar -> must NOT be dismissed.
+    place(&mut gs.players[0].grid, 0, CardId::ALLIGATOR, false);
+    place(&mut gs.players[0].grid, 1, CardId::CATERPILLAR, true);
+    gs.resolve_after_market(&r);
+    assert_eq!(
+        gs.players[0].grid.stacks[bga_slot_to_idx(1).unwrap()].len(),
+        1,
+        "Alligator must not dismiss a face-down card"
+    );
+    assert_eq!(gs.players[0].dismissed.len(), 0);
+
+    // If slot 1 has a face-up Bee under a face-down Caterpillar, Alligator dismisses the face-up Bee.
+    let mut gs2 = GameState::new(&r, Season::Season1, 2, 55, 66);
+    gs2.players[0].grid.clear();
+    gs2.players[1].grid.clear();
+    place(&mut gs2.players[0].grid, 0, CardId::ALLIGATOR, false);
+    place(&mut gs2.players[0].grid, 1, CardId::BEE, false);
+    place(&mut gs2.players[0].grid, 1, CardId::CATERPILLAR, true);
+    gs2.resolve_after_market(&r);
+    let slot1 = &gs2.players[0].grid.stacks[bga_slot_to_idx(1).unwrap()];
+    assert_eq!(slot1.len(), 1);
+    assert_eq!(slot1.get(0).unwrap().card, CardId::CATERPILLAR);
+    assert!(slot1.get(0).unwrap().face_down);
+    assert_eq!(gs2.players[0].dismissed.len(), 1);
+    assert_eq!(gs2.players[0].dismissed.as_slice()[0].card, CardId::BEE);
+}

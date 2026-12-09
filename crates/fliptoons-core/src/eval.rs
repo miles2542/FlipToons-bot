@@ -148,12 +148,7 @@ where
 
             let mut bot_rngs: Vec<Xoshiro256PlusPlus> = (0..n)
                 .map(|s| {
-                    let bseed = splitmix64(
-                        game_seed
-                            ^ ((hero_seat as u64) << 16)
-                            ^ ((s as u64) << 8)
-                            ^ 0x3C6E_F372_FE94_F82B,
-                    );
+                    let bseed = splitmix64(game_seed ^ ((s as u64) << 8) ^ 0x3C6E_F372_FE94_F82B);
                     Xoshiro256PlusPlus::seed_from_u64(bseed)
                 })
                 .collect();
