@@ -4,9 +4,13 @@ pub mod deck;
 pub mod eval;
 pub mod flip;
 pub mod grid;
+pub mod nn;
+pub mod rl;
 pub mod rng;
 pub mod solver;
 pub mod state;
 
+#[cfg(test)]
+mod rl_tests;
 #[cfg(test)]
 mod tests;
