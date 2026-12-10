@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g., v0.1.0). Defaults to v0.0.0-<short-sha>."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  WASM_BINDGEN_VERSION: "0.2.130"
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            REF_NAME="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            REF_NAME="${{ inputs.tag }}"
+          else
+            REF_NAME="v0.0.0-${GITHUB_SHA::7}"
+          fi
+          echo "ref_name=${REF_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build SIMD128 WASM
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: cargo build --release --target wasm32-unknown-unknown -p fliptoons-wasm
+
+      - name: Cache wasm-bindgen-cli
+        id: cache-wasm-bindgen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-cli-${{ env.WASM_BINDGEN_VERSION }}
+
+      - name: Install wasm-bindgen-cli
+        if: steps.cache-wasm-bindgen.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}"
+
+      - name: Generate extension WASM bindings
+        run: |
+          wasm-bindgen target/wasm32-unknown-unknown/release/fliptoons_wasm.wasm \
+            --out-dir extension/wasm --target no-modules --no-typescript
+
+      - name: Fair Play & bundle safety audit
+        run: python3 tools/extension_safety_check.py
+
+      - name: Extension E2E fixture replay & latency check
+        run: node tools/test_extension_e2e.js
+
+      - name: Package release artifacts
+        env:
+          REF_NAME: ${{ steps.meta.outputs.ref_name }}
+        run: |
+          mkdir -p dist
+          (cd extension && zip -r "../dist/fliptoons-bga-advisor-${REF_NAME}.zip" .)
+          cp tools/bga_fliptoons_capture.user.js dist/
+          (cd dist && sha256sum "fliptoons-bga-advisor-${REF_NAME}.zip" bga_fliptoons_capture.user.js > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_NAME: ${{ steps.meta.outputs.ref_name }}
+        run: |
+          if gh release view "${REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${REF_NAME}" dist/* --clobber
+          else
+            gh release create "${REF_NAME}" dist/* \
+              --target "${GITHUB_SHA}" \
+              --title "FlipToons BGA Advisor ${REF_NAME}" \
+              --generate-notes
+          fi

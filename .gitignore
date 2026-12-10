@@ -1,3 +1,17 @@
-/target/
+# Build & packaging outputs
+target/
+dist/
+
+# Local scratch & editor artifacts
+.scratch/
+.DS_Store
+
+# Python
 __pycache__/
 *.pyc
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# Node
+node_modules/

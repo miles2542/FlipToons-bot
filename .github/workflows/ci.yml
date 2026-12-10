@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  WASM_BINDGEN_VERSION: "0.2.130"
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Rust workspace tests
+        run: cargo test -p fliptoons-core -p fliptoons-cli -p fliptoons-wasm
+
+      - name: Build SIMD128 WASM
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: cargo build --release --target wasm32-unknown-unknown -p fliptoons-wasm
+
+      - name: Cache wasm-bindgen-cli
+        id: cache-wasm-bindgen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-cli-${{ env.WASM_BINDGEN_VERSION }}
+
+      - name: Install wasm-bindgen-cli
+        if: steps.cache-wasm-bindgen.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}"
+
+      - name: Generate extension WASM bindings
+        run: |
+          wasm-bindgen target/wasm32-unknown-unknown/release/fliptoons_wasm.wasm \
+            --out-dir extension/wasm --target no-modules --no-typescript
+
+      - name: Fair Play & bundle safety audit
+        run: python3 tools/extension_safety_check.py
+
+      - name: Extension E2E fixture replay & latency check
+        run: node tools/test_extension_e2e.js
