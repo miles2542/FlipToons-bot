@@ -8,6 +8,7 @@ pub mod nn;
 pub mod rl;
 pub mod rng;
 pub mod search;
+pub mod search_v3;
 pub mod solver;
 pub mod state;
 

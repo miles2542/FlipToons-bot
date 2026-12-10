@@ -19,7 +19,11 @@ use fliptoons_core::rl::{
 };
 use fliptoons_core::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
 use fliptoons_core::state::MAX_PLAYERS;
+use fliptoons_core::rl::encode_afterstate_observation;
 use fliptoons_core::search::{advise_search, SearchConfig};
+use fliptoons_core::search_v3::{
+    run_flip_phase_priority_key, SearchV3Bot, SearchV3Config,
+};
 use fliptoons_core::solver::{
     enumerate_market_turn_candidates, evaluate_final_flip_candidates,
     DEFAULT_FINAL_FLIP_ROLLOUTS,
@@ -39,6 +43,7 @@ fn main() -> ExitCode {
         "bench" => run_bench(&args[1..]),
         "solve" => run_solve(&args[1..]),
         "fuzz" => run_fuzz(&args[1..]),
+        "diag-b2" => run_diag_b2(&args[1..]),
         "diag-b5" => run_diag_b5(&args[1..]),
         other => {
             eprintln!("Unknown subcommand: {other}");
@@ -50,7 +55,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--opp random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--search-preset fast|default|wide2x|wide4x|wide8x] [--hero-search-preset <preset>] [--opp-search-preset <preset>] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver] [--hero-c-prior <f64>] [--opp-c-prior <f64>] [--hero-opp-tau <f32>] [--opp-opp-tau <f32>]\n  fliptoons-cli diag-b5 [--weights <path.bin>] [--states 200] [--rollouts 64] [--seat0-games-t1 2000] [--seat0-games-t0 1000] [--seed 202605] [--threads 2] [--part all|1|2]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
+        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--opp random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--search-preset fast|default|wide2x|wide4x|wide8x] [--hero-search-preset <preset>] [--opp-search-preset <preset>] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver] [--hero-c-prior <f64>] [--opp-c-prior <f64>] [--hero-opp-tau <f32>] [--opp-opp-tau <f32>]\n  fliptoons-cli diag-b2 [--weights <path.bin>] [--states 500] [--flips 256] [--players 2] [--seed 202602]\n  fliptoons-cli diag-b5 [--weights <path.bin>] [--states 200] [--rollouts 64] [--seat0-games-t1 2000] [--seat0-games-t0 1000] [--seed 202605] [--threads 2] [--part all|1|2]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
     );
 }
 
@@ -432,6 +437,11 @@ enum BotSpec {
         cfg: SearchConfig,
         telemetry: Arc<Mutex<SearchTelemetry>>,
     },
+    V3Search {
+        label: String,
+        net: Arc<PolicyValueNet>,
+        cfg: SearchV3Config,
+    },
 }
 
 impl BotSpec {
@@ -441,6 +451,7 @@ impl BotSpec {
         nn_cfg: NnBotConfig,
         search_preset_name: &str,
         search_cfg: SearchConfig,
+        v3_cfg: SearchV3Config,
     ) -> Result<Self, String> {
         if spec == "random" {
             Ok(Self::Random)
@@ -478,8 +489,23 @@ impl BotSpec {
                 cfg: search_cfg,
                 telemetry: Arc::new(Mutex::new(SearchTelemetry::default())),
             })
+        } else if let Some(path) = spec.strip_prefix("v3search:") {
+            let bytes = fs::read(path)
+                .map_err(|e| format!("failed to read NN weights '{path}': {e}"))?;
+            let net = PolicyValueNet::from_f16_bytes(&bytes)
+                .map_err(|e| format!("failed to parse FTN2/FTN3 weights '{path}': {e}"))?;
+            let mode_tag = if v3_cfg.allows_deep() {
+                format!("w={},m0={:.1},tp={:.3}", v3_cfg.max_deep_worlds, v3_cfg.m0_crn, v3_cfg.tau_phase)
+            } else {
+                format!("fast={},tp={:.3}", v3_cfg.fast_worlds, v3_cfg.tau_phase)
+            };
+            Ok(Self::V3Search {
+                label: format!("v3search[{mode_tag}]:{path}"),
+                net: Arc::new(net),
+                cfg: v3_cfg,
+            })
         } else {
-            Err(format!("unknown bot spec '{spec}' (expected random, mc-ev, nn:<path.bin>, or expectimax:<path.bin>)"))
+            Err(format!("unknown bot spec '{spec}' (expected random, mc-ev, nn:<path.bin>, expectimax:<path.bin>, or v3search:<path.bin>)"))
         }
     }
 
@@ -487,7 +513,7 @@ impl BotSpec {
         match self {
             Self::Random => "random",
             Self::McEv(_) => "mc-ev",
-            Self::Nn { label, .. } | Self::Expectimax { label, .. } => label.as_str(),
+            Self::Nn { label, .. } | Self::Expectimax { label, .. } | Self::V3Search { label, .. } => label.as_str(),
         }
     }
 
@@ -517,6 +543,11 @@ impl BotSpec {
                 *cfg,
                 label.clone(),
                 Arc::clone(telemetry),
+            )),
+            Self::V3Search { label, net, cfg } => Box::new(SearchV3Bot::new(
+                Arc::clone(net),
+                *cfg,
+                label.clone(),
             )),
         }
     }
@@ -632,14 +663,97 @@ fn run_bench(args: &[String]) -> ExitCode {
         final_flip_rollouts: final_rollouts,
     };
 
-    let hero_spec = match BotSpec::parse(hero_arg, mcev_cfg, nn_cfg, hero_preset_name, hero_search_cfg) {
+    let mut hero_v3_cfg = SearchV3Config::default();
+    let mut opp_v3_cfg = SearchV3Config::default();
+    if let Some(s) = parse_flag(args, "--hero-v3-worlds") {
+        match s.parse::<u32>() {
+            Ok(w) => {
+                hero_v3_cfg.max_deep_worlds = w;
+                if w == 0 {
+                    hero_v3_cfg.max_budget_ms = hero_v3_cfg.fast_budget_ms;
+                }
+            }
+            Err(_) => {
+                eprintln!("Invalid --hero-v3-worlds value: {s}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(s) = parse_flag(args, "--opp-v3-worlds") {
+        match s.parse::<u32>() {
+            Ok(w) => {
+                opp_v3_cfg.max_deep_worlds = w;
+                if w == 0 {
+                    opp_v3_cfg.max_budget_ms = opp_v3_cfg.fast_budget_ms;
+                }
+            }
+            Err(_) => {
+                eprintln!("Invalid --opp-v3-worlds value: {s}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(s) = parse_flag(args, "--hero-v3-fast-worlds") {
+        if let Ok(w) = s.parse::<u32>() {
+            hero_v3_cfg.fast_worlds = w.max(1);
+        }
+    }
+    if let Some(s) = parse_flag(args, "--opp-v3-fast-worlds") {
+        if let Ok(w) = s.parse::<u32>() {
+            opp_v3_cfg.fast_worlds = w.max(1);
+        }
+    }
+    if has_flag(args, "--hero-v3-fast-only") {
+        hero_v3_cfg.max_deep_worlds = 0;
+        hero_v3_cfg.max_budget_ms = hero_v3_cfg.fast_budget_ms;
+    }
+    if has_flag(args, "--opp-v3-fast-only") {
+        opp_v3_cfg.max_deep_worlds = 0;
+        opp_v3_cfg.max_budget_ms = opp_v3_cfg.fast_budget_ms;
+    }
+    if let Some(s) = parse_flag(args, "--hero-v3-m0") {
+        if let Ok(v) = s.parse::<f64>() {
+            hero_v3_cfg.m0_crn = v;
+        }
+    }
+    if let Some(s) = parse_flag(args, "--opp-v3-m0") {
+        if let Ok(v) = s.parse::<f64>() {
+            opp_v3_cfg.m0_crn = v;
+        }
+    }
+    if let Some(s) = parse_flag(args, "--hero-v3-tau-phase") {
+        if let Ok(v) = s.parse::<f64>() {
+            hero_v3_cfg.tau_phase = v;
+        }
+    }
+    if let Some(s) = parse_flag(args, "--opp-v3-tau-phase") {
+        if let Ok(v) = s.parse::<f64>() {
+            opp_v3_cfg.tau_phase = v;
+        }
+    }
+
+    let hero_spec = match BotSpec::parse(
+        hero_arg,
+        mcev_cfg,
+        nn_cfg,
+        hero_preset_name,
+        hero_search_cfg,
+        hero_v3_cfg,
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let opp_spec = match BotSpec::parse(opp_arg, mcev_cfg, nn_cfg, opp_preset_name, opp_search_cfg) {
+    let opp_spec = match BotSpec::parse(
+        opp_arg,
+        mcev_cfg,
+        nn_cfg,
+        opp_preset_name,
+        opp_search_cfg,
+        opp_v3_cfg,
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -1440,6 +1554,403 @@ fn run_diag_b5(args: &[String]) -> ExitCode {
                 );
             }
         }
+    }
+
+    ExitCode::SUCCESS
+}
+
+/// Diagnostic B2: Measures 1-round `V_after(s_after)` accuracy vs `M`-Flip `mean(V_dec(s'))`
+/// across rounds R1-R7 and fits empirical `M_0^CRN = Var(Delta X) / E[(Delta b)^2]`.
+fn run_diag_b2(args: &[String]) -> ExitCode {
+    let weights_path = parse_flag(args, "--weights")
+        .unwrap_or("crates/fliptoons-wasm/weights/default.bin");
+    let target_states: usize = parse_flag(args, "--states")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
+    let num_flips: u32 = parse_flag(args, "--flips")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256);
+    let num_players: u8 = parse_flag(args, "--players")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    let base_seed: u64 = parse_flag(args, "--seed")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(202602);
+
+    let bytes = match fs::read(weights_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Failed to read weights '{weights_path}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let net = match PolicyValueNet::from_f16_bytes(&bytes) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("Failed to parse weights '{weights_path}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let reg = CardRegistry::default();
+    let t0 = Instant::now();
+
+    // Sample pre-Flip Afterstates (s_after) and sibling pairs (s_after_1, s_after_2) across R1-R7.
+    let mut afterstates: Vec<(u32, GameState)> = Vec::with_capacity(target_states);
+    let mut sibling_pairs: Vec<(u32, GameState, GameState)> = Vec::with_capacity(target_states / 2);
+
+    let mut game_idx = 0u64;
+    while afterstates.len() < target_states && game_idx < (target_states as u64) * 10 {
+        let g_seed = splitmix64(base_seed ^ game_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        game_idx += 1;
+        let mut rl = RlState::new(GameState::new(
+            &reg,
+            Season::Season2,
+            num_players,
+            g_seed,
+            g_seed ^ 0x55AA,
+        ));
+        let mut meta = rl.advance_to_decision_or_terminal(&reg);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(g_seed ^ 0xCAFE);
+        let mut captured_pair_this_round = false;
+        let mut last_round = 0u32;
+
+        while !meta.done && afterstates.len() < target_states {
+            if rl.game.round != last_round {
+                last_round = rl.game.round;
+                captured_pair_this_round = false;
+            }
+            let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+            let mut xg = [0.0f32; F_GLOBAL];
+            let mut sm = [false; MAX_PLAYERS];
+            rl.encode_observation(&reg, &mut xs, &mut xg, &mut sm);
+            let mut logits = [0.0f32; NUM_ACTIONS];
+            let mut vv = [0.0f32; MAX_PLAYERS];
+            net.forward_one(&xs, &xg, &sm, rl.rl_subphase(), &mut logits, &mut vv);
+            let mut mask = [false; NUM_ACTIONS];
+            rl.fill_action_mask(&reg, &mut mask);
+
+            // Top-2 legal actions for sibling CRN pair capture
+            let mut legal: Vec<(usize, f32)> = (0..NUM_ACTIONS)
+                .filter(|&a| mask[a])
+                .map(|a| (a, logits[a]))
+                .collect();
+            legal.sort_by(|a, b| b.1.total_cmp(&a.1));
+            if legal.is_empty() {
+                break;
+            }
+
+            if !captured_pair_this_round
+                && legal.len() >= 2
+                && rl.game.phase == Phase::Market
+                && rl.game.active_player == 0
+                && rl.game.round >= 1
+                && rl.game.round <= 7
+            {
+                // Roll both top-1 and top-2 greedily to s_after under identical refill order
+                let roll_to_after = |act_id: usize| -> Option<GameState> {
+                    let mut sim = rl.clone();
+                    let (_, after_opt) = sim.step_with_afterstate(&reg, act_id).ok()?;
+                    if let Some(sa) = after_opt {
+                        if sa.phase == Phase::Flip {
+                            return Some(sa);
+                        }
+                    }
+                    let mut guard = 0usize;
+                    while !sim.is_terminal() && guard < 32 {
+                        guard += 1;
+                        let mut xs2 = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                        let mut xg2 = [0.0f32; F_GLOBAL];
+                        let mut sm2 = [false; MAX_PLAYERS];
+                        sim.encode_observation(&reg, &mut xs2, &mut xg2, &mut sm2);
+                        let mut l2 = [0.0f32; NUM_ACTIONS];
+                        let mut v2 = [0.0f32; MAX_PLAYERS];
+                        net.forward_one(&xs2, &xg2, &sm2, sim.rl_subphase(), &mut l2, &mut v2);
+                        let mut m2 = [false; NUM_ACTIONS];
+                        sim.fill_action_mask(&reg, &mut m2);
+                        let best = (0..NUM_ACTIONS)
+                            .filter(|&a| m2[a])
+                            .max_by(|&a, &b| l2[a].total_cmp(&l2[b]))?;
+                        let (_, after_opt) = sim.step_with_afterstate(&reg, best).ok()?;
+                        if let Some(sa) = after_opt {
+                            if sa.phase == Phase::Flip {
+                                return Some(sa);
+                            }
+                            return None;
+                        }
+                    }
+                    None
+                };
+                if let (Some(sa1), Some(sa2)) = (roll_to_after(legal[0].0), roll_to_after(legal[1].0)) {
+                    sibling_pairs.push((rl.game.round, sa1, sa2));
+                    captured_pair_this_round = true;
+                }
+            }
+
+            // Sample with temperature 1.0 to diversify states across R1-R7
+            let max_l = legal[0].1;
+            let mut sum_e = 0.0f64;
+            let weights: Vec<f64> = legal
+                .iter()
+                .map(|&(_, l)| {
+                    let e = ((l - max_l) as f64).exp();
+                    sum_e += e;
+                    e
+                })
+                .collect();
+            let u = (((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))) * sum_e;
+            let mut acc = 0.0f64;
+            let mut chosen = legal[0].0;
+            for (idx, &(a, _)) in legal.iter().enumerate() {
+                acc += weights[idx];
+                if acc >= u {
+                    chosen = a;
+                    break;
+                }
+            }
+
+            match rl.step_with_afterstate(&reg, chosen) {
+                Ok((m, after_opt)) => {
+                    if let Some(sa) = after_opt {
+                        if sa.phase == Phase::Flip && sa.round >= 1 && sa.round <= 7 {
+                            afterstates.push((sa.round, sa));
+                        }
+                    }
+                    meta = m;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    // Helper: evaluate V_after(s_after) for seat 0 and M Priority-Key Flips -> V_dec(s')
+    let eval_state_flips = |sa: &GameState, flip_seed: u64| -> (f64, Vec<f64>) {
+        let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+        let mut xg = [0.0f32; F_GLOBAL];
+        let mut sm = [false; MAX_PLAYERS];
+        encode_afterstate_observation(sa, &reg, &mut xs, &mut xg, &mut sm);
+        let v_after = net.forward_v_after(&xs, &xg, &sm)[0] as f64;
+
+        let mut v_decs = vec![0.0f64; num_flips as usize];
+        let mut pending_idx = Vec::with_capacity(num_flips as usize);
+        let mut pending_rls = Vec::with_capacity(num_flips as usize);
+
+        for f in 0..num_flips {
+            let mut st = *sa;
+            run_flip_phase_priority_key(&mut st, &reg, flip_seed, f);
+            st.resolve_check_fame(&reg);
+            let mut rl_p = RlState::new(st);
+            let m = rl_p.advance_to_decision_or_terminal(&reg);
+            if m.done || matches!(rl_p.game.phase, Phase::FinalFlip | Phase::GameOver) {
+                let (pv, _) = evaluate_terminal_win_probs(
+                    &rl_p.game,
+                    &reg,
+                    64,
+                    splitmix64(flip_seed ^ (f as u64)),
+                );
+                v_decs[f as usize] = pv[0] as f64;
+            } else {
+                pending_idx.push(f as usize);
+                pending_rls.push(rl_p);
+            }
+        }
+
+        let n_p = sa.num_players as usize;
+        for chunk in (0..pending_rls.len()).collect::<Vec<_>>().chunks(64) {
+            let b = chunk.len();
+            let mut bxs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+            let mut bxg = vec![0.0f32; b * F_GLOBAL];
+            let mut bsm = vec![false; b * MAX_PLAYERS];
+            let mut bsubs = Vec::with_capacity(b);
+            for (bi, &pi) in chunk.iter().enumerate() {
+                let mut x1 = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                let mut g1 = [0.0f32; F_GLOBAL];
+                let mut m1 = [false; MAX_PLAYERS];
+                pending_rls[pi].encode_observation(&reg, &mut x1, &mut g1, &mut m1);
+                let flat = &mut bxs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                for s in 0..MAX_PLAYERS {
+                    flat[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&x1[s]);
+                }
+                bxg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&g1);
+                bsm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&m1);
+                bsubs.push(pending_rls[pi].rl_subphase());
+            }
+            let mut out_l = vec![0.0f32; b * NUM_ACTIONS];
+            let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
+            net.forward_batch(&bxs, &bxg, &bsm, &bsubs, b, &mut out_l, &mut out_v);
+            for (bi, &pi) in chunk.iter().enumerate() {
+                let ap = pending_rls[pi].game.active_player as usize;
+                let rel_idx = (n_p - ap) % n_p;
+                v_decs[pending_idx[pi]] = out_v[bi * MAX_PLAYERS + rel_idx] as f64;
+            }
+        }
+
+        (v_after, v_decs)
+    };
+
+    // Per-round single-state stats (rounds 1..=7)
+    let mut round_va: [Vec<f64>; 8] = Default::default();
+    let mut round_vmean: [Vec<f64>; 8] = Default::default();
+    let mut round_var_x: [Vec<f64>; 8] = Default::default();
+
+    for (idx, &(r, ref sa)) in afterstates.iter().enumerate() {
+        let fseed = splitmix64(base_seed ^ 0xB200_0001 ^ (idx as u64));
+        let (va, vdecs) = eval_state_flips(sa, fseed);
+        let mean_v = vdecs.iter().sum::<f64>() / (vdecs.len().max(1) as f64);
+        let var_v = vdecs
+            .iter()
+            .map(|&x| (x - mean_v) * (x - mean_v))
+            .sum::<f64>()
+            / ((vdecs.len().saturating_sub(1)).max(1) as f64);
+        let rb = (r as usize).clamp(1, 7);
+        round_va[rb].push(va);
+        round_vmean[rb].push(mean_v);
+        round_var_x[rb].push(var_v);
+    }
+
+    // Paired sibling CRN stats for M_0^CRN = Var(Delta X) / E[(Delta b)^2]
+    let mut pair_var_dx_sum = 0.0f64;
+    let mut pair_db_sq_sum = 0.0f64;
+    let mut pair_count = 0usize;
+    let mut round_pair_vdx = [0.0f64; 8];
+    let mut round_pair_dbsq = [0.0f64; 8];
+    let mut round_pair_cnt = [0usize; 8];
+
+    for (idx, &(r, ref sa1, ref sa2)) in sibling_pairs.iter().enumerate() {
+        let shared_seed = splitmix64(base_seed ^ 0xB200_0002 ^ (idx as u64));
+        let (va1, vd1) = eval_state_flips(sa1, shared_seed);
+        let (va2, vd2) = eval_state_flips(sa2, shared_seed);
+        let m = vd1.len().min(vd2.len());
+        if m < 2 {
+            continue;
+        }
+        let mean1 = vd1[..m].iter().sum::<f64>() / (m as f64);
+        let mean2 = vd2[..m].iter().sum::<f64>() / (m as f64);
+        let mean_dx = mean1 - mean2;
+        let var_dx = (0..m)
+            .map(|i| {
+                let d = (vd1[i] - vd2[i]) - mean_dx;
+                d * d
+            })
+            .sum::<f64>()
+            / ((m - 1) as f64);
+        let b1 = va1 - mean1;
+        let b2 = va2 - mean2;
+        let db = b1 - b2;
+        let rb = (r as usize).clamp(1, 7);
+        pair_var_dx_sum += var_dx;
+        pair_db_sq_sum += db * db;
+        pair_count += 1;
+        round_pair_vdx[rb] += var_dx;
+        round_pair_dbsq[rb] += db * db;
+        round_pair_cnt[rb] += 1;
+    }
+
+    println!(
+        "
+=== B2 Diagnostic: V_after(s_after) vs {num_flips}-Flip mean(V_dec(s')) | weights={weights_path} | players={num_players}P | states={} | pairs={} | elapsed={:.2}s ===",
+        afterstates.len(),
+        pair_count,
+        t0.elapsed().as_secs_f64()
+    );
+    println!("Round |   N |    MAE |   RMSE |    R^2 | Var(X)  | Pairs | Var(dX) | E[db^2] | M0_CRN");
+
+    let mut all_va = Vec::new();
+    let mut all_vm = Vec::new();
+    let mut all_vx = Vec::new();
+
+    for r in 1..=7 {
+        let n_r = round_va[r].len();
+        if n_r == 0 {
+            continue;
+        }
+        all_va.extend_from_slice(&round_va[r]);
+        all_vm.extend_from_slice(&round_vmean[r]);
+        all_vx.extend_from_slice(&round_var_x[r]);
+
+        let mae = round_va[r]
+            .iter()
+            .zip(round_vmean[r].iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .sum::<f64>()
+            / (n_r as f64);
+        let mse = round_va[r]
+            .iter()
+            .zip(round_vmean[r].iter())
+            .map(|(&a, &b)| (a - b) * (a - b))
+            .sum::<f64>()
+            / (n_r as f64);
+        let mean_y = round_vmean[r].iter().sum::<f64>() / (n_r as f64);
+        let var_y = round_vmean[r]
+            .iter()
+            .map(|&y| (y - mean_y) * (y - mean_y))
+            .sum::<f64>()
+            / (n_r as f64);
+        let r2 = if var_y > 1e-12 { 1.0 - mse / var_y } else { 0.0 };
+        let mean_vx = round_var_x[r].iter().sum::<f64>() / (n_r as f64);
+        let pc = round_pair_cnt[r];
+        let (vdx, dbsq, m0) = if pc > 0 {
+            let v = round_pair_vdx[r] / (pc as f64);
+            let d = round_pair_dbsq[r] / (pc as f64);
+            (v, d, v / d.max(1e-12))
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        println!(
+            "  R{r}  | {:3} | {:.4} | {:.4} | {:+.3} | {:.5} | {:5} | {:.5} | {:.5} | {:6.2}",
+            n_r,
+            mae,
+            mse.sqrt(),
+            r2,
+            mean_vx,
+            pc,
+            vdx,
+            dbsq,
+            m0
+        );
+    }
+
+    if !all_va.is_empty() {
+        let n_all = all_va.len() as f64;
+        let mae = all_va
+            .iter()
+            .zip(all_vm.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .sum::<f64>()
+            / n_all;
+        let mse = all_va
+            .iter()
+            .zip(all_vm.iter())
+            .map(|(&a, &b)| (a - b) * (a - b))
+            .sum::<f64>()
+            / n_all;
+        let mean_y = all_vm.iter().sum::<f64>() / n_all;
+        let var_y = all_vm
+            .iter()
+            .map(|&y| (y - mean_y) * (y - mean_y))
+            .sum::<f64>()
+            / n_all;
+        let r2 = if var_y > 1e-12 { 1.0 - mse / var_y } else { 0.0 };
+        let mean_vx = all_vx.iter().sum::<f64>() / n_all;
+        let (vdx, dbsq, m0) = if pair_count > 0 {
+            let v = pair_var_dx_sum / (pair_count as f64);
+            let d = pair_db_sq_sum / (pair_count as f64);
+            (v, d, v / d.max(1e-12))
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        println!(
+            "  ALL | {:3} | {:.4} | {:.4} | {:+.3} | {:.5} | {:5} | {:.5} | {:.5} | {:6.2}",
+            all_va.len(),
+            mae,
+            mse.sqrt(),
+            r2,
+            mean_vx,
+            pair_count,
+            vdx,
+            dbsq,
+            m0
+        );
     }
 
     ExitCode::SUCCESS
