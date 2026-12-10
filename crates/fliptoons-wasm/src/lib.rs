@@ -162,6 +162,8 @@ struct ActionOut {
     target_seat: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     discard: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -380,6 +382,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
                 card_name: name,
                 target_seat: None,
                 discard: None,
+                cost: Some(price as u8),
             }
         }
         Action::DismissGridCard { slot_idx, depth } => {
@@ -402,6 +405,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
                 card_name: name,
                 target_seat: None,
                 discard: None,
+                cost: None,
             }
         }
         Action::PassMarketTurn => ActionOut {
@@ -414,6 +418,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
             card_name: None,
             target_seat: None,
             discard: None,
+            cost: None,
         },
         Action::CrowChoose(Some(slot)) => {
             let card = state.market[slot].map(|c| c.card);
@@ -429,6 +434,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
                 card_name: name,
                 target_seat: None,
                 discard: None,
+                cost: Some(0),
             }
         }
         Action::CrowChoose(None) => ActionOut {
@@ -441,6 +447,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
             card_name: None,
             target_seat: None,
             discard: None,
+            cost: None,
         },
         Action::TargetGridCard(Some((slot_idx, depth))) => {
             let gc = state.players[state.active_player as usize].grid.stacks[slot_idx].get(depth);
@@ -457,6 +464,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
                 card_name: name,
                 target_seat: None,
                 discard: None,
+                cost: None,
             }
         }
         Action::TargetGridCard(None) => ActionOut {
@@ -469,6 +477,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
             card_name: None,
             target_seat: None,
             discard: None,
+            cost: None,
         },
         Action::RaccoonChoose(Some((owner, idx))) => {
             let ci = state.players[owner as usize].dismissed.as_slice().get(idx);
@@ -484,6 +493,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
                 card_name: name,
                 target_seat: Some(owner),
                 discard: None,
+                cost: Some(0),
             }
         }
         Action::RaccoonChoose(None) => ActionOut {
@@ -496,6 +506,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
             card_name: None,
             target_seat: None,
             discard: None,
+            cost: None,
         },
         Action::HorseDiscardSlot(discard) => ActionOut {
             kind: "horse_cycle",
@@ -507,6 +518,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
             card_name: None,
             target_seat: None,
             discard: Some(discard),
+            cost: None,
         },
         Action::PigPlaceInDeck(Some(seat)) => ActionOut {
             kind: "pig_place",
@@ -518,6 +530,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
             card_name: None,
             target_seat: Some(seat),
             discard: None,
+            cost: None,
         },
         Action::PigPlaceInDeck(None) => ActionOut {
             kind: "pig_place",
@@ -529,6 +542,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
             card_name: None,
             target_seat: None,
             discard: None,
+            cost: None,
         },
         Action::UndoLast => ActionOut {
             kind: "undo",
@@ -540,6 +554,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
             card_name: None,
             target_seat: None,
             discard: None,
+            cost: None,
         },
     }
 }
@@ -873,5 +888,55 @@ mod tests {
         let st = build_game_state(&inp, &reg).expect("valid 4P state");
         assert_eq!(st.players[0].actions_performed, 2);
         assert_eq!(st.num_players, 4);
+    }
+
+    #[test]
+    fn action_out_cost_serialization() {
+        use fliptoons_core::grid::MAIN_SLOT_START;
+
+        let reg = CardRegistry::new();
+        let mut st = GameState::new(&reg, Season::Season2, 2, 11, 22);
+        st.phase = Phase::Market;
+        st.subphase = SubPhase::MarketAction;
+        st.active_player = 0;
+        st.players[0].grid.stacks[MAIN_SLOT_START].push(GridCard::new(CardId::MOSQUITO, 501));
+        st.players[0].dismissed.push(CardInstance::new(CardId::FIREFLY, 502));
+
+        let hire0 = format_action(&st, &reg, Action::HireMarketSlot(0));
+        assert_eq!(hire0.cost, Some(3));
+        let hire0_json: serde_json::Value = serde_json::to_value(&hire0).unwrap();
+        assert_eq!(hire0_json["cost"], 3);
+
+        let hire4 = format_action(&st, &reg, Action::HireMarketSlot(4));
+        assert_eq!(hire4.cost, Some(15));
+        let hire4_json: serde_json::Value = serde_json::to_value(&hire4).unwrap();
+        assert_eq!(hire4_json["cost"], 15);
+
+        let crow = format_action(&st, &reg, Action::CrowChoose(Some(2)));
+        assert_eq!(crow.cost, Some(0));
+        let crow_json: serde_json::Value = serde_json::to_value(&crow).unwrap();
+        assert_eq!(crow_json["cost"], 0);
+
+        let raccoon = format_action(&st, &reg, Action::RaccoonChoose(Some((0, 0))));
+        assert_eq!(raccoon.cost, Some(0));
+        let raccoon_json: serde_json::Value = serde_json::to_value(&raccoon).unwrap();
+        assert_eq!(raccoon_json["cost"], 0);
+
+        let pass = format_action(&st, &reg, Action::PassMarketTurn);
+        assert_eq!(pass.cost, None);
+        let pass_json: serde_json::Value = serde_json::to_value(&pass).unwrap();
+        assert!(pass_json.get("cost").is_none());
+
+        let dismiss = format_action(
+            &st,
+            &reg,
+            Action::DismissGridCard {
+                slot_idx: MAIN_SLOT_START,
+                depth: 0,
+            },
+        );
+        assert_eq!(dismiss.cost, None);
+        let dismiss_json: serde_json::Value = serde_json::to_value(&dismiss).unwrap();
+        assert!(dismiss_json.get("cost").is_none());
     }
 }
