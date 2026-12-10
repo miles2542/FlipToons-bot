@@ -9,7 +9,7 @@ import random
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import torch
@@ -482,14 +482,30 @@ class PFSPPool:
             return -1
         return int(rng.choice(len(self.entries), p=self._sampling_probs()))
 
-    def sample_active_ids(self, rng: np.random.Generator, k: int) -> List[int]:
+    def sample_active_ids(
+        self,
+        rng: np.random.Generator,
+        k: int,
+        exclude_ids: Optional[Set[int]] = None,
+    ) -> List[int]:
         """Sample up to k distinct opponent snapshot IDs according to PFSP priority weights."""
-        n = len(self.entries)
-        if n == 0:
+        if not self.entries:
             return []
+        probs = self._sampling_probs()
+        if exclude_ids:
+            eligible = [i for i, e in enumerate(self.entries) if int(e["id"]) not in exclude_ids]
+            if not eligible:
+                return []
+            if k <= 0 or k >= len(eligible):
+                return [int(self.entries[i]["id"]) for i in eligible]
+            sub_probs = probs[eligible]
+            sub_probs = sub_probs / sub_probs.sum()
+            chosen = rng.choice(eligible, size=k, replace=False, p=sub_probs)
+            return [int(self.entries[int(idx)]["id"]) for idx in chosen]
+        n = len(self.entries)
         if k <= 0 or k >= n:
             return [int(e["id"]) for e in self.entries]
-        chosen = rng.choice(n, size=k, replace=False, p=self._sampling_probs())
+        chosen = rng.choice(n, size=k, replace=False, p=probs)
         return [int(self.entries[int(idx)]["id"]) for idx in chosen]
 
     def _record_at_pos(self, pos: int, hero_win_prob: float, num_players: int = 2) -> None:
@@ -559,6 +575,124 @@ class PFSPPool:
             self._models.append(snap)
         self._next_id = int(data.get("next_id", max_seen_id + 1))
         self._rebuild_id_map()
+
+
+class PFSPActiveSlotManager:
+    """
+    Sticky-slot drain-and-refill manager for active PFSP opponents.
+
+    Guarantees two invariants across multi-update episodes:
+      1. Distinct in-flight opponent IDs across all envs stay strictly <= active_k (when active_k > 0).
+      2. In-flight episodes never swap opponents mid-game, preserving exact PFSP win-rate attribution.
+    """
+
+    def __init__(self, active_k: int) -> None:
+        self.active_k = int(active_k)
+        self.active_slots: List[int] = []
+        self.draining_ids: Set[int] = set()
+        self.in_flight_counts: Dict[int, int] = {}
+
+    def _refill_slots(
+        self,
+        pfsp: PFSPPool,
+        rng: np.random.Generator,
+        extra_exclude: Optional[Set[int]] = None,
+    ) -> None:
+        if self.active_k <= 0 or len(pfsp) == 0:
+            return
+        needed = self.active_k - len(self.active_slots)
+        if needed <= 0:
+            return
+        exclude = set(self.active_slots)
+        if extra_exclude:
+            exclude |= extra_exclude
+        new_ids = pfsp.sample_active_ids(rng, needed, exclude_ids=exclude)
+        self.active_slots.extend(new_ids)
+        remaining = self.active_k - len(self.active_slots)
+        if remaining > 0 and extra_exclude:
+            fallback = pfsp.sample_active_ids(rng, remaining, exclude_ids=set(self.active_slots))
+            self.active_slots.extend(fallback)
+
+    def _reap_drained(self) -> List[int]:
+        reaped: List[int] = []
+        if not self.draining_ids:
+            return reaped
+        kept: List[int] = []
+        for cid in self.active_slots:
+            if cid in self.draining_ids and self.in_flight_counts.get(cid, 0) <= 0:
+                self.draining_ids.discard(cid)
+                self.in_flight_counts.pop(cid, None)
+                reaped.append(cid)
+            else:
+                kept.append(cid)
+        self.active_slots = kept
+        return reaped
+
+    def sync_with_pool(
+        self,
+        pfsp: PFSPPool,
+        rng: np.random.Generator,
+        rotate: bool = True,
+    ) -> List[int]:
+        if self.active_k <= 0:
+            self.active_slots = [int(e["id"]) for e in pfsp.entries]
+            self.draining_ids.clear()
+            return list(self.active_slots)
+
+        for cid in self.active_slots:
+            if pfsp.get_model_by_id(cid) is None:
+                self.draining_ids.add(cid)
+
+        reaped = self._reap_drained()
+        self._refill_slots(pfsp, rng, extra_exclude=set(reaped) if reaped else None)
+
+        if rotate and not self.draining_ids and self.active_slots:
+            active_set = set(self.active_slots)
+            has_unused = any(int(e["id"]) not in active_set for e in pfsp.entries)
+            if has_unused:
+                oldest = self.active_slots[0]
+                self.draining_ids.add(oldest)
+                if self.in_flight_counts.get(oldest, 0) <= 0:
+                    self._reap_drained()
+                    self._refill_slots(pfsp, rng, extra_exclude={oldest})
+
+        return self.assignable_ids()
+
+    def assignable_ids(self) -> List[int]:
+        return [cid for cid in self.active_slots if cid not in self.draining_ids]
+
+    def acquire(self, rng: np.random.Generator, pfsp: PFSPPool) -> Optional[int]:
+        if len(pfsp) == 0:
+            return None
+        if self.active_k <= 0:
+            idx = pfsp.sample_opponent_idx(rng)
+            if idx < 0:
+                return None
+            cid = int(pfsp.entries[idx]["id"])
+            self.in_flight_counts[cid] = self.in_flight_counts.get(cid, 0) + 1
+            return cid
+
+        avail = [
+            cid
+            for cid in self.active_slots
+            if cid not in self.draining_ids and pfsp.get_model_by_id(cid) is not None
+        ]
+        if not avail:
+            return None
+        cid = avail[int(rng.integers(0, len(avail)))]
+        self.in_flight_counts[cid] = self.in_flight_counts.get(cid, 0) + 1
+        return cid
+
+    def release(self, snap_id: int, pfsp: PFSPPool, rng: np.random.Generator) -> None:
+        cid = int(snap_id)
+        cnt = self.in_flight_counts.get(cid, 0) - 1
+        if cnt > 0:
+            self.in_flight_counts[cid] = cnt
+        else:
+            self.in_flight_counts.pop(cid, None)
+            if self.active_k > 0 and cid in self.draining_ids:
+                self._reap_drained()
+                self._refill_slots(pfsp, rng, extra_exclude={cid})
 
 
 def save_checkpoint(
@@ -677,18 +811,26 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
     env_is_mirror = np.ones(cfg.num_envs, dtype=bool)
     env_hero_seat = np.zeros(cfg.num_envs, dtype=np.int32)
     env_opp_id = np.full(cfg.num_envs, -1, dtype=np.int32)
-    active_opp_ids: List[int] = pfsp.sample_active_ids(np_rng, cfg.pfsp_active_k) if len(pfsp) > 0 else []
+    slot_mgr = PFSPActiveSlotManager(cfg.pfsp_active_k)
+    if len(pfsp) > 0:
+        slot_mgr.sync_with_pool(pfsp, np_rng, rotate=False)
     curr_round = out["round_number"].copy()
 
     def assign_env_mode(i: int, n_players_i: int) -> None:
-        if len(active_opp_ids) == 0 or np_rng.random() < cfg.mirror_prob:
+        if len(pfsp) == 0 or np_rng.random() < cfg.mirror_prob:
             env_is_mirror[i] = True
             env_hero_seat[i] = 0
             env_opp_id[i] = -1
         else:
-            env_is_mirror[i] = False
-            env_hero_seat[i] = int(np_rng.integers(0, n_players_i))
-            env_opp_id[i] = active_opp_ids[int(np_rng.integers(0, len(active_opp_ids)))]
+            opp_id = slot_mgr.acquire(np_rng, pfsp)
+            if opp_id is None:
+                env_is_mirror[i] = True
+                env_hero_seat[i] = 0
+                env_opp_id[i] = -1
+            else:
+                env_is_mirror[i] = False
+                env_hero_seat[i] = int(np_rng.integers(0, n_players_i))
+                env_opp_id[i] = opp_id
 
     for i in range(cfg.num_envs):
         assign_env_mode(i, int(out["num_players"][i]))
@@ -738,7 +880,7 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
             schedule=cfg.lr_schedule,
         )
         if len(pfsp) > 0:
-            active_opp_ids = pfsp.sample_active_ids(np_rng, cfg.pfsp_active_k)
+            slot_mgr.sync_with_pool(pfsp, np_rng, rotate=True)
 
         model.eval()
         ep_in_update = 0
@@ -819,11 +961,13 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
                 total_episodes += len(done_envs)
                 for idx_e in done_envs:
                     if not env_is_mirror[idx_e]:
+                        finished_opp_id = int(env_opp_id[idx_e])
                         pfsp.record_outcome_by_id(
-                            int(env_opp_id[idx_e]),
+                            finished_opp_id,
                             float(out["p_vec"][idx_e, env_hero_seat[idx_e]]),
                             num_players=int(b_num_players[t, idx_e]),
                         )
+                        slot_mgr.release(finished_opp_id, pfsp, np_rng)
                     assign_env_mode(int(idx_e), int(out["num_players"][idx_e]))
 
         # Bootstrap V_vec at T

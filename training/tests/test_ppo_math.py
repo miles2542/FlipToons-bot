@@ -8,6 +8,7 @@ import torch
 
 from training.model import F_GLOBAL, F_SEAT, MAX_PLAYERS, NUM_ACTIONS, SUBPHASE_HORSE_MARKET_CYCLE, PolicyValueNet
 from training.train_ppo import (
+    PFSPActiveSlotManager,
     PFSPPool,
     PPOConfig,
     backfill_aux_targets,
@@ -531,3 +532,119 @@ def test_pfsp_par_normalization_active_k_and_eviction_safety():
     assert len(pool2) == 1
     assert pool2.get_model_by_id(0) is not None
     assert abs(pool2.entries[0]["win_rate"] - 0.42) < 1e-12
+
+
+def test_pfsp_active_slot_manager_bounds_carryover_and_preserves_attribution():
+    """
+    Verify PFSPActiveSlotManager enforces:
+      1. Distinct in-flight opponent snapshot IDs <= active_k at every step across multi-update episodes.
+      2. Zero mid-episode opponent swaps and exact PFSP win-rate attribution per completed episode.
+      3. Pool rotation visits > active_k distinct snapshots over time (no starvation).
+      4. Eviction of an in-flight snapshot drains cleanly without misattributing outcomes.
+    """
+    pool = PFSPPool(max_size=8, power=2.0)
+    m = PolicyValueNet()
+    snap_ids = [pool.add_snapshot(m, step=(i + 1) * 1000) for i in range(8)]
+
+    # Make snap_ids[5] hard (hero loses) and snap_ids[1] easy (hero wins)
+    for _ in range(25):
+        pool.record_outcome_by_id(snap_ids[1], 0.95, num_players=2)
+        pool.record_outcome_by_id(snap_ids[5], 0.10, num_players=2)
+
+    rng = np.random.default_rng(123)
+    active_k = 2
+    n_envs = 64
+    slot_mgr = PFSPActiveSlotManager(active_k=active_k)
+    slot_mgr.sync_with_pool(pool, rng, rotate=False)
+
+    # Simulate staggered long episodes (lengths 90..180 steps, spanning 2-3 updates of 64 steps)
+    env_is_mirror = np.ones(n_envs, dtype=bool)
+    env_opp_id = np.full(n_envs, -1, dtype=np.int32)
+    env_ep_start_opp = np.full(n_envs, -1, dtype=np.int32)
+    env_rem_steps = rng.integers(90, 181, size=n_envs)
+
+    def assign(i: int) -> None:
+        if rng.random() < 0.50:  # 50% PFSP to stress carryover heavily
+            env_is_mirror[i] = True
+            env_opp_id[i] = -1
+            env_ep_start_opp[i] = -1
+        else:
+            cid = slot_mgr.acquire(rng, pool)
+            assert cid is not None  # active_k=2 always has >= 1 non-draining slot
+            env_is_mirror[i] = False
+            env_opp_id[i] = cid
+            env_ep_start_opp[i] = cid
+
+    for i in range(n_envs):
+        assign(i)
+
+    visited_ids = set()
+    completed_by_id = {cid: 0 for cid in snap_ids}
+    max_distinct_live = 0
+    evicted_once = False
+
+    for upd in range(1, 25):
+        slot_mgr.sync_with_pool(pool, rng, rotate=True)
+
+        # Mid-run eviction test: evict oldest pool snapshot while it may be in-flight
+        if upd == 10 and not evicted_once:
+            evicted_id = pool.entries[0]["id"]
+            new_id = pool.add_snapshot(m, step=999_000)
+            completed_by_id[new_id] = 0
+            assert pool.get_model_by_id(evicted_id) is None
+            slot_mgr.sync_with_pool(pool, rng, rotate=False)
+            evicted_once = True
+
+        for _ in range(64):
+            live_ids = {int(env_opp_id[i]) for i in range(n_envs) if not env_is_mirror[i]}
+            max_distinct_live = max(max_distinct_live, len(live_ids))
+            assert len(live_ids) <= active_k, f"Carryover fanout exceeded active_k={active_k}: {live_ids}"
+            visited_ids |= live_ids
+
+            # Verify no mid-episode swap occurred
+            for i in range(n_envs):
+                if not env_is_mirror[i]:
+                    assert env_opp_id[i] == env_ep_start_opp[i]
+
+            env_rem_steps -= 1
+            done_envs = np.nonzero(env_rem_steps <= 0)[0]
+            for idx_e in done_envs:
+                if not env_is_mirror[idx_e]:
+                    finished_id = int(env_opp_id[idx_e])
+                    assert finished_id == int(env_ep_start_opp[idx_e])
+                    games_before = (
+                        pool.entries[pool._id_to_pos[finished_id]]["games"]
+                        if finished_id in pool._id_to_pos
+                        else None
+                    )
+                    pool.record_outcome_by_id(finished_id, 0.75, num_players=2)
+                    if games_before is not None:
+                        assert pool.entries[pool._id_to_pos[finished_id]]["games"] == games_before + 1
+                    completed_by_id[finished_id] = completed_by_id.get(finished_id, 0) + 1
+                    slot_mgr.release(finished_id, pool, rng)
+                env_rem_steps[idx_e] = int(rng.integers(90, 181))
+                assign(int(idx_e))
+
+    assert max_distinct_live == active_k
+    assert len(visited_ids) >= 5, f"Expected rotation across pool, only saw {visited_ids}"
+    assert sum(completed_by_id.values()) > 200
+
+    # Edge case: active_k=1 must also strictly bound live opponents to <= 1 and still rotate
+    slot_mgr_1 = PFSPActiveSlotManager(active_k=1)
+    slot_mgr_1.sync_with_pool(pool, rng, rotate=False)
+    live_1 = set()
+    in_flight_1: list[int] = []
+    seen_1 = set()
+    for _ in range(12):
+        slot_mgr_1.sync_with_pool(pool, rng, rotate=True)
+        for _ in range(4):
+            cid = slot_mgr_1.acquire(rng, pool)
+            if cid is not None:
+                in_flight_1.append(cid)
+                seen_1.add(cid)
+        live_1 = set(in_flight_1)
+        assert len(live_1) <= 1, f"active_k=1 exceeded bound: {live_1}"
+        # Drain all in-flight episodes
+        while in_flight_1:
+            slot_mgr_1.release(in_flight_1.pop(), pool, rng)
+    assert len(seen_1) >= 2
