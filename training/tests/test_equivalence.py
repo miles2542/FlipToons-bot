@@ -5,7 +5,14 @@ import pytest
 import torch
 
 import fliptoons_py
-from training.export_weights import EXPECTED_BIN_BYTES, export_f16_bytes, roundtrip_f16_model
+from training.export_weights import (
+    EXPECTED_BIN_BYTES,
+    EXPECTED_V3_BIN_BYTES,
+    export_f16_bytes,
+    export_f16_v3_bytes,
+    roundtrip_f16_model,
+)
+from training.model_v3 import EXPECTED_V3_INFERENCE_PARAMS, PolicyValueNetV3
 from training.model import (
     EXPECTED_INFERENCE_PARAMS,
     F_GLOBAL,
@@ -106,7 +113,7 @@ def test_pytorch_vs_rust_numerical_equivalence():
     assert set(num_players.tolist()).issuperset({2, 3, 4, 5, 6})
     assert len(seen_subphases) >= 7, f"Too few subphases covered: {seen_subphases}"
 
-    rust_logits, rust_v = fliptoons_py.nn_forward_bin(
+    rust_logits, rust_v, rust_v_after = fliptoons_py.nn_forward_bin(
         blob, obs_seat, obs_global, seat_mask, subphase
     )
 
@@ -152,7 +159,9 @@ def test_pytorch_vs_rust_numerical_equivalence():
     s_seat = obs_seat[:NUM_RL_SUBPHASES]
     s_glob = obs_global[:NUM_RL_SUBPHASES]
     s_sm = seat_mask[:NUM_RL_SUBPHASES]
-    r_log_all, r_v_all = fliptoons_py.nn_forward_bin(blob, s_seat, s_glob, s_sm, all_sp)
+    r_log_all, r_v_all, r_va_all = fliptoons_py.nn_forward_bin(blob, s_seat, s_glob, s_sm, all_sp)
+    assert np.allclose(r_va_all, r_v_all, atol=1e-6)
+    assert np.allclose(rust_v_after, rust_v, atol=1e-6)
     with torch.no_grad():
         p_all = model_f16rt(
             torch.from_numpy(s_seat),
@@ -166,3 +175,82 @@ def test_pytorch_vs_rust_numerical_equivalence():
     assert np.array_equal(active_entries, r_log_all > -1e8), "Subphase gate mask mismatch!"
     assert float(np.abs(p_log_all[active_entries] - r_log_all[active_entries]).max()) < 1e-4
     assert float(np.abs(p_v_all - r_v_all).max()) < 1e-4
+
+
+def test_pytorch_vs_rust_v3_ftn3_equivalence():
+    torch.manual_seed(19)
+    model = PolicyValueNetV3().eval()
+    assert model.inference_param_count() == EXPECTED_V3_INFERENCE_PARAMS == 694_090
+    with torch.no_grad():
+        for m in model.inference_modules():
+            if isinstance(m, torch.nn.Linear):
+                m.weight.mul_(1.3)
+                if m.bias is not None:
+                    m.bias.uniform_(-0.2, 0.2)
+            elif isinstance(m, torch.nn.Parameter):
+                m.uniform_(-0.2, 0.2)
+
+    blob = export_f16_v3_bytes(model)
+    assert len(blob) == EXPECTED_V3_BIN_BYTES == 1_388_212
+    assert blob[:4] == b"FTN3"
+    model_f16rt = roundtrip_f16_model(model)
+
+    obs_seat, obs_global, seat_mask, action_mask, subphase, num_players, seen_subphases = (
+        _sample_real_states(target_count=500, seed=2027)
+    )
+    rust_logits, rust_v_dec, rust_v_after = fliptoons_py.nn_forward_bin(
+        blob, obs_seat, obs_global, seat_mask, subphase
+    )
+
+    with torch.no_grad():
+        t_seat = torch.from_numpy(obs_seat)
+        t_glob = torch.from_numpy(obs_global)
+        t_sm = torch.from_numpy(seat_mask)
+        t_sp = torch.from_numpy(subphase)
+        pt_f16 = model_f16rt(t_seat, t_glob, t_sm, t_sp)
+
+    pt_logits = pt_f16["logits"].numpy()
+    pt_v_dec = pt_f16["v_dec"].numpy()
+    pt_v_after = pt_f16["v_after"].numpy()
+
+    legal_mask = action_mask.astype(bool)
+    f16_logit_err = float(np.abs(pt_logits[legal_mask] - rust_logits[legal_mask]).max())
+    f16_vdec_err = float(np.abs(pt_v_dec - rust_v_dec).max())
+    f16_vafter_err = float(np.abs(pt_v_after - rust_v_after).max())
+
+    pt_masked = np.where(legal_mask, pt_logits, -1e9)
+    rs_masked = np.where(legal_mask, rust_logits, -1e9)
+    argmax_agree = float((pt_masked.argmax(axis=1) == rs_masked.argmax(axis=1)).mean())
+
+    print(
+        f"\nV3 FTN3 Equivalence (N=500): "
+        f"f16rt_max_logit_err={f16_logit_err:.6e}, "
+        f"f16rt_max_vdec_err={f16_vdec_err:.6e}, "
+        f"f16rt_max_vafter_err={f16_vafter_err:.6e}, "
+        f"argmax_agree={argmax_agree * 100:.2f}%"
+    )
+
+    assert f16_logit_err < 1e-4, f"V3 f16-rt logit max abs err {f16_logit_err} >= 1e-4"
+    assert f16_vdec_err < 1e-4, f"V3 f16-rt V_dec max abs err {f16_vdec_err} >= 1e-4"
+    assert f16_vafter_err < 1e-4, f"V3 f16-rt V_after max abs err {f16_vafter_err} >= 1e-4"
+    assert argmax_agree == 1.0, f"V3 argmax agreement {argmax_agree:.4f} < 1.0"
+
+    # Verify all 10 subphase gates directly
+    all_sp = np.arange(NUM_RL_SUBPHASES, dtype=np.int32)
+    s_seat = obs_seat[:NUM_RL_SUBPHASES]
+    s_glob = obs_global[:NUM_RL_SUBPHASES]
+    s_sm = seat_mask[:NUM_RL_SUBPHASES]
+    r_log_all, r_vd_all, r_va_all = fliptoons_py.nn_forward_bin(blob, s_seat, s_glob, s_sm, all_sp)
+    with torch.no_grad():
+        p_all = model_f16rt(
+            torch.from_numpy(s_seat),
+            torch.from_numpy(s_glob),
+            torch.from_numpy(s_sm),
+            torch.from_numpy(all_sp),
+        )
+    p_log_all = p_all["logits"].numpy()
+    active_entries = p_log_all > -1e8
+    assert np.array_equal(active_entries, r_log_all > -1e8), "V3 subphase gate mask mismatch!"
+    assert float(np.abs(p_log_all[active_entries] - r_log_all[active_entries]).max()) < 1e-4
+    assert float(np.abs(p_all["v_dec"].numpy() - r_vd_all).max()) < 1e-4
+    assert float(np.abs(p_all["v_after"].numpy() - r_va_all).max()) < 1e-4
