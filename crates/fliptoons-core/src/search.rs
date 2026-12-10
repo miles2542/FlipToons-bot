@@ -1,4 +1,5 @@
-use std::collections::{HashSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 
 use crate::bot::Bot;
@@ -571,23 +572,135 @@ fn step_reveals_hidden(state: &GameState, action: Action, next: &GameState) -> b
     is_crow_hire || is_horse_last
 }
 
-/// Enumerates deduplicated canonical post-state prefixes for the active player,
-/// truncating immediately at any mid-turn hidden reveal (`toon_deck` draw or Pig reshuffle).
+struct PrefixHeapNode {
+    log_prior: f32,
+    seq_id: u32,
+    is_leaf: bool,
+    truncated_at_reveal: bool,
+    state: GameState,
+    path: Vec<Action>,
+}
+
+impl PartialEq for PrefixHeapNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.log_prior.to_bits() == other.log_prior.to_bits()
+            && self.is_leaf == other.is_leaf
+            && self.seq_id == other.seq_id
+    }
+}
+
+impl Eq for PrefixHeapNode {}
+
+impl Ord for PrefixHeapNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.log_prior
+            .total_cmp(&other.log_prior)
+            .then_with(|| self.is_leaf.cmp(&other.is_leaf))
+            .then_with(|| other.seq_id.cmp(&self.seq_id))
+    }
+}
+
+impl PartialOrd for PrefixHeapNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn step_log_prior(
+    cur: &GameState,
+    act: Action,
+    probs: &[f32; NUM_ACTIONS],
+    registry: &CardRegistry,
+    net: &PolicyValueNet,
+    raccoon_cache: &mut [Option<[f32; NUM_ACTIONS]>; MAX_PLAYERS],
+    nn_evals: &mut u32,
+) -> f32 {
+    let eps = 1e-7f32;
+    if let (SubPhase::RaccoonHire { .. }, Action::RaccoonChoose(Some((owner, _)))) =
+        (cur.subphase, act)
+    {
+        if crate::rl::effective_raccoon_pile(cur, None).is_none() {
+            let n_p = cur.num_players as usize;
+            let rel = ((owner as usize) + n_p - (cur.active_player as usize)) % n_p;
+            let p_pile = probs[crate::rl::ACT_RACCOON_PILE_START + rel].max(eps);
+            let probs2 = if let Some(cached) = raccoon_cache[owner as usize] {
+                cached
+            } else {
+                let mut xs2 = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                let mut xg2 = [0.0f32; F_GLOBAL];
+                let mut sm2 = [false; MAX_PLAYERS];
+                encode_observation_with_raccoon(
+                    cur,
+                    registry,
+                    Some(owner),
+                    &mut xs2,
+                    &mut xg2,
+                    &mut sm2,
+                );
+                let sub2 = rl_subphase_of(cur, Some(owner));
+                let mut logits2 = [0.0f32; NUM_ACTIONS];
+                let mut vv2 = [0.0f32; MAX_PLAYERS];
+                net.forward_one(&xs2, &xg2, &sm2, sub2, &mut logits2, &mut vv2);
+                *nn_evals += 1;
+                let mut mask2 = [false; NUM_ACTIONS];
+                fill_action_mask_with_raccoon(cur, registry, Some(owner), &mut mask2);
+                let p2 = legal_softmax(&logits2, &mask2);
+                raccoon_cache[owner as usize] = Some(p2);
+                p2
+            };
+            if let Some(cid) = crate::rl::encode_canonical_action(cur, act) {
+                let p_card = probs2[cid].max(eps);
+                return (p_pile * p_card).max(eps).ln();
+            }
+            return 0.0;
+        }
+    }
+    if let Some(cid) = crate::rl::encode_canonical_action(cur, act) {
+        probs[cid].max(eps).ln()
+    } else {
+        0.0
+    }
+}
+
+/// Policy-guided best-first enumeration of deduplicated canonical post-state prefixes.
+/// Expanding in descending `log_prior` order ensures the highest-prior action order is kept
+/// per post-state and prevents high-prior moves from being truncated by `max_candidates`.
 fn enumerate_prefix_candidates(
     sanitized_root: &GameState,
     registry: &CardRegistry,
+    net: &PolicyValueNet,
+    root_probs: &[f32; NUM_ACTIONS],
     max_candidates: usize,
-) -> Vec<PrefixCandidate> {
+) -> (Vec<PrefixCandidate>, u32) {
     let hero = sanitized_root.active_player;
     let mut candidates: Vec<PrefixCandidate> = Vec::new();
     let mut seen_leaves: HashSet<u64> = HashSet::new();
     let mut seen_intermediate: HashSet<u64> = HashSet::new();
+    let mut nn_evals = 0u32;
 
     // Non-MarketAction standalone subphases (e.g. AfterFlip CrowHire or SkunkDismiss).
     if sanitized_root.phase == Phase::AfterFlip
         || matches!(sanitized_root.subphase, SubPhase::SkunkDismiss { .. })
     {
-        for action in sanitized_root.legal_actions(registry, false) {
+        let mut raccoon_cache: [Option<[f32; NUM_ACTIONS]>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+        let mut scored: Vec<(f32, Action)> = sanitized_root
+            .legal_actions(registry, false)
+            .into_iter()
+            .map(|a| {
+                let lp = step_log_prior(
+                    sanitized_root,
+                    a,
+                    root_probs,
+                    registry,
+                    net,
+                    &mut raccoon_cache,
+                    &mut nn_evals,
+                );
+                (lp, a)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (lp, action) in scored {
             let mut next = *sanitized_root;
             if next.apply_action(registry, action).is_ok() {
                 let rev = step_reveals_hidden(sanitized_root, action, &next);
@@ -599,42 +712,74 @@ fn enumerate_prefix_candidates(
                         actions: acts,
                         post_state: next,
                         truncated_at_reveal: rev,
-                        log_prior: 0.0,
+                        log_prior: lp,
                         archetype: arch,
                     });
                 }
             }
         }
-        return candidates;
+        return (candidates, nn_evals);
     }
 
-    let max_queue = max_candidates.saturating_mul(8).max(64);
-    let mut queue: VecDeque<(GameState, Vec<Action>)> = VecDeque::with_capacity(64);
-    queue.push_back((*sanitized_root, Vec::new()));
+    let max_expansions = max_candidates.clamp(24, 48);
+    let mut expansions = 0usize;
+    let mut seq_counter = 0u32;
+    let mut heap: BinaryHeap<PrefixHeapNode> = BinaryHeap::with_capacity(64);
+    heap.push(PrefixHeapNode {
+        log_prior: 0.0,
+        seq_id: 0,
+        is_leaf: false,
+        truncated_at_reveal: false,
+        state: *sanitized_root,
+        path: Vec::new(),
+    });
 
-    while let Some((cur, path)) = queue.pop_front() {
+    while let Some(node) = heap.pop() {
         if candidates.len() >= max_candidates {
             break;
         }
-        if cur.phase != Phase::Market || cur.active_player != hero {
-            let lhash = prefix_state_hash(&cur, hero as usize, false);
+        if node.is_leaf {
+            let lhash = prefix_state_hash(&node.state, hero as usize, node.truncated_at_reveal);
             if seen_leaves.insert(lhash) {
-                let arch = classify_archetype(&path);
+                let arch = classify_archetype(&node.path);
                 candidates.push(PrefixCandidate {
-                    actions: path,
-                    post_state: cur,
-                    truncated_at_reveal: false,
-                    log_prior: 0.0,
+                    actions: node.path,
+                    post_state: node.state,
+                    truncated_at_reveal: node.truncated_at_reveal,
+                    log_prior: node.log_prior,
                     archetype: arch,
                 });
             }
             continue;
         }
 
+        if expansions >= max_expansions {
+            continue;
+        }
+
+        let cur = node.state;
         let ihash = intermediate_prefix_hash(&cur, hero as usize);
         if !seen_intermediate.insert(ihash) {
             continue;
         }
+        expansions += 1;
+
+        let probs = if node.path.is_empty() {
+            *root_probs
+        } else {
+            let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+            let mut xg = [0.0f32; F_GLOBAL];
+            let mut sm = [false; MAX_PLAYERS];
+            encode_observation_with_raccoon(&cur, registry, None, &mut xs, &mut xg, &mut sm);
+            let sub = rl_subphase_of(&cur, None);
+            let mut logits = [0.0f32; NUM_ACTIONS];
+            let mut vv = [0.0f32; MAX_PLAYERS];
+            net.forward_one(&xs, &xg, &sm, sub, &mut logits, &mut vv);
+            nn_evals += 1;
+            let mut mask = [false; NUM_ACTIONS];
+            fill_action_mask_with_raccoon(&cur, registry, None, &mut mask);
+            legal_softmax(&logits, &mask)
+        };
 
         // Branch A canonical deduplication: keep minimum-cost (and lowest auto-dismiss priority)
         // legal grid copy per card_id, matching rl::resolve_grid_target.
@@ -684,11 +829,9 @@ fn enumerate_prefix_candidates(
 
         let mut seen_raccoon_types: HashSet<(u8, u8)> = HashSet::new();
         let mut seen_grid_card_ids: HashSet<u8> = HashSet::new();
+        let mut raccoon_cache: [Option<[f32; NUM_ACTIONS]>; MAX_PLAYERS] = [None; MAX_PLAYERS];
 
         for action in legal_actions {
-            if candidates.len() >= max_candidates {
-                break;
-            }
             match action {
                 Action::DismissGridCard { slot_idx, depth } => {
                     if let Some(gc) = cur.players[hero as usize].grid.stacks[slot_idx].get(depth) {
@@ -714,115 +857,37 @@ fn enumerate_prefix_candidates(
                 _ => {}
             }
 
+            let step_lp = step_log_prior(
+                &cur,
+                action,
+                &probs,
+                registry,
+                net,
+                &mut raccoon_cache,
+                &mut nn_evals,
+            );
             let mut next = cur;
             if next.apply_action(registry, action).is_ok() {
-                let mut next_path = Vec::with_capacity(path.len() + 1);
-                next_path.extend_from_slice(&path);
+                let mut next_path = Vec::with_capacity(node.path.len() + 1);
+                next_path.extend_from_slice(&node.path);
                 next_path.push(action);
 
                 let rev = step_reveals_hidden(&cur, action, &next);
                 let turn_ended = next.phase != Phase::Market || next.active_player != hero;
-
-                if turn_ended || rev {
-                    let lhash = prefix_state_hash(&next, hero as usize, rev && !turn_ended);
-                    if seen_leaves.insert(lhash) {
-                        let arch = classify_archetype(&next_path);
-                        candidates.push(PrefixCandidate {
-                            actions: next_path,
-                            post_state: next,
-                            truncated_at_reveal: rev && !turn_ended,
-                            log_prior: 0.0,
-                            archetype: arch,
-                        });
-                    }
-                } else if queue.len() < max_queue {
-                    queue.push_back((next, next_path));
-                }
+                seq_counter = seq_counter.wrapping_add(1);
+                heap.push(PrefixHeapNode {
+                    log_prior: node.log_prior + step_lp,
+                    seq_id: seq_counter,
+                    is_leaf: turn_ended || rev,
+                    truncated_at_reveal: rev && !turn_ended,
+                    state: next,
+                    path: next_path,
+                });
             }
         }
     }
 
-    candidates
-}
-
-/// Computes `log pi(c)` for each prefix candidate using the policy network, returning total NN evals used.
-fn score_prefix_priors(
-    root: &GameState,
-    registry: &CardRegistry,
-    net: &PolicyValueNet,
-    candidates: &mut [PrefixCandidate],
-    root_probs: &[f32; NUM_ACTIONS],
-) -> u32 {
-    let mut nn_evals = 0u32;
-    let eps = 1e-7f32;
-
-    for cand in candidates.iter_mut() {
-        let mut cur = *root;
-        let mut log_p = 0.0f32;
-
-        for (step_idx, &act) in cand.actions.iter().enumerate() {
-            let probs = if step_idx == 0 {
-                *root_probs
-            } else {
-                let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-                let mut xg = [0.0f32; F_GLOBAL];
-                let mut sm = [false; MAX_PLAYERS];
-                encode_observation_with_raccoon(&cur, registry, None, &mut xs, &mut xg, &mut sm);
-                let sub = rl_subphase_of(&cur, None);
-                let mut logits = [0.0f32; NUM_ACTIONS];
-                let mut vv = [0.0f32; MAX_PLAYERS];
-                net.forward_one(&xs, &xg, &sm, sub, &mut logits, &mut vv);
-                nn_evals += 1;
-                let mut mask = [false; NUM_ACTIONS];
-                fill_action_mask_with_raccoon(&cur, registry, None, &mut mask);
-                legal_softmax(&logits, &mask)
-            };
-
-            // Map engine action to canonical index for prior lookup (handling 2-step RaccoonHire).
-            if let (SubPhase::RaccoonHire { .. }, Action::RaccoonChoose(Some((owner, _)))) =
-                (cur.subphase, act)
-            {
-                if crate::rl::effective_raccoon_pile(&cur, None).is_none() {
-                    let n_p = cur.num_players as usize;
-                    let rel = ((owner as usize) + n_p - (cur.active_player as usize)) % n_p;
-                    let p_pile = probs[crate::rl::ACT_RACCOON_PILE_START + rel].max(eps);
-                    let mut xs2 = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-                    let mut xg2 = [0.0f32; F_GLOBAL];
-                    let mut sm2 = [false; MAX_PLAYERS];
-                    encode_observation_with_raccoon(
-                        &cur,
-                        registry,
-                        Some(owner),
-                        &mut xs2,
-                        &mut xg2,
-                        &mut sm2,
-                    );
-                    let sub2 = rl_subphase_of(&cur, Some(owner));
-                    let mut logits2 = [0.0f32; NUM_ACTIONS];
-                    let mut vv2 = [0.0f32; MAX_PLAYERS];
-                    net.forward_one(&xs2, &xg2, &sm2, sub2, &mut logits2, &mut vv2);
-                    nn_evals += 1;
-                    let mut mask2 = [false; NUM_ACTIONS];
-                    fill_action_mask_with_raccoon(&cur, registry, Some(owner), &mut mask2);
-                    let probs2 = legal_softmax(&logits2, &mask2);
-                    if let Some(cid) = crate::rl::encode_canonical_action(&cur, act) {
-                        let p_card = probs2[cid].max(eps);
-                        log_p += (p_pile * p_card).max(eps).ln();
-                    }
-                } else if let Some(cid) = crate::rl::encode_canonical_action(&cur, act) {
-                    let p = probs[cid].max(eps);
-                    log_p += p.ln();
-                }
-            } else if let Some(cid) = crate::rl::encode_canonical_action(&cur, act) {
-                let p = probs[cid].max(eps);
-                log_p += p.ln();
-            }
-            let _ = cur.apply_action(registry, act);
-        }
-        cand.log_prior = log_p;
-    }
-
-    nn_evals
+    (candidates, nn_evals)
 }
 
 /// Seeds `K` diverse root combos: top policy + best Pass/single-action + distinct Hire/Dismiss archetypes.
@@ -836,7 +901,10 @@ fn seed_root_candidates(mut all: Vec<PrefixCandidate>, k: usize) -> Vec<PrefixCa
     let mut chosen_flags = vec![false; all.len()];
     let mut selected: Vec<PrefixCandidate> = Vec::with_capacity(k);
 
-    // 1. Ensure best representative of key archetypes: PassOnly, HireOnly, DismissOnly, HireAndDismiss.
+    // 1. Reserve at most one slot per plausible archetype (within 6 nats of best prior)
+    // so dead ~1e-7 archetypes (e.g. PassOnly on a rich market) don't displace real contenders.
+    let best_log_prior = all[0].log_prior;
+    let min_arch_log_prior = best_log_prior - 6.0;
     let target_archetypes = [
         PrefixArchetype::PassOnly,
         PrefixArchetype::HireOnly,
@@ -850,7 +918,9 @@ fn seed_root_candidates(mut all: Vec<PrefixCandidate>, k: usize) -> Vec<PrefixCa
         if let Some(pos) = all
             .iter()
             .enumerate()
-            .position(|(i, c)| !chosen_flags[i] && c.archetype == arch)
+            .position(|(i, c)| {
+                !chosen_flags[i] && c.archetype == arch && c.log_prior >= min_arch_log_prior
+            })
         {
             chosen_flags[pos] = true;
             selected.push(all[pos].clone());
@@ -1333,10 +1403,14 @@ pub fn advise_search(
     // Mode 1: Final Market Turn with num_opponents_yet_to_act == 0
     // ------------------------------------------------------------------------
     if final_mkt && opps_left == 0 {
-        let mut prefixes =
-            enumerate_prefix_candidates(&sanitized_root, registry, config.max_final_candidates);
-        nn_evals += score_prefix_priors(&sanitized_root, registry, net, &mut prefixes, &root_probs);
-        prefixes.sort_by(|a, b| b.log_prior.total_cmp(&a.log_prior));
+        let (prefixes, enum_evals) = enumerate_prefix_candidates(
+            &sanitized_root,
+            registry,
+            net,
+            &root_probs,
+            config.max_final_candidates,
+        );
+        nn_evals += enum_evals;
 
         // Precompute baseline opponent decks and independent 1D PMFs once.
         let mut base_decks = [DeckBuf::new(); MAX_PLAYERS];
@@ -1529,8 +1603,14 @@ pub fn advise_search(
         SearchMode::Expectimax1Ply
     };
 
-    let mut all_prefixes =
-        enumerate_prefix_candidates(&sanitized_root, registry, config.max_prefix_candidates);
+    let (all_prefixes, enum_evals) = enumerate_prefix_candidates(
+        &sanitized_root,
+        registry,
+        net,
+        &root_probs,
+        config.max_prefix_candidates,
+    );
+    nn_evals += enum_evals;
     if all_prefixes.is_empty() {
         return SearchAdvice {
             mode: SearchMode::SingleLegalAction,
@@ -1546,8 +1626,6 @@ pub fn advise_search(
             candidates: Vec::new(),
         };
     }
-
-    nn_evals += score_prefix_priors(&sanitized_root, registry, net, &mut all_prefixes, &root_probs);
     let seeded = seed_root_candidates(all_prefixes, config.root_k.max(2));
     let k = seeded.len();
 
@@ -1990,7 +2068,9 @@ mod tests {
             st.players[0].deck.push_bottom(CardInstance::new(CardId::BEE, 200));
         }
 
-        let cands = enumerate_prefix_candidates(&st, &registry, 32);
+        let net = PolicyValueNet::new_deterministic(3);
+        let root_probs = [1.0f32 / (NUM_ACTIONS as f32); NUM_ACTIONS];
+        let (cands, _) = enumerate_prefix_candidates(&st, &registry, &net, &root_probs, 32);
         let mosq_dismiss = cands
             .iter()
             .find(|c| {
@@ -2023,7 +2103,6 @@ mod tests {
         st.players[1].dismissed.push(CardInstance::new(CardId::PANTHER, 502));
         assert!(crate::rl::effective_raccoon_pile(&st, None).is_none());
 
-        let mut cands = enumerate_prefix_candidates(&st, &registry, 16);
         let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
         let mut xg = [0.0f32; F_GLOBAL];
         let mut sm = [false; MAX_PLAYERS];
@@ -2035,7 +2114,7 @@ mod tests {
         fill_action_mask_with_raccoon(&st, &registry, None, &mut mask);
         let root_probs = legal_softmax(&logits, &mask);
 
-        let evals = score_prefix_priors(&st, &registry, &net, &mut cands, &root_probs);
+        let (cands, evals) = enumerate_prefix_candidates(&st, &registry, &net, &root_probs, 16);
         assert!(evals > 0, "must evaluate Step-2 RaccoonCard head");
         for c in &cands {
             if matches!(c.actions.first(), Some(Action::RaccoonChoose(Some(_)))) {
@@ -2102,5 +2181,54 @@ mod tests {
         let adv_c = advise_search(&s_crow, &registry, &net, &cfg, 8, None);
         assert!(!adv_c.candidates.is_empty());
         assert!(s_crow.is_action_legal(&registry, adv_c.candidates[0].actions[0]).is_ok());
+    }
+
+    #[test]
+    fn best_first_prefix_enumeration_preserves_high_prior_order_under_tight_cap() {
+        let registry = CardRegistry::new();
+        let net = PolicyValueNet::new_deterministic(29);
+        let mut st = GameState::new(&registry, Season::Season2, 2, 10, 20);
+        st.phase = Phase::Market;
+        st.subphase = SubPhase::MarketAction;
+        st.active_player = 0;
+        st.players[0].spendable_fame = 20;
+        st.players[0].actions_remaining = 2;
+        st.players[0].grid.clear();
+        let grid_cards = [
+            CardId::MOSQUITO,
+            CardId::LADYBUG,
+            CardId::GRASSHOPPER,
+            CardId::SPIDER,
+            CardId::FIREFLY,
+            CardId::RAT,
+        ];
+        for (i, &c) in grid_cards.iter().enumerate() {
+            st.players[0].grid.stacks[MAIN_SLOT_START + i]
+                .push(GridCard::new(c, 300 + i as u16));
+        }
+        while st.players[0].total_owned_cards() < 10 {
+            st.players[0].deck.push_bottom(CardInstance::new(CardId::BEE, 400));
+        }
+
+        // Strongly prefer HireMarketSlot(0) over all Dismiss actions at root.
+        let mut root_probs = [1e-5f32; NUM_ACTIONS];
+        let hire0_id = crate::rl::encode_canonical_action(&st, Action::HireMarketSlot(0)).unwrap();
+        root_probs[hire0_id] = 0.99;
+
+        // Even under a tight cap of 12 candidates, HireMarketSlot(0) sequences must be enumerated
+        // first rather than being truncated by Dismiss-first permutations.
+        let (cands, _) = enumerate_prefix_candidates(&st, &registry, &net, &root_probs, 12);
+        assert!(!cands.is_empty());
+        assert_eq!(
+            cands[0].actions[0],
+            Action::HireMarketSlot(0),
+            "top candidate must start with high-prior HireMarketSlot(0), got {:?}",
+            cands[0].actions
+        );
+        assert!(
+            cands[0].log_prior > -5.0,
+            "Hire-first sequence must retain its high prior rather than reversed Dismiss-first prior (got {})",
+            cands[0].log_prior
+        );
     }
 }
