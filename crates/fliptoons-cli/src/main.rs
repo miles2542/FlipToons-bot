@@ -4,22 +4,23 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use fliptoons_core::bot::{Bot, McEvBot, McEvBotConfig, NnBot, NnBotConfig, RandomBot};
-use fliptoons_core::nn::PolicyValueNet;
-use fliptoons_core::search::{ExpectimaxBot, SearchConfig};
 use fliptoons_core::card::{CardId, CardRegistry, Season};
 use fliptoons_core::deck::{CardInstance, DeckBuf, DismissedPile};
-use fliptoons_core::eval::{run_crn_tournament, run_fuzz_suite, CrnTournamentConfig};
+use fliptoons_core::eval::{elo_delta, run_crn_tournament, run_fuzz_suite, CrnTournamentConfig};
 use fliptoons_core::flip::simulate_single_player_flip;
 use fliptoons_core::grid::{GridCard, MAIN_SLOT_START};
-use fliptoons_core::rng::Xoshiro256PlusPlus;
+use fliptoons_core::nn::PolicyValueNet;
+use fliptoons_core::rng::{splitmix64, Xoshiro256PlusPlus};
+use fliptoons_core::search::{advise_search, SearchConfig};
 use fliptoons_core::solver::{
-    enumerate_market_turn_candidates, evaluate_final_flip_candidates, DEFAULT_FINAL_FLIP_ROLLOUTS,
+    enumerate_market_turn_candidates, evaluate_final_flip_candidates,
+    DEFAULT_FINAL_FLIP_ROLLOUTS,
 };
-use fliptoons_core::state::{GameState, Phase, SubPhase};
+use fliptoons_core::state::{Action, GameState, Phase, SubPhase, MARKET_SLOTS};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -44,7 +45,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--opp random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
+        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--opp random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--search-preset fast|default|wide2x|wide4x|wide8x] [--hero-search-preset <preset>] [--opp-search-preset <preset>] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
     );
 }
 
@@ -202,6 +203,216 @@ fn parse_season(s: &str) -> (Season, bool) {
     }
 }
 
+fn parse_search_preset(name: &str) -> Result<(&'static str, SearchConfig), String> {
+    match name.to_ascii_lowercase().as_str() {
+        "fast" | "fast_bench" => Ok(("fast", SearchConfig::fast_bench())),
+        "default" | "full" => Ok(("default", SearchConfig::default())),
+        "wide2x" => Ok((
+            "wide2x",
+            SearchConfig {
+                root_k: 12,
+                halving_schedule: [32, 64, 128],
+                max_prefix_candidates: 144,
+                final_hero_pmf_flips: 4_000,
+                final_opp_pmf_flips: 15_000,
+                final_joint_flips: 1_024,
+                leaf_final_flips: 48,
+                max_final_candidates: 64,
+                ..SearchConfig::default()
+            },
+        )),
+        "wide4x" => Ok((
+            "wide4x",
+            SearchConfig {
+                root_k: 16,
+                halving_schedule: [64, 128, 256],
+                max_prefix_candidates: 192,
+                final_hero_pmf_flips: 8_000,
+                final_opp_pmf_flips: 20_000,
+                final_joint_flips: 2_048,
+                leaf_final_flips: 64,
+                max_final_candidates: 80,
+                ..SearchConfig::default()
+            },
+        )),
+        "wide8x" => Ok((
+            "wide8x",
+            SearchConfig {
+                root_k: 24,
+                halving_schedule: [128, 256, 512],
+                max_prefix_candidates: 256,
+                final_hero_pmf_flips: 16_000,
+                final_opp_pmf_flips: 30_000,
+                final_joint_flips: 4_096,
+                leaf_final_flips: 96,
+                max_final_candidates: 96,
+                ..SearchConfig::default()
+            },
+        )),
+        other => Err(format!(
+            "unknown search preset '{other}' (expected fast, default, wide2x, wide4x, or wide8x)"
+        )),
+    }
+}
+
+#[derive(Default)]
+struct SearchTelemetry {
+    durations_ms: Vec<f64>,
+    nn_evals: Vec<u32>,
+    rollouts: Vec<u32>,
+    cached_steps: u64,
+}
+
+impl SearchTelemetry {
+    fn clear(&mut self) {
+        self.durations_ms.clear();
+        self.nn_evals.clear();
+        self.rollouts.clear();
+        self.cached_steps = 0;
+    }
+
+    fn summary_line(&self, role: &str, label: &str) -> Option<String> {
+        if self.durations_ms.is_empty() {
+            return None;
+        }
+        let mut sorted = self.durations_ms.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let n = sorted.len();
+        let mean_ms = sorted.iter().sum::<f64>() / (n as f64);
+        let p50_ms = sorted[(n - 1) / 2];
+        let p95_ms = sorted[((n - 1) as f64 * 0.95).floor() as usize];
+        let max_ms = sorted[n - 1];
+        let mean_nn = self.nn_evals.iter().map(|&x| x as f64).sum::<f64>() / (n as f64);
+        let mean_ro = self.rollouts.iter().map(|&x| x as f64).sum::<f64>() / (n as f64);
+        Some(format!(
+            "  telemetry [{role} {label}]: calls={n} cached_steps={} native_ms(mean={mean_ms:.2}, p50={p50_ms:.2}, p95={p95_ms:.2}, max={max_ms:.2}) mean_nn_evals={mean_nn:.1} mean_rollouts={mean_ro:.1}",
+            self.cached_steps
+        ))
+    }
+}
+
+struct TelemetryExpectimaxBot {
+    net: Arc<PolicyValueNet>,
+    config: SearchConfig,
+    label: String,
+    telemetry: Arc<Mutex<SearchTelemetry>>,
+    cached_plan: Vec<Action>,
+    plan_cursor: usize,
+    plan_round: u32,
+    plan_seat: u8,
+    expected_market: [Option<CardId>; MARKET_SLOTS],
+}
+
+impl TelemetryExpectimaxBot {
+    fn new(
+        net: Arc<PolicyValueNet>,
+        config: SearchConfig,
+        label: String,
+        telemetry: Arc<Mutex<SearchTelemetry>>,
+    ) -> Self {
+        Self {
+            net,
+            config,
+            label,
+            telemetry,
+            cached_plan: Vec::new(),
+            plan_cursor: 0,
+            plan_round: 0,
+            plan_seat: 255,
+            expected_market: [None; MARKET_SLOTS],
+        }
+    }
+
+    fn market_ids(state: &GameState) -> [Option<CardId>; MARKET_SLOTS] {
+        let mut out = [None; MARKET_SLOTS];
+        for i in 0..MARKET_SLOTS {
+            out[i] = state.market[i].map(|c| c.card);
+        }
+        out
+    }
+}
+
+impl Bot for TelemetryExpectimaxBot {
+    fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn reset_for_game(&mut self) {
+        self.cached_plan.clear();
+        self.plan_cursor = 0;
+        self.plan_round = 0;
+        self.plan_seat = 255;
+        self.expected_market = [None; MARKET_SLOTS];
+    }
+
+    fn choose_action(
+        &mut self,
+        state: &GameState,
+        registry: &CardRegistry,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> Action {
+        if self.plan_cursor < self.cached_plan.len()
+            && self.plan_round == state.round
+            && self.plan_seat == state.active_player
+            && Self::market_ids(state) == self.expected_market
+        {
+            let next_act = self.cached_plan[self.plan_cursor];
+            if state.is_action_legal(registry, next_act).is_ok() {
+                self.plan_cursor += 1;
+                if let Ok(mut t) = self.telemetry.lock() {
+                    t.cached_steps += 1;
+                }
+                let mut probe = *state;
+                probe.toon_deck.clear();
+                if probe.apply_action(registry, next_act).is_ok() {
+                    if probe.market_count() != state.market_count()
+                        && matches!(next_act, Action::CrowChoose(Some(_)) | Action::HorseDiscardSlot(_))
+                    {
+                        self.cached_plan.clear();
+                        self.plan_cursor = 0;
+                    } else {
+                        self.expected_market = Self::market_ids(&probe);
+                    }
+                }
+                return next_act;
+            }
+        }
+
+        self.cached_plan.clear();
+        self.plan_cursor = 0;
+
+        let search_seed = splitmix64(
+            rng.next_u64() ^ ((state.round as u64) << 16) ^ (state.active_player as u64),
+        );
+        let t0 = Instant::now();
+        let advice = advise_search(state, registry, &self.net, &self.config, search_seed, None);
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.durations_ms.push(dt_ms);
+            t.nn_evals.push(advice.nn_evals);
+            t.rollouts.push(advice.total_rollouts);
+        }
+
+        if let Some(best) = advice.candidates.first() {
+            if let Some(&first) = best.actions.first() {
+                if best.actions.len() > 1 && !best.truncated_at_reveal {
+                    let mut probe = *state;
+                    let pre_toon = probe.toon_deck.len();
+                    if probe.apply_action(registry, first).is_ok() && probe.toon_deck.len() == pre_toon {
+                        self.cached_plan = best.actions.clone();
+                        self.plan_cursor = 1;
+                        self.plan_round = state.round;
+                        self.plan_seat = state.active_player;
+                        self.expected_market = Self::market_ids(&probe);
+                    }
+                }
+                return first;
+            }
+        }
+        state.legal_actions(registry, false)[0]
+    }
+}
+
 enum BotSpec {
     Random,
     McEv(McEvBotConfig),
@@ -214,11 +425,18 @@ enum BotSpec {
         label: String,
         net: Arc<PolicyValueNet>,
         cfg: SearchConfig,
+        telemetry: Arc<Mutex<SearchTelemetry>>,
     },
 }
 
 impl BotSpec {
-    fn parse(spec: &str, mcev_cfg: McEvBotConfig, nn_cfg: NnBotConfig, search_cfg: SearchConfig) -> Result<Self, String> {
+    fn parse(
+        spec: &str,
+        mcev_cfg: McEvBotConfig,
+        nn_cfg: NnBotConfig,
+        search_preset_name: &str,
+        search_cfg: SearchConfig,
+    ) -> Result<Self, String> {
         if spec == "random" {
             Ok(Self::Random)
         } else if spec == "mc-ev" {
@@ -239,9 +457,10 @@ impl BotSpec {
             let net = PolicyValueNet::from_f16_bytes(&bytes)
                 .map_err(|e| format!("failed to parse FTN2 weights '{path}': {e}"))?;
             Ok(Self::Expectimax {
-                label: spec.to_string(),
+                label: format!("expectimax[{search_preset_name}]:{path}"),
                 net: Arc::new(net),
                 cfg: search_cfg,
+                telemetry: Arc::new(Mutex::new(SearchTelemetry::default())),
             })
         } else {
             Err(format!("unknown bot spec '{spec}' (expected random, mc-ev, nn:<path.bin>, or expectimax:<path.bin>)"))
@@ -256,12 +475,33 @@ impl BotSpec {
         }
     }
 
+    fn clear_telemetry(&self) {
+        if let Self::Expectimax { telemetry, .. } = self {
+            if let Ok(mut t) = telemetry.lock() {
+                t.clear();
+            }
+        }
+    }
+
+    fn telemetry_summary(&self, role: &str) -> Option<String> {
+        if let Self::Expectimax { label, telemetry, .. } = self {
+            telemetry.lock().ok().and_then(|t| t.summary_line(role, label))
+        } else {
+            None
+        }
+    }
+
     fn make_bot(&self) -> Box<dyn Bot> {
         match self {
             Self::Random => Box::new(RandomBot::new()),
             Self::McEv(cfg) => Box::new(McEvBot::with_config(*cfg)),
             Self::Nn { label, net, cfg } => Box::new(NnBot::new(Arc::clone(net), *cfg, label.clone())),
-            Self::Expectimax { label, net, cfg } => Box::new(ExpectimaxBot::new(Arc::clone(net), *cfg, label.clone())),
+            Self::Expectimax { label, net, cfg, telemetry } => Box::new(TelemetryExpectimaxBot::new(
+                Arc::clone(net),
+                *cfg,
+                label.clone(),
+                Arc::clone(telemetry),
+            )),
         }
     }
 }
@@ -292,6 +532,31 @@ fn run_bench(args: &[String]) -> ExitCode {
         .unwrap_or(0.0);
     let nn_final_solver = has_flag(args, "--nn-final-solver");
 
+    let base_preset = parse_flag(args, "--search-preset").unwrap_or_else(|| {
+        if has_flag(args, "--full-search") {
+            "default"
+        } else {
+            "fast"
+        }
+    });
+    let hero_preset_arg = parse_flag(args, "--hero-search-preset").unwrap_or(base_preset);
+    let opp_preset_arg = parse_flag(args, "--opp-search-preset").unwrap_or(base_preset);
+
+    let (hero_preset_name, hero_search_cfg) = match parse_search_preset(hero_preset_arg) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (opp_preset_name, opp_search_cfg) = match parse_search_preset(opp_preset_arg) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let player_counts: Vec<u8> = match players_arg {
         "all" => vec![2, 3, 4],
         other => match other.parse::<u8>() {
@@ -315,19 +580,14 @@ fn run_bench(args: &[String]) -> ExitCode {
         final_flip_rollouts: final_rollouts,
     };
 
-    let search_cfg = if has_flag(args, "--full-search") {
-        SearchConfig::default()
-    } else {
-        SearchConfig::fast_bench()
-    };
-    let hero_spec = match BotSpec::parse(hero_arg, mcev_cfg, nn_cfg, search_cfg) {
+    let hero_spec = match BotSpec::parse(hero_arg, mcev_cfg, nn_cfg, hero_preset_name, hero_search_cfg) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let opp_spec = match BotSpec::parse(opp_arg, mcev_cfg, nn_cfg, search_cfg) {
+    let opp_spec = match BotSpec::parse(opp_arg, mcev_cfg, nn_cfg, opp_preset_name, opp_search_cfg) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -336,6 +596,8 @@ fn run_bench(args: &[String]) -> ExitCode {
     };
 
     for &n in &player_counts {
+        hero_spec.clear_telemetry();
+        opp_spec.clear_telemetry();
         let num_seeds = (games_target + (n as u64) - 1) / (n as u64);
         let cfg = CrnTournamentConfig {
             num_players: n,
@@ -354,9 +616,11 @@ fn run_bench(args: &[String]) -> ExitCode {
         );
         let secs = start.elapsed().as_secs_f64();
         let gps = (res.total_games as f64) / secs.max(1e-9);
+        let elo_lo = elo_delta(res.wilson_low, n);
+        let elo_hi = elo_delta(res.wilson_high, n);
 
         println!(
-            "bench [{n}P {:?}]: games={} ({} seeds x {} seats) hero={} vs opp={} wins={}/{} ({:.2}%) 95%_Wilson_CI=[{:.2}%, {:.2}%] elo={:+.1} elapsed={:.3}s games/sec={:.1} hash=0x{:016x}",
+            "bench [{n}P {:?}]: games={} ({} seeds x {} seats) hero={} vs opp={} wins={}/{} ({:.2}%) 95%_Wilson_CI=[{:.2}%, {:.2}%] elo={:+.1} 95%_Elo_CI=[{:+.1}, {:+.1}] elapsed={:.3}s games/sec={:.2} hash=0x{:016x}",
             season,
             res.total_games,
             res.num_seeds,
@@ -369,10 +633,18 @@ fn run_bench(args: &[String]) -> ExitCode {
             res.wilson_low * 100.0,
             res.wilson_high * 100.0,
             res.elo_delta,
+            elo_lo,
+            elo_hi,
             secs,
             gps,
             res.result_hash,
         );
+        if let Some(line) = hero_spec.telemetry_summary("hero") {
+            println!("{line}");
+        }
+        if let Some(line) = opp_spec.telemetry_summary("opp") {
+            println!("{line}");
+        }
     }
 
     ExitCode::SUCCESS
