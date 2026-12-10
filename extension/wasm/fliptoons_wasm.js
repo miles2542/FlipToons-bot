@@ -112,6 +112,67 @@ let wasm_bindgen = (function(exports) {
     exports.init_with_weights = init_with_weights;
 
     /**
+     * Immediately cancels and frees an active search session (no-op if unknown).
+     * @param {number} session_id
+     */
+    function search_cancel(session_id) {
+        wasm.search_cancel(session_id);
+    }
+    exports.search_cancel = search_cancel;
+
+    /**
+     * Starts a chunked Pillar 1 v3 anytime search session and returns a monotonic `session_id`.
+     * @param {string} state_json
+     * @param {string} config_json
+     * @returns {number}
+     */
+    function search_start(state_json, config_json) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(state_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.search_start(ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] >>> 0;
+    }
+    exports.search_start = search_start;
+
+    /**
+     * Advances an active search session for up to `slice_ms`, emitting snapshots at Fast/Deep boundaries.
+     * @param {number} session_id
+     * @param {number} slice_ms
+     * @returns {string}
+     */
+    function search_step(session_id, slice_ms) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.search_step(session_id, slice_ms);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    exports.search_step = search_step;
+
+    /**
      * Independently verifies that a recommended action sequence is 100% legal in `GameState`.
      * @param {string} state_json
      * @param {string} actions_json

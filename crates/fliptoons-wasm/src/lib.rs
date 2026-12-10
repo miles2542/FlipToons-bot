@@ -1,10 +1,12 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use fliptoons_core::card::{CardId, CardRegistry, Season};
 use fliptoons_core::deck::CardInstance;
 use fliptoons_core::grid::{bga_slot_to_idx, idx_to_bga_slot, GridCard};
 use fliptoons_core::nn::PolicyValueNet;
-use fliptoons_core::search::{advise_instant as core_advise_instant, advise_search as core_advise_search, SearchConfig, SearchMode};
+use fliptoons_core::search::{advise_instant as core_advise_instant, advise_search as core_advise_search, SearchAdvice, SearchConfig, SearchMode};
+use fliptoons_core::search_v3::{SearchSessionV3, SearchV3Config};
 use fliptoons_core::state::{Action, GameState, Phase, SubPhase, MARKET_PRICES, MARKET_SLOTS, MAX_PLAYERS};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -16,8 +18,18 @@ struct EngineRuntime {
     net: PolicyValueNet,
 }
 
+struct ActiveSearchSession {
+    state: GameState,
+    session: SearchSessionV3,
+    started_at_ms: f64,
+    emitted_fast: bool,
+    last_emit_worlds: u32,
+}
+
 thread_local! {
     static RUNTIME: RefCell<Option<EngineRuntime>> = const { RefCell::new(None) };
+    static SESSIONS: RefCell<HashMap<u32, ActiveSearchSession>> = RefCell::new(HashMap::new());
+    static NEXT_SESSION_ID: Cell<u32> = const { Cell::new(1) };
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -137,14 +149,14 @@ struct InitInfo {
     simd128: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct FlipEvOut {
     mean_fame: f64,
     std_fame: f64,
     p_ge_30: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ActionOut {
     kind: &'static str,
     label: String,
@@ -185,7 +197,7 @@ struct InstantResponse {
     elapsed_ms: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct SearchCandidateOut {
     actions: Vec<ActionOut>,
     summary: String,
@@ -198,7 +210,7 @@ struct SearchCandidateOut {
     flip_ev: Option<FlipEvOut>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct SearchResponse {
     mode: &'static str,
     active_player: u8,
@@ -729,6 +741,264 @@ pub fn advise_search(state_json: &str, budget_ms: f64) -> Result<String, JsValue
     serde_json::to_string(&resp).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
+#[derive(Deserialize, Default)]
+struct SearchStartConfigInput {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    fast_budget_ms: Option<f64>,
+    #[serde(default)]
+    max_budget_ms: Option<f64>,
+    #[serde(default)]
+    total_budget_ms: Option<f64>,
+    #[serde(default)]
+    deep_budget_ms: Option<f64>,
+    #[serde(default)]
+    fast_worlds: Option<u32>,
+    #[serde(default)]
+    max_deep_worlds: Option<u32>,
+    #[serde(default)]
+    m0_crn: Option<f64>,
+    #[serde(default)]
+    tau_phase: Option<f64>,
+    #[serde(default)]
+    tau_soft: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct SearchStepResponse {
+    session_id: u32,
+    done: bool,
+    phase: &'static str,
+    progress: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response: Option<SearchResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<SearchResponse>,
+}
+
+fn build_search_response(
+    state: &GameState,
+    registry: &CardRegistry,
+    adv: &SearchAdvice,
+    elapsed_ms: f64,
+) -> SearchResponse {
+    let mode_str = match adv.mode {
+        SearchMode::FinalMarketExactPmf => "final_market_exact_pmf",
+        SearchMode::FinalMarketOpponentRollout => "final_market_opponent_rollout",
+        SearchMode::Expectimax1Ply => "expectimax_1ply",
+        SearchMode::SingleLegalAction => "single_legal_action",
+    };
+    let candidates: Vec<SearchCandidateOut> = adv
+        .candidates
+        .iter()
+        .take(5)
+        .map(|c| {
+            let (actions, summary) = format_sequence(state, registry, &c.actions);
+            SearchCandidateOut {
+                actions,
+                summary,
+                win_prob: c.win_prob,
+                score: c.score,
+                log_prior: c.log_prior,
+                rollouts: c.rollouts,
+                truncated_at_reveal: c.truncated_at_reveal,
+                flip_ev: c.flip_stats.map(|fs| FlipEvOut {
+                    mean_fame: fs.mean_fame,
+                    std_fame: fs.std_fame,
+                    p_ge_30: fs.p_ge_30,
+                }),
+            }
+        })
+        .collect();
+
+    SearchResponse {
+        mode: mode_str,
+        active_player: adv.active_player,
+        num_players: adv.num_players,
+        is_final_market_turn: adv.is_final_market_turn,
+        num_opponents_yet_to_act: adv.num_opponents_yet_to_act,
+        v_vec: adv.v_vec[..adv.num_players as usize].to_vec(),
+        current_flip_ev: FlipEvOut {
+            mean_fame: adv.current_flip_stats.mean_fame,
+            std_fame: adv.current_flip_stats.std_fame,
+            p_ge_30: adv.current_flip_stats.p_ge_30,
+        },
+        total_rollouts: adv.total_rollouts,
+        nn_evals: adv.nn_evals,
+        stopped_early: adv.stopped_early,
+        candidates,
+        elapsed_ms: elapsed_ms.max(0.0),
+    }
+}
+
+fn parse_v3_config(config_json: &str) -> Result<SearchV3Config, String> {
+    let trimmed = config_json.trim();
+    let inp: SearchStartConfigInput = if trimmed.is_empty() {
+        SearchStartConfigInput::default()
+    } else {
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid config JSON: {e}"))?
+    };
+
+    let mut cfg = SearchV3Config::default();
+    if let Some(fb) = inp.fast_budget_ms {
+        if fb.is_finite() && fb > 0.0 {
+            cfg.fast_budget_ms = fb;
+        }
+    }
+    if let Some(mb) = inp.max_budget_ms.or(inp.total_budget_ms) {
+        if mb.is_finite() {
+            cfg.max_budget_ms = mb.max(0.0);
+        }
+    } else if let Some(db) = inp.deep_budget_ms {
+        if db.is_finite() {
+            if db <= 0.0 {
+                cfg.max_budget_ms = cfg.fast_budget_ms;
+                cfg.max_deep_worlds = 0;
+            } else {
+                cfg.max_budget_ms = cfg.fast_budget_ms.max(db);
+            }
+        }
+    }
+    if let Some(mode) = inp.mode.as_deref() {
+        if mode.eq_ignore_ascii_case("instant") || mode.eq_ignore_ascii_case("fast") {
+            cfg.max_budget_ms = cfg.fast_budget_ms;
+            cfg.max_deep_worlds = 0;
+        }
+    }
+    if let Some(fw) = inp.fast_worlds {
+        cfg.fast_worlds = fw.max(1);
+    }
+    if let Some(mdw) = inp.max_deep_worlds {
+        cfg.max_deep_worlds = mdw;
+    }
+    if let Some(m0) = inp.m0_crn {
+        if m0.is_finite() && m0 >= 0.0 {
+            cfg.m0_crn = m0;
+        }
+    }
+    if let Some(tp) = inp.tau_phase {
+        if tp.is_finite() && tp >= 0.0 {
+            cfg.tau_phase = tp;
+        }
+    }
+    if let Some(ts) = inp.tau_soft {
+        if ts.is_finite() && ts > 0.0 {
+            cfg.tau_soft = ts;
+        }
+    }
+    Ok(cfg)
+}
+
+fn search_start_inner(state_json: &str, config_json: &str) -> Result<u32, String> {
+    let input: AdvisorStateInput =
+        serde_json::from_str(state_json).map_err(|e| format!("invalid state JSON: {e}"))?;
+    let cfg = parse_v3_config(config_json)?;
+
+    let (state, session) = with_runtime(|rt| {
+        let state = build_game_state(&input, &rt.registry)?;
+        let session = SearchSessionV3::new(&state, &rt.registry, &rt.net, cfg, input.seed);
+        Ok((state, session))
+    })?;
+
+    let session_id = NEXT_SESSION_ID.with(|cell| {
+        let id = cell.get();
+        cell.set(id.wrapping_add(1).max(1));
+        id
+    });
+
+    let active = ActiveSearchSession {
+        state,
+        session,
+        started_at_ms: perf_now(),
+        emitted_fast: false,
+        last_emit_worlds: 0,
+    };
+
+    SESSIONS.with(|map| {
+        map.borrow_mut().insert(session_id, active);
+    });
+
+    Ok(session_id)
+}
+
+fn search_step_inner(session_id: u32, slice_ms: f64) -> Result<String, String> {
+    let step_resp = with_runtime(|rt| {
+        SESSIONS.with(|map| {
+            let mut borrow = map.borrow_mut();
+            let active = borrow
+                .get_mut(&session_id)
+                .ok_or_else(|| format!("unknown search session_id {session_id}"))?;
+
+            let out = active.session.step_with_budget(
+                &rt.registry,
+                &rt.net,
+                perf_now,
+                slice_ms,
+                active.started_at_ms,
+            );
+
+            let should_emit = out.done
+                || (out.fast_just_finished && !active.emitted_fast)
+                || (out.deep_worlds >= active.last_emit_worlds + 8);
+
+            let response = if should_emit {
+                if out.fast_just_finished || active.session.fast_complete() {
+                    active.emitted_fast = true;
+                }
+                active.last_emit_worlds = out.deep_worlds;
+                let adv = active.session.snapshot();
+                let elapsed = (perf_now() - active.started_at_ms).max(0.0);
+                Some(build_search_response(&active.state, &rt.registry, &adv, elapsed))
+            } else {
+                None
+            };
+
+            let done = out.done;
+            let resp = SearchStepResponse {
+                session_id,
+                done,
+                phase: out.phase.as_str(),
+                progress: out.progress,
+                data: response.clone(),
+                response,
+            };
+
+            if done {
+                borrow.remove(&session_id);
+            }
+
+            Ok(resp)
+        })
+    })?;
+
+    serde_json::to_string(&step_resp).map_err(|e| e.to_string())
+}
+
+fn search_cancel_inner(session_id: u32) {
+    SESSIONS.with(|map| {
+        map.borrow_mut().remove(&session_id);
+    });
+}
+
+/// Starts a chunked Pillar 1 v3 anytime search session and returns a monotonic `session_id`.
+#[wasm_bindgen]
+pub fn search_start(state_json: &str, config_json: &str) -> Result<u32, JsValue> {
+    search_start_inner(state_json, config_json).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Advances an active search session for up to `slice_ms`, emitting snapshots at Fast/Deep boundaries.
+#[wasm_bindgen]
+pub fn search_step(session_id: u32, slice_ms: f64) -> Result<String, JsValue> {
+    search_step_inner(session_id, slice_ms).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Immediately cancels and frees an active search session (no-op if unknown).
+#[wasm_bindgen]
+pub fn search_cancel(session_id: u32) {
+    search_cancel_inner(session_id);
+}
+
 #[derive(Deserialize)]
 struct ActionVerifyInput {
     kind: String,
@@ -938,5 +1208,110 @@ mod tests {
         assert_eq!(dismiss.cost, None);
         let dismiss_json: serde_json::Value = serde_json::to_value(&dismiss).unwrap();
         assert!(dismiss_json.get("cost").is_none());
+    }
+
+    fn sample_state_json() -> String {
+        serde_json::json!({
+            "season": "s2",
+            "round": 2,
+            "phase": "market",
+            "subphase": "market_action",
+            "active_player": 0,
+            "first_player": 0,
+            "critics_choice": null,
+            "final_flip_triggered": false,
+            "market": [
+                {"type_arg": 114, "id": 10},
+                {"type_arg": 115, "id": 11},
+                {"type_arg": 116, "id": 12},
+                {"type_arg": 117, "id": 13},
+                {"type_arg": 118, "id": 14}
+            ],
+            "toon_deck": [119, 120, 121, 122, 123, 124, 125, 126],
+            "players": [
+                {
+                    "fame": 12,
+                    "spendable_fame": 12,
+                    "actions_remaining": 2,
+                    "total_actions": 2,
+                    "acted_this_market": false,
+                    "deck": [101, 102, 102, 103, 104, 105],
+                    "dismissed": [],
+                    "grid": [
+                        {"bga_slot": 0, "depth": 1, "type_arg": 101, "id": 201},
+                        {"bga_slot": 1, "depth": 1, "type_arg": 102, "id": 202},
+                        {"bga_slot": 2, "depth": 1, "type_arg": 102, "id": 203},
+                        {"bga_slot": 3, "depth": 1, "type_arg": 103, "id": 204},
+                        {"bga_slot": 4, "depth": 1, "type_arg": 104, "id": 205},
+                        {"bga_slot": 5, "depth": 1, "type_arg": 105, "id": 206}
+                    ]
+                },
+                {
+                    "fame": 10,
+                    "spendable_fame": 10,
+                    "actions_remaining": 2,
+                    "total_actions": 2,
+                    "acted_this_market": false,
+                    "deck": [101, 102, 102, 103, 104, 105],
+                    "dismissed": [],
+                    "grid": []
+                }
+            ],
+            "seed": 42
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn chunked_search_session_runs_fast_to_deep_and_cleans_up() {
+        let state_json = sample_state_json();
+        let cfg_json = r#"{"mode":"deep","fast_budget_ms":500,"max_budget_ms":15000,"fast_worlds":4,"max_deep_worlds":4}"#;
+        let sid = search_start_inner(&state_json, cfg_json).expect("search_start");
+        assert!(sid >= 1);
+
+        let mut saw_fast_resp = false;
+        let mut saw_done = false;
+        let mut prev_prog = 0.0f64;
+
+        for _ in 0..32 {
+            let raw = search_step_inner(sid, 40.0).expect("search_step");
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["session_id"].as_u64().unwrap() as u32, sid);
+            let prog = v["progress"].as_f64().unwrap();
+            assert!(prog >= prev_prog - 1e-12 && prog <= 1.0);
+            prev_prog = prog;
+
+            if v["phase"] == "fast" && v.get("response").is_some() {
+                saw_fast_resp = true;
+                assert!(!v["response"]["candidates"].as_array().unwrap().is_empty());
+                assert!(v.get("data").is_some());
+            }
+            if v["done"].as_bool().unwrap() {
+                saw_done = true;
+                assert!(v.get("response").is_some());
+                assert!(!v["response"]["candidates"].as_array().unwrap().is_empty());
+                break;
+            }
+        }
+        assert!(saw_fast_resp, "expected fast pass response snapshot");
+        assert!(saw_done, "expected session to finish");
+        // Auto-cleaned up after done:
+        assert!(search_step_inner(sid, 40.0).is_err());
+    }
+
+    #[test]
+    fn chunked_search_cancel_drops_session_and_instant_mode_stops_after_fast() {
+        let state_json = sample_state_json();
+        let sid1 = search_start_inner(&state_json, r#"{"mode":"deep","fast_worlds":8,"max_deep_worlds":16}"#).unwrap();
+        search_cancel_inner(sid1);
+        search_cancel_inner(999_999); // unknown id is a no-op
+        assert!(search_step_inner(sid1, 40.0).is_err());
+
+        let sid2 = search_start_inner(&state_json, r#"{"mode":"instant","fast_worlds":4}"#).unwrap();
+        let raw = search_step_inner(sid2, 40.0).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["phase"], "fast");
+        assert_eq!(v["done"], true);
+        assert!(v.get("response").is_some());
     }
 }
