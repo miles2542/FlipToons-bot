@@ -45,10 +45,14 @@ class PPOConfig:
     # Optimization
     lr: float = 3e-4
     anneal_lr: bool = True
+    lr_schedule: str = "cosine"
+    min_lr_frac: float = 0.05
+    lr_schedule_steps: Optional[int] = None
     update_epochs: int = 4
     minibatch_size: int = 512
     clip_coef: float = 0.2
     ent_coef: float = 0.015
+    ent_coef_end: Optional[float] = None
     vf_coef: float = 0.5
     aux_fame_coef: float = 0.1
     aux_ge30_coef: float = 0.1
@@ -65,6 +69,7 @@ class PPOConfig:
     pfsp_save_interval: int = 10
     pfsp_max_size: int = 16
     pfsp_power: float = 2.0
+    pfsp_active_k: int = 2
 
     # Checkpointing & logging
     save_dir: str = ".scratch/smoke"
@@ -367,6 +372,59 @@ def compute_masked_ppo_policy_loss(
     return pg_loss, ent_loss, approx_kl, clipfrac
 
 
+def compute_scheduled_lr(
+    base_lr: float,
+    step: int,
+    schedule_steps: int,
+    schedule: str = "cosine",
+    min_lr_frac: float = 0.05,
+    anneal_lr: bool = True,
+) -> float:
+    """Step-based LR schedule (cosine/linear/constant) with floor, continuous across resumes."""
+    if not anneal_lr or schedule == "constant":
+        return float(base_lr)
+    progress = min(1.0, max(0.0, float(step) / float(max(1, schedule_steps))))
+    floor_frac = min(1.0, max(0.0, float(min_lr_frac)))
+    if schedule == "cosine":
+        factor = floor_frac + 0.5 * (1.0 - floor_frac) * (1.0 + math.cos(math.pi * progress))
+    elif schedule == "linear":
+        factor = floor_frac + (1.0 - floor_frac) * (1.0 - progress)
+    else:
+        raise ValueError(f"Unknown lr_schedule: {schedule!r}")
+    return max(1e-6, float(base_lr) * factor)
+
+
+def compute_scheduled_ent_coef(
+    ent_coef: float,
+    ent_coef_end: Optional[float],
+    step: int,
+    schedule_steps: int,
+    schedule: str = "cosine",
+) -> float:
+    """Step-based entropy coefficient schedule (constant when ent_coef_end is None)."""
+    if ent_coef_end is None or ent_coef_end == ent_coef or schedule == "constant":
+        return float(ent_coef)
+    progress = min(1.0, max(0.0, float(step) / float(max(1, schedule_steps))))
+    if schedule == "cosine":
+        decay = 0.5 * (1.0 + math.cos(math.pi * progress))
+    elif schedule == "linear":
+        decay = 1.0 - progress
+    else:
+        raise ValueError(f"Unknown schedule: {schedule!r}")
+    return float(ent_coef_end) + (float(ent_coef) - float(ent_coef_end)) * decay
+
+
+def normalize_pfsp_win_rate(raw_win_rate: float, par_win_rate: float) -> float:
+    """Convert N-player raw win rate and par (1/N) to Plackett-Luce 2P-equivalent win rate in [0, 1]."""
+    p = min(1.0, max(0.0, float(raw_win_rate)))
+    par = min(1.0 - 1e-6, max(1e-6, float(par_win_rate)))
+    num = p * (1.0 - par)
+    den = num + (1.0 - p) * par
+    if den <= 0.0:
+        return 0.5
+    return num / den
+
+
 class PFSPPool:
     """Prioritized Fictitious Self-Play pool of historical PolicyValueNet snapshots."""
 
@@ -376,11 +434,16 @@ class PFSPPool:
         self.device = device
         self.entries: List[Dict[str, Any]] = []
         self._models: List[PolicyValueNet] = []
+        self._next_id: int = 0
+        self._id_to_pos: Dict[int, int] = {}
 
     def __len__(self) -> int:
         return len(self.entries)
 
-    def add_snapshot(self, model: PolicyValueNet, step: int) -> None:
+    def _rebuild_id_map(self) -> None:
+        self._id_to_pos = {int(e["id"]): i for i, e in enumerate(self.entries)}
+
+    def add_snapshot(self, model: PolicyValueNet, step: int) -> int:
         sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         snap = PolicyValueNet().to(self.device)
         snap.load_state_dict(sd)
@@ -388,37 +451,79 @@ class PFSPPool:
         for p in snap.parameters():
             p.requires_grad_(False)
 
-        entry = {"step": int(step), "win_rate": 0.5, "games": 0, "state_dict": sd}
+        snap_id = self._next_id
+        self._next_id += 1
+        entry = {
+            "id": snap_id,
+            "step": int(step),
+            "win_rate": 0.5,
+            "raw_win_rate": 0.5,
+            "par_win_rate": 0.5,
+            "games": 0,
+            "state_dict": sd,
+        }
         if len(self.entries) >= self.max_size:
             self.entries.pop(0)
             self._models.pop(0)
         self.entries.append(entry)
         self._models.append(snap)
+        self._rebuild_id_map()
+        return snap_id
 
-    def sample_opponent_idx(self, rng: np.random.Generator) -> int:
-        if not self.entries:
-            return -1
+    def _sampling_probs(self) -> np.ndarray:
         weights = np.array(
             [(max(0.0, 1.0 - e["win_rate"]) ** self.power) + 0.05 for e in self.entries],
             dtype=np.float64,
         )
-        probs = weights / weights.sum()
-        return int(rng.choice(len(self.entries), p=probs))
+        return weights / weights.sum()
 
-    def record_outcome(self, idx: int, hero_win_prob: float) -> None:
+    def sample_opponent_idx(self, rng: np.random.Generator) -> int:
+        if not self.entries:
+            return -1
+        return int(rng.choice(len(self.entries), p=self._sampling_probs()))
+
+    def sample_active_ids(self, rng: np.random.Generator, k: int) -> List[int]:
+        """Sample up to k distinct opponent snapshot IDs according to PFSP priority weights."""
+        n = len(self.entries)
+        if n == 0:
+            return []
+        if k <= 0 or k >= n:
+            return [int(e["id"]) for e in self.entries]
+        chosen = rng.choice(n, size=k, replace=False, p=self._sampling_probs())
+        return [int(self.entries[int(idx)]["id"]) for idx in chosen]
+
+    def _record_at_pos(self, pos: int, hero_win_prob: float, num_players: int = 2) -> None:
+        e = self.entries[pos]
+        e["games"] += 1
+        alpha = max(0.05, 1.0 / min(e["games"], 20))
+        par = 1.0 / float(max(2, int(num_players)))
+        e["raw_win_rate"] = (1.0 - alpha) * e["raw_win_rate"] + alpha * float(hero_win_prob)
+        e["par_win_rate"] = (1.0 - alpha) * e["par_win_rate"] + alpha * par
+        e["win_rate"] = normalize_pfsp_win_rate(e["raw_win_rate"], e["par_win_rate"])
+
+    def record_outcome(self, idx: int, hero_win_prob: float, num_players: int = 2) -> None:
         if 0 <= idx < len(self.entries):
-            e = self.entries[idx]
-            e["games"] += 1
-            alpha = max(0.05, 1.0 / min(e["games"], 20))
-            e["win_rate"] = (1.0 - alpha) * e["win_rate"] + alpha * float(hero_win_prob)
+            self._record_at_pos(idx, hero_win_prob, num_players=num_players)
+
+    def record_outcome_by_id(self, snap_id: int, hero_win_prob: float, num_players: int = 2) -> None:
+        pos = self._id_to_pos.get(int(snap_id))
+        if pos is not None:
+            self._record_at_pos(pos, hero_win_prob, num_players=num_players)
 
     def get_model(self, idx: int) -> PolicyValueNet:
         return self._models[idx]
+
+    def get_model_by_id(self, snap_id: int) -> Optional[PolicyValueNet]:
+        pos = self._id_to_pos.get(int(snap_id))
+        if pos is None:
+            return None
+        return self._models[pos]
 
     def state_dict(self) -> Dict[str, Any]:
         return {
             "max_size": self.max_size,
             "power": self.power,
+            "next_id": self._next_id,
             "entries": self.entries,
         }
 
@@ -427,22 +532,33 @@ class PFSPPool:
         self.power = float(data.get("power", self.power))
         self.entries = []
         self._models = []
-        for e in data.get("entries", []):
+        max_seen_id = -1
+        for i, e in enumerate(data.get("entries", [])):
             sd = e["state_dict"]
             snap = PolicyValueNet().to(self.device)
             snap.load_state_dict(sd)
             snap.eval()
             for p in snap.parameters():
                 p.requires_grad_(False)
+            snap_id = int(e.get("id", i))
+            max_seen_id = max(max_seen_id, snap_id)
+            win_rate = float(e["win_rate"])
+            raw_wr = float(e.get("raw_win_rate", win_rate))
+            par_wr = float(e.get("par_win_rate", 0.5))
             self.entries.append(
                 {
+                    "id": snap_id,
                     "step": int(e["step"]),
-                    "win_rate": float(e["win_rate"]),
+                    "win_rate": win_rate,
+                    "raw_win_rate": raw_wr,
+                    "par_win_rate": par_wr,
                     "games": int(e["games"]),
                     "state_dict": sd,
                 }
             )
             self._models.append(snap)
+        self._next_id = int(data.get("next_id", max_seen_id + 1))
+        self._rebuild_id_map()
 
 
 def save_checkpoint(
@@ -537,7 +653,15 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
         print(f"Resumed from {resume_path} at update={start_update}, global_step={global_step}")
 
     batch_size = cfg.num_envs * cfg.num_steps
-    num_updates = max(1, math.ceil(cfg.total_steps / batch_size))
+    start_global_step = global_step
+    remaining_steps = max(0, cfg.total_steps - start_global_step)
+    extra_updates = (
+        max(1, math.ceil(cfg.total_steps / batch_size))
+        if start_global_step == 0
+        else (math.ceil(remaining_steps / batch_size) if remaining_steps > 0 else 0)
+    )
+    num_updates = start_update + extra_updates
+    schedule_steps = cfg.lr_schedule_steps if cfg.lr_schedule_steps is not None else cfg.total_steps
 
     env = fliptoons_py.VecEnv(
         num_envs=cfg.num_envs,
@@ -552,18 +676,19 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
     # Per-env episode assignment (mirror vs PFSP historical opponent)
     env_is_mirror = np.ones(cfg.num_envs, dtype=bool)
     env_hero_seat = np.zeros(cfg.num_envs, dtype=np.int32)
-    env_opp_idx = np.full(cfg.num_envs, -1, dtype=np.int32)
+    env_opp_id = np.full(cfg.num_envs, -1, dtype=np.int32)
+    active_opp_ids: List[int] = pfsp.sample_active_ids(np_rng, cfg.pfsp_active_k) if len(pfsp) > 0 else []
     curr_round = out["round_number"].copy()
 
     def assign_env_mode(i: int, n_players_i: int) -> None:
-        if len(pfsp) == 0 or np_rng.random() < cfg.mirror_prob:
+        if len(active_opp_ids) == 0 or np_rng.random() < cfg.mirror_prob:
             env_is_mirror[i] = True
             env_hero_seat[i] = 0
-            env_opp_idx[i] = -1
+            env_opp_id[i] = -1
         else:
             env_is_mirror[i] = False
             env_hero_seat[i] = int(np_rng.integers(0, n_players_i))
-            env_opp_idx[i] = pfsp.sample_opponent_idx(np_rng)
+            env_opp_id[i] = active_opp_ids[int(np_rng.integers(0, len(active_opp_ids)))]
 
     for i in range(cfg.num_envs):
         assign_env_mode(i, int(out["num_players"][i]))
@@ -596,9 +721,24 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
     history: List[Dict[str, Any]] = []
 
     for update in range(start_update + 1, num_updates + 1):
-        if cfg.anneal_lr:
-            frac = 1.0 - (update - 1.0) / float(max(1, num_updates))
-            optimizer.param_groups[0]["lr"] = max(1e-6, cfg.lr * frac)
+        cur_lr = compute_scheduled_lr(
+            base_lr=cfg.lr,
+            step=global_step,
+            schedule_steps=schedule_steps,
+            schedule=cfg.lr_schedule,
+            min_lr_frac=cfg.min_lr_frac,
+            anneal_lr=cfg.anneal_lr,
+        )
+        optimizer.param_groups[0]["lr"] = cur_lr
+        cur_ent_coef = compute_scheduled_ent_coef(
+            ent_coef=cfg.ent_coef,
+            ent_coef_end=cfg.ent_coef_end,
+            step=global_step,
+            schedule_steps=schedule_steps,
+            schedule=cfg.lr_schedule,
+        )
+        if len(pfsp) > 0:
+            active_opp_ids = pfsp.sample_active_ids(np_rng, cfg.pfsp_active_k)
 
         model.eval()
         ep_in_update = 0
@@ -625,30 +765,34 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
                 t_am = torch.from_numpy(b_action_mask[t]).to(device, non_blocking=True)
 
                 res = model.get_action_and_value(t_seat, t_glob, t_sm, t_sp, t_am)
-                actions_np = res["action"].cpu().numpy()
-                log_probs_np = res["log_prob"].cpu().numpy()
-                v_vec_np = res["v_vec"].cpu().numpy()
+                actions_t = res["action"]
 
-                # Override actions on opponent-controlled steps in PFSP games
+                # Override actions on opponent-controlled steps in PFSP games on-device (no per-ckpt syncs)
                 opp_mask = ~is_hero
                 if np.any(opp_mask):
                     opp_indices = np.nonzero(opp_mask)[0]
                     by_ckpt: Dict[int, List[int]] = {}
                     for idx_e in opp_indices:
-                        c_id = int(env_opp_idx[idx_e])
+                        c_id = int(env_opp_id[idx_e])
                         by_ckpt.setdefault(c_id, []).append(int(idx_e))
                     for c_id, idxs in by_ckpt.items():
-                        opp_model = pfsp.get_model(c_id)
-                        idx_arr = np.array(idxs, dtype=np.int64)
-                        idx_t = torch.from_numpy(idx_arr).to(device, non_blocking=True)
-                        o_res = opp_model.get_action_and_value(
+                        opp_model = pfsp.get_model_by_id(c_id)
+                        if opp_model is None:
+                            continue
+                        idx_t = torch.as_tensor(idxs, dtype=torch.long, device=device)
+                        o_out = opp_model(
                             t_seat[idx_t],
                             t_glob[idx_t],
                             t_sm[idx_t],
                             t_sp[idx_t],
-                            t_am[idx_t],
                         )
-                        actions_np[idx_arr] = o_res["action"].cpu().numpy()
+                        actions_t[idx_t] = opp_model.masked_categorical(
+                            o_out["logits"], t_am[idx_t]
+                        ).sample()
+
+                actions_np = actions_t.cpu().numpy()
+                log_probs_np = res["log_prob"].cpu().numpy()
+                v_vec_np = res["v_vec"].cpu().numpy()
 
             b_actions[t] = actions_np
             b_log_probs[t] = log_probs_np
@@ -675,9 +819,10 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
                 total_episodes += len(done_envs)
                 for idx_e in done_envs:
                     if not env_is_mirror[idx_e]:
-                        pfsp.record_outcome(
-                            int(env_opp_idx[idx_e]),
+                        pfsp.record_outcome_by_id(
+                            int(env_opp_id[idx_e]),
                             float(out["p_vec"][idx_e, env_hero_seat[idx_e]]),
+                            num_players=int(b_num_players[t, idx_e]),
                         )
                     assign_env_mode(int(idx_e), int(out["num_players"][idx_e]))
 
@@ -811,7 +956,7 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
                     + cfg.aux_ge30_coef * aux_ge30_loss
                     + cfg.aux_rem_coef * aux_rem_loss
                 )
-                loss = pg_loss - cfg.ent_coef * ent_loss + cfg.vf_coef * v_loss + aux_total
+                loss = pg_loss - cur_ent_coef * ent_loss + cfg.vf_coef * v_loss + aux_total
 
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -836,7 +981,7 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
             pfsp.add_snapshot(model, global_step)
 
         elapsed = time.perf_counter() - start_time
-        sps = (global_step - start_update * batch_size) / max(1e-6, elapsed)
+        sps = (global_step - start_global_step) / max(1e-6, elapsed)
         pfsp_mean_wr = (
             float(np.mean([e["win_rate"] for e in pfsp.entries])) if len(pfsp) > 0 else float("nan")
         )
@@ -846,6 +991,7 @@ def train(cfg: PPOConfig) -> Dict[str, Any]:
             "episodes": total_episodes,
             "sps": round(sps, 1),
             "lr": float(optimizer.param_groups[0]["lr"]),
+            "ent_coef": float(cur_ent_coef),
             "pg_loss": float(acc_pg.item() * inv_mb),
             "v_ce": float(acc_v.item() * inv_mb),
             "aux_loss": float(acc_aux.item() * inv_mb),
@@ -894,10 +1040,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--no-anneal-lr", action="store_true")
+    p.add_argument("--lr-schedule", type=str, default="cosine", choices=["cosine", "linear", "constant"])
+    p.add_argument("--min-lr-frac", type=float, default=0.05)
+    p.add_argument("--lr-schedule-steps", type=int, default=None, help="Total step horizon for LR/entropy schedule (defaults to --total-steps)")
     p.add_argument("--update-epochs", type=int, default=4)
     p.add_argument("--minibatch-size", type=int, default=512)
     p.add_argument("--clip-coef", type=float, default=0.2)
     p.add_argument("--ent-coef", type=float, default=0.015)
+    p.add_argument("--ent-coef-end", type=float, default=None, help="Optional final entropy coef annealed over schedule horizon")
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--max-grad-norm", type=float, default=0.5)
 
@@ -907,6 +1057,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--mirror-prob", type=float, default=0.85)
     p.add_argument("--pfsp-save-interval", type=int, default=10)
     p.add_argument("--pfsp-max-size", type=int, default=16)
+    p.add_argument("--pfsp-active-k", type=int, default=2, help="Active PFSP opponent snapshots sampled per update (<=0 uses full pool)")
 
     p.add_argument("--save-dir", type=str, default=".scratch/smoke")
     p.add_argument("--save-interval", type=int, default=10)
@@ -929,10 +1080,14 @@ def main() -> None:
         num_threads=args.num_threads,
         lr=args.lr,
         anneal_lr=not args.no_anneal_lr,
+        lr_schedule=args.lr_schedule,
+        min_lr_frac=args.min_lr_frac,
+        lr_schedule_steps=args.lr_schedule_steps,
         update_epochs=args.update_epochs,
         minibatch_size=args.minibatch_size,
         clip_coef=args.clip_coef,
         ent_coef=args.ent_coef,
+        ent_coef_end=args.ent_coef_end,
         vf_coef=args.vf_coef,
         max_grad_norm=args.max_grad_norm,
         lambda_gae=args.lambda_gae,
@@ -940,6 +1095,7 @@ def main() -> None:
         mirror_prob=args.mirror_prob,
         pfsp_save_interval=args.pfsp_save_interval,
         pfsp_max_size=args.pfsp_max_size,
+        pfsp_active_k=args.pfsp_active_k,
         save_dir=args.save_dir,
         save_interval=args.save_interval,
         log_interval=args.log_interval,

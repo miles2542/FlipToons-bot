@@ -13,10 +13,13 @@ from training.train_ppo import (
     backfill_aux_targets,
     compute_horse_substep_weights,
     compute_masked_ppo_policy_loss,
+    compute_scheduled_ent_coef,
+    compute_scheduled_lr,
     compute_turn_aware_gae_and_v_targets,
     compute_v_vec_ce_loss,
     load_checkpoint,
     normalize_advantages_per_n_bucket,
+    normalize_pfsp_win_rate,
     save_checkpoint,
 )
 
@@ -431,3 +434,100 @@ def test_aux_target_backfill_multiplayer_rotation_and_reset_boundary():
     np.testing.assert_allclose(fame_rel[0, 0, :3], [20.0, 35.0, 10.0])  # act=1 -> [s1, s2, s0]
     np.testing.assert_allclose(fame_rel[1, 0, :3], [35.0, 10.0, 20.0])  # act=2 -> [s2, s0, s1]
     np.testing.assert_allclose(rem[:2, 0], [1.0, 1.0])
+
+
+def test_lr_and_entropy_schedules_continuous_across_resumes():
+    base_lr = 3e-4
+    horizon = 30_000_000
+
+    # Cosine schedule: monotonic, hits exact endpoints, clamps past horizon
+    lr_0 = compute_scheduled_lr(base_lr, 0, horizon, schedule="cosine", min_lr_frac=0.05)
+    lr_5m = compute_scheduled_lr(base_lr, 5_000_000, horizon, schedule="cosine", min_lr_frac=0.05)
+    lr_15m = compute_scheduled_lr(base_lr, 15_000_000, horizon, schedule="cosine", min_lr_frac=0.05)
+    lr_30m = compute_scheduled_lr(base_lr, 30_000_000, horizon, schedule="cosine", min_lr_frac=0.05)
+    lr_40m = compute_scheduled_lr(base_lr, 40_000_000, horizon, schedule="cosine", min_lr_frac=0.05)
+
+    assert abs(lr_0 - base_lr) < 1e-12
+    assert lr_0 > lr_5m > lr_15m > lr_30m
+    assert abs(lr_15m - base_lr * 0.525) < 1e-10  # midpoint of [0.05, 1.0]
+    assert abs(lr_30m - base_lr * 0.05) < 1e-12
+    assert abs(lr_40m - lr_30m) < 1e-12
+
+    # Linear schedule with min_lr_frac=0.10
+    lin_mid = compute_scheduled_lr(base_lr, 15_000_000, horizon, schedule="linear", min_lr_frac=0.10)
+    lin_end = compute_scheduled_lr(base_lr, 30_000_000, horizon, schedule="linear", min_lr_frac=0.10)
+    assert abs(lin_mid - base_lr * 0.55) < 1e-12
+    assert abs(lin_end - base_lr * 0.10) < 1e-12
+
+    # Constant mode / anneal_lr=False
+    assert compute_scheduled_lr(base_lr, 25_000_000, horizon, schedule="constant", min_lr_frac=0.05) == base_lr
+    assert compute_scheduled_lr(base_lr, 25_000_000, horizon, schedule="cosine", min_lr_frac=0.05, anneal_lr=False) == base_lr
+
+    # Entropy schedule: constant when end is None, smooth decay when set
+    assert compute_scheduled_ent_coef(0.015, None, 15_000_000, horizon) == 0.015
+    ent_0 = compute_scheduled_ent_coef(0.015, 0.005, 0, horizon, schedule="cosine")
+    ent_mid = compute_scheduled_ent_coef(0.015, 0.005, 15_000_000, horizon, schedule="cosine")
+    ent_end = compute_scheduled_ent_coef(0.015, 0.005, horizon, horizon, schedule="cosine")
+    assert abs(ent_0 - 0.015) < 1e-12
+    assert abs(ent_mid - 0.010) < 1e-12
+    assert abs(ent_end - 0.005) < 1e-12
+
+
+def test_pfsp_par_normalization_active_k_and_eviction_safety():
+    # Direct Plackett-Luce 2P-equivalent normalization checks
+    assert abs(normalize_pfsp_win_rate(0.50, 0.50) - 0.50) < 1e-12
+    assert abs(normalize_pfsp_win_rate(0.75, 0.50) - 0.75) < 1e-12
+    assert abs(normalize_pfsp_win_rate(0.25, 0.25) - 0.50) < 1e-12  # 4P par -> 0.50
+    assert abs(normalize_pfsp_win_rate(1.0 / 3.0, 1.0 / 3.0) - 0.50) < 1e-12  # 3P par -> 0.50
+    assert abs(normalize_pfsp_win_rate(0.50, 0.25) - 0.75) < 1e-12  # 4P 2x par -> 0.75 2P-equiv
+    assert abs(normalize_pfsp_win_rate(0.0, 0.25) - 0.0) < 1e-12
+    assert abs(normalize_pfsp_win_rate(1.0, 0.25) - 1.0) < 1e-12
+
+    pool = PFSPPool(max_size=3, power=2.0)
+    m = PolicyValueNet()
+    id0 = pool.add_snapshot(m, step=1000)
+    id1 = pool.add_snapshot(m, step=2000)
+    id2 = pool.add_snapshot(m, step=3000)
+
+    # Record equal-strength outcomes in 4P (1/4 wins) on id0 -> win_rate stays ~0.50, not 0.25!
+    for i in range(40):
+        pool.record_outcome_by_id(id0, 1.0 if (i % 4 == 0) else 0.0, num_players=4)
+    assert abs(pool.entries[0]["raw_win_rate"] - 0.25) < 0.05
+    assert abs(pool.entries[0]["par_win_rate"] - 0.25) < 1e-6
+    assert abs(pool.entries[0]["win_rate"] - 0.50) < 0.08
+
+    # Make id1 easy (hero wins 95% in 2P) and id2 hard (hero wins 10% in 2P)
+    for _ in range(40):
+        pool.record_outcome_by_id(id1, 0.95, num_players=2)
+        pool.record_outcome_by_id(id2, 0.10, num_players=2)
+
+    # Active-K sampling picks K distinct IDs and prioritizes hard opponent id2 over easy id1
+    rng = np.random.default_rng(7)
+    counts = {id0: 0, id1: 0, id2: 0}
+    for _ in range(400):
+        active = pool.sample_active_ids(rng, k=2)
+        assert len(active) == 2 and len(set(active)) == 2
+        for cid in active:
+            counts[cid] += 1
+    assert counts[id2] > counts[id1] * 2
+
+    # Eviction safety: adding id3 evicts id0 without shifting id1/id2 attribution
+    id3 = pool.add_snapshot(m, step=4000)
+    assert pool.get_model_by_id(id0) is None
+    assert pool.get_model_by_id(id1) is not None
+    assert pool.get_model_by_id(id3) is not None
+    wr_id1_before = pool.entries[0]["win_rate"]
+    pool.record_outcome_by_id(id0, 0.0, num_players=2)  # evicted -> must be no-op!
+    assert pool.entries[0]["win_rate"] == wr_id1_before
+
+    # Legacy checkpoint compatibility (entries without id/raw_win_rate/par_win_rate)
+    legacy_state = {
+        "max_size": 4,
+        "power": 2.0,
+        "entries": [{"step": 5000, "win_rate": 0.42, "games": 10, "state_dict": m.state_dict()}],
+    }
+    pool2 = PFSPPool(max_size=4)
+    pool2.load_state_dict(legacy_state)
+    assert len(pool2) == 1
+    assert pool2.get_model_by_id(0) is not None
+    assert abs(pool2.entries[0]["win_rate"] - 0.42) < 1e-12
