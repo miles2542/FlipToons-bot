@@ -14,7 +14,11 @@ use fliptoons_core::eval::{elo_delta, run_crn_tournament, run_fuzz_suite, CrnTou
 use fliptoons_core::flip::simulate_single_player_flip;
 use fliptoons_core::grid::{GridCard, MAIN_SLOT_START};
 use fliptoons_core::nn::PolicyValueNet;
-use fliptoons_core::rng::{splitmix64, Xoshiro256PlusPlus};
+use fliptoons_core::rl::{
+    evaluate_terminal_win_probs, RlState, F_GLOBAL, F_SEAT, NUM_ACTIONS,
+};
+use fliptoons_core::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
+use fliptoons_core::state::MAX_PLAYERS;
 use fliptoons_core::search::{advise_search, SearchConfig};
 use fliptoons_core::solver::{
     enumerate_market_turn_candidates, evaluate_final_flip_candidates,
@@ -35,6 +39,7 @@ fn main() -> ExitCode {
         "bench" => run_bench(&args[1..]),
         "solve" => run_solve(&args[1..]),
         "fuzz" => run_fuzz(&args[1..]),
+        "diag-b5" => run_diag_b5(&args[1..]),
         other => {
             eprintln!("Unknown subcommand: {other}");
             print_usage();
@@ -45,7 +50,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--opp random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--search-preset fast|default|wide2x|wide4x|wide8x] [--hero-search-preset <preset>] [--opp-search-preset <preset>] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
+        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--opp random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--search-preset fast|default|wide2x|wide4x|wide8x] [--hero-search-preset <preset>] [--opp-search-preset <preset>] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver] [--hero-c-prior <f64>] [--opp-c-prior <f64>] [--hero-opp-tau <f32>] [--opp-opp-tau <f32>]\n  fliptoons-cli diag-b5 [--weights <path.bin>] [--states 200] [--rollouts 64] [--seat0-games-t1 2000] [--seat0-games-t0 1000] [--seed 202605] [--threads 2] [--part all|1|2]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
     );
 }
 
@@ -456,8 +461,19 @@ impl BotSpec {
                 .map_err(|e| format!("failed to read NN weights '{path}': {e}"))?;
             let net = PolicyValueNet::from_f16_bytes(&bytes)
                 .map_err(|e| format!("failed to parse FTN2 weights '{path}': {e}"))?;
+            let def_cfg = SearchConfig::default();
+            let label = if (search_cfg.c_prior - def_cfg.c_prior).abs() > 1e-12
+                || (search_cfg.opp_tau - def_cfg.opp_tau).abs() > 1e-6
+            {
+                format!(
+                    "expectimax[{search_preset_name},cp={:.3},tau={:.2}]:{path}",
+                    search_cfg.c_prior, search_cfg.opp_tau
+                )
+            } else {
+                format!("expectimax[{search_preset_name}]:{path}")
+            };
             Ok(Self::Expectimax {
-                label: format!("expectimax[{search_preset_name}]:{path}"),
+                label,
                 net: Arc::new(net),
                 cfg: search_cfg,
                 telemetry: Arc::new(Mutex::new(SearchTelemetry::default())),
@@ -542,20 +558,56 @@ fn run_bench(args: &[String]) -> ExitCode {
     let hero_preset_arg = parse_flag(args, "--hero-search-preset").unwrap_or(base_preset);
     let opp_preset_arg = parse_flag(args, "--opp-search-preset").unwrap_or(base_preset);
 
-    let (hero_preset_name, hero_search_cfg) = match parse_search_preset(hero_preset_arg) {
+    let (hero_preset_name, mut hero_search_cfg) = match parse_search_preset(hero_preset_arg) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let (opp_preset_name, opp_search_cfg) = match parse_search_preset(opp_preset_arg) {
+    let (opp_preset_name, mut opp_search_cfg) = match parse_search_preset(opp_preset_arg) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {e}");
             return ExitCode::FAILURE;
         }
     };
+    if let Some(s) = parse_flag(args, "--hero-c-prior") {
+        match s.parse::<f64>() {
+            Ok(v) => hero_search_cfg.c_prior = v,
+            Err(_) => {
+                eprintln!("Invalid --hero-c-prior value: {s}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(s) = parse_flag(args, "--opp-c-prior") {
+        match s.parse::<f64>() {
+            Ok(v) => opp_search_cfg.c_prior = v,
+            Err(_) => {
+                eprintln!("Invalid --opp-c-prior value: {s}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(s) = parse_flag(args, "--hero-opp-tau") {
+        match s.parse::<f32>() {
+            Ok(v) => hero_search_cfg.opp_tau = v,
+            Err(_) => {
+                eprintln!("Invalid --hero-opp-tau value: {s}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(s) = parse_flag(args, "--opp-opp-tau") {
+        match s.parse::<f32>() {
+            Ok(v) => opp_search_cfg.opp_tau = v,
+            Err(_) => {
+                eprintln!("Invalid --opp-opp-tau value: {s}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     let player_counts: Vec<u8> = match players_arg {
         "all" => vec![2, 3, 4],
@@ -829,4 +881,566 @@ fn run_fuzz(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn eval_rl_state(
+    net: &PolicyValueNet,
+    registry: &CardRegistry,
+    rl: &RlState,
+) -> ([f32; NUM_ACTIONS], [f64; MAX_PLAYERS], [bool; NUM_ACTIONS]) {
+    let mut x_seat = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+    let mut x_global = [0.0f32; F_GLOBAL];
+    let mut seat_mask = [false; MAX_PLAYERS];
+    rl.encode_observation(registry, &mut x_seat, &mut x_global, &mut seat_mask);
+    let mut mask = [false; NUM_ACTIONS];
+    rl.fill_action_mask(registry, &mut mask);
+    let mut logits = [0.0f32; NUM_ACTIONS];
+    let mut rel_v = [0.0f32; MAX_PLAYERS];
+    net.forward_one(
+        &x_seat,
+        &x_global,
+        &seat_mask,
+        rl.rl_subphase(),
+        &mut logits,
+        &mut rel_v,
+    );
+    let mut abs_v = [0.0f64; MAX_PLAYERS];
+    let n = rl.game.num_players as usize;
+    let active = rl.game.active_player as usize;
+    for k in 0..n {
+        abs_v[(active + k) % n] = rel_v[k] as f64;
+    }
+    (logits, abs_v, mask)
+}
+
+fn sample_policy_action(
+    logits: &[f32; NUM_ACTIONS],
+    mask: &[bool; NUM_ACTIONS],
+    temp: f32,
+    rng: &mut Xoshiro256PlusPlus,
+) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for i in 0..NUM_ACTIONS {
+        if mask[i] && logits[i] > best_val {
+            best_val = logits[i];
+            best_idx = i;
+        }
+    }
+    if temp <= 0.0 {
+        return best_idx;
+    }
+    let inv_t = 1.0f32 / temp;
+    let mut probs = [0.0f32; NUM_ACTIONS];
+    let mut sum = 0.0f32;
+    for i in 0..NUM_ACTIONS {
+        if mask[i] {
+            let p = ((logits[i] - best_val) * inv_t).exp();
+            probs[i] = p;
+            sum += p;
+        }
+    }
+    if !sum.is_finite() || sum <= 0.0 {
+        return best_idx;
+    }
+    let u = ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let mut target = (u as f32) * sum;
+    let mut last_legal = best_idx;
+    for i in 0..NUM_ACTIONS {
+        if mask[i] {
+            last_legal = i;
+            target -= probs[i];
+            if target <= 0.0 {
+                return i;
+            }
+        }
+    }
+    last_legal
+}
+
+fn entropy_nats(p: &[f64], n: usize) -> f64 {
+    let mut h = 0.0f64;
+    for &pi in &p[..n] {
+        if pi > 1e-12 {
+            h -= pi * pi.ln();
+        }
+    }
+    h
+}
+
+fn cross_entropy_nats(p: &[f64], q: &[f64], n: usize) -> f64 {
+    let mut ce = 0.0f64;
+    for i in 0..n {
+        if p[i] > 0.0 {
+            ce -= p[i] * q[i].max(1e-7).ln();
+        }
+    }
+    ce
+}
+
+fn mean_and_ci95(xs: &[f64]) -> (f64, f64) {
+    let m = xs.len();
+    if m == 0 {
+        return (0.0, 0.0);
+    }
+    let mean = xs.iter().sum::<f64>() / (m as f64);
+    if m < 2 {
+        return (mean, 0.0);
+    }
+    let var = xs.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / ((m - 1) as f64);
+    let se = (var / (m as f64)).sqrt();
+    (mean, 1.96 * se)
+}
+
+#[derive(Clone, Copy)]
+struct B5StateMetrics {
+    round: u32,
+    h_raw: f64,
+    h_corr: f64,
+    v_ce: f64,
+    kl_raw: f64,
+    kl_corr: f64,
+    var_z: f64,
+    sig_var_unbiased: f64,
+    mse_model_bayes_unbiased: f64,
+    mse_model_z: f64,
+    mae_model_pstar: f64,
+}
+
+fn print_b5_subset_row(label: &str, n: usize, rows: &[B5StateMetrics]) {
+    let m = rows.len();
+    if m == 0 {
+        return;
+    }
+    let (h_raw, h_raw_ci) = mean_and_ci95(&rows.iter().map(|r| r.h_raw).collect::<Vec<_>>());
+    let (h_corr, h_corr_ci) = mean_and_ci95(&rows.iter().map(|r| r.h_corr).collect::<Vec<_>>());
+    let (v_ce, v_ce_ci) = mean_and_ci95(&rows.iter().map(|r| r.v_ce).collect::<Vec<_>>());
+    let (kl_raw, kl_raw_ci) = mean_and_ci95(&rows.iter().map(|r| r.kl_raw).collect::<Vec<_>>());
+    let (kl_corr, kl_corr_ci) = mean_and_ci95(&rows.iter().map(|r| r.kl_corr).collect::<Vec<_>>());
+    let (mae, mae_ci) = mean_and_ci95(&rows.iter().map(|r| r.mae_model_pstar).collect::<Vec<_>>());
+
+    let var_z_mean = rows.iter().map(|r| r.var_z).sum::<f64>() / (m as f64);
+    let sig_var_mean = rows.iter().map(|r| r.sig_var_unbiased).sum::<f64>() / (m as f64);
+    let mse_mb_mean = rows.iter().map(|r| r.mse_model_bayes_unbiased).sum::<f64>() / (m as f64);
+    let mse_mz_mean = rows.iter().map(|r| r.mse_model_z).sum::<f64>() / (m as f64);
+
+    let bin_var = (1.0 / (n as f64)) * (1.0 - 1.0 / (n as f64));
+    let r2_bayes = sig_var_mean / var_z_mean.max(1e-12);
+    let r2_model = 1.0 - mse_mz_mean / var_z_mean.max(1e-12);
+    let r2_bayes_bin = sig_var_mean / bin_var;
+    let r2_model_bin = (sig_var_mean - mse_mb_mean) / bin_var;
+    let frac_captured = if sig_var_mean > 1e-12 {
+        (sig_var_mean - mse_mb_mean) / sig_var_mean
+    } else {
+        0.0
+    };
+
+    // Bootstrap 95% CI (2000 deterministic resamples) for ratio metrics r2_bayes, r2_model, frac_captured.
+    let mut b_rng = Xoshiro256PlusPlus::seed_from_u64(0xB5_B007_574A ^ (m as u64) ^ ((n as u64) << 16));
+    let n_boot = 2000usize;
+    let mut boot_r2b = Vec::with_capacity(n_boot);
+    let mut boot_r2m = Vec::with_capacity(n_boot);
+    let mut boot_cap = Vec::with_capacity(n_boot);
+    for _ in 0..n_boot {
+        let mut vz = 0.0f64;
+        let mut sv = 0.0f64;
+        let mut mb = 0.0f64;
+        let mut mz = 0.0f64;
+        for _ in 0..m {
+            let r = &rows[b_rng.gen_range_usize(m)];
+            vz += r.var_z;
+            sv += r.sig_var_unbiased;
+            mb += r.mse_model_bayes_unbiased;
+            mz += r.mse_model_z;
+        }
+        boot_r2b.push(sv / vz.max(1e-12));
+        boot_r2m.push(1.0 - mz / vz.max(1e-12));
+        boot_cap.push(if sv > 1e-12 { (sv - mb) / sv } else { 0.0 });
+    }
+    boot_r2b.sort_by(|a, b| a.total_cmp(b));
+    boot_r2m.sort_by(|a, b| a.total_cmp(b));
+    boot_cap.sort_by(|a, b| a.total_cmp(b));
+    let lo = (n_boot as f64 * 0.025) as usize;
+    let hi = (n_boot as f64 * 0.975) as usize;
+
+    println!(
+        "  [{label:7} m={m:3}] H_raw={h_raw:.4}±{h_raw_ci:.4} H_corr={h_corr:.4}±{h_corr_ci:.4} V_ce={v_ce:.4}±{v_ce_ci:.4} KL_raw={kl_raw:.4}±{kl_raw_ci:.4} KL_corr={kl_corr:.4}±{kl_corr_ci:.4} | R2_Bayes={r2_bayes:.4} [{:.4},{:.4}] R2_model={r2_model:.4} [{:.4},{:.4}] Cap={:.1}% [{:.1}%,{:.1}%] | R2_bin(B/M)={r2_bayes_bin:.4}/{r2_model_bin:.4} | sigVar={sig_var_mean:.5} mse(V,p*)={mse_mb_mean:.5} MAE={mae:.4}±{mae_ci:.4}",
+        boot_r2b[lo],
+        boot_r2b[hi],
+        boot_r2m[lo],
+        boot_r2m[hi],
+        frac_captured * 100.0,
+        boot_cap[lo] * 100.0,
+        boot_cap[hi] * 100.0,
+    );
+}
+
+fn run_diag_b5(args: &[String]) -> ExitCode {
+    let weights_path =
+        parse_flag(args, "--weights").unwrap_or("crates/fliptoons-wasm/weights/default.bin");
+    let num_states: usize = parse_flag(args, "--states")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200);
+    let num_rollouts: usize = parse_flag(args, "--rollouts")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let seat0_games_t1: usize = parse_flag(args, "--seat0-games-t1")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2000);
+    let seat0_games_t0: usize = parse_flag(args, "--seat0-games-t0")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1000);
+    let base_seed: u64 = parse_flag(args, "--seed")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(202605);
+    let threads: usize = parse_flag(args, "--threads")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(2)
+        })
+        .max(1);
+    let part = parse_flag(args, "--part").unwrap_or("all");
+
+    if num_rollouts < 2 || num_rollouts % 2 != 0 {
+        eprintln!("Error: --rollouts must be an even integer >= 2");
+        return ExitCode::FAILURE;
+    }
+
+    let bytes = match fs::read(weights_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Error reading weights '{weights_path}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let net = match PolicyValueNet::from_f16_bytes(&bytes) {
+        Ok(n) => Arc::new(n),
+        Err(e) => {
+            eprintln!("Error parsing FTN2 weights '{weights_path}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let registry = CardRegistry::default();
+
+    println!(
+        "diag-b5: weights={weights_path} states={num_states} rollouts={num_rollouts} threads={threads} seed={base_seed}"
+    );
+
+    // Part 1: Empirical Bayes R^2 / v_ce ceiling on R1-R3
+    if part == "all" || part == "1" {
+        let half = num_rollouts / 2;
+        for &n_u8 in &[2u8, 3u8, 4u8] {
+            let n = n_u8 as usize;
+            let t0 = Instant::now();
+
+            // Collect `num_states` independent states (1 per game, evenly split R1/R2/R3).
+            let mut collected: Vec<(RlState, u32, [f64; MAX_PLAYERS])> =
+                Vec::with_capacity(num_states);
+            let mut game_counter = 0u64;
+            for idx in 0..num_states {
+                let target_round = (idx % 3) as u32 + 1;
+                loop {
+                    game_counter += 1;
+                    let g_seed = splitmix64(
+                        base_seed
+                            ^ ((n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            ^ game_counter.wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                    );
+                    let m_seed = splitmix64(g_seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+                    let f_seed = splitmix64(g_seed ^ 0x5A5A_A5A5_0F0F_F0F0);
+                    let mut p_rng = Xoshiro256PlusPlus::seed_from_u64(splitmix64(g_seed ^ 0x1234));
+                    let mut rl = RlState::new(GameState::new(
+                        &registry,
+                        Season::Season2,
+                        n_u8,
+                        m_seed,
+                        f_seed,
+                    ));
+                    rl.advance_to_decision_or_terminal(&registry);
+                    let mut round_cands: Vec<(RlState, [f64; MAX_PLAYERS])> = Vec::new();
+                    while !rl.is_terminal() && rl.game.round <= target_round {
+                        let (logits, abs_v, mask) = eval_rl_state(&net, &registry, &rl);
+                        if rl.game.round == target_round {
+                            round_cands.push((rl.clone(), abs_v));
+                        }
+                        let act = sample_policy_action(&logits, &mask, 1.0, &mut p_rng);
+                        rl.step_until_decision_or_terminal(&registry, act)
+                            .expect("legal action in diag-b5 state collection");
+                    }
+                    if !round_cands.is_empty() {
+                        let pick = p_rng.gen_range_usize(round_cands.len());
+                        let (st, v_pred) = round_cands.swap_remove(pick);
+                        collected.push((st, target_round, v_pred));
+                        break;
+                    }
+                }
+            }
+
+            // Evaluate 64 independent mirror rollouts per collected state across worker threads.
+            let chunk_size = (collected.len() + threads - 1) / threads;
+            let metrics_all: Vec<B5StateMetrics> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (t_idx, chunk) in collected.chunks(chunk_size).enumerate() {
+                    let net_ref = Arc::clone(&net);
+                    let reg_ref = &registry;
+                    let start_idx = t_idx * chunk_size;
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        let p_bar = 1.0 / (n as f64);
+                        for (local_i, (base_rl, round, v_pred)) in chunk.iter().enumerate() {
+                            let s_idx = start_idx + local_i;
+                            let mut sum_a = [0.0f64; MAX_PLAYERS];
+                            let mut sum_b = [0.0f64; MAX_PLAYERS];
+                            let mut var_z_acc = 0.0f64;
+                            let mut mse_mz_acc = 0.0f64;
+
+                            for k in 0..num_rollouts {
+                                let r_seed = splitmix64(
+                                    base_seed
+                                        ^ ((n as u64) << 40)
+                                        ^ ((s_idx as u64) << 16)
+                                        ^ (k as u64)
+                                        ^ 0xB5B5_0001_0000_0000,
+                                );
+                                let m_seed = splitmix64(r_seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+                                let f_seed = splitmix64(r_seed ^ 0x5A5A_A5A5_0F0F_F0F0);
+                                let mut p_rng = Xoshiro256PlusPlus::seed_from_u64(splitmix64(
+                                    r_seed ^ 0x1357_9BDF_2468_ACE0,
+                                ));
+                                let term_seed = splitmix64(r_seed ^ 0xCAFE_BABE_DEAD_BEEF);
+
+                                let mut st = base_rl.clone();
+                                st.game.rng = SplitRng::new(m_seed, f_seed);
+                                st.game.toon_deck.shuffle(&mut st.game.rng.market_rng);
+                                for seat in 0..n {
+                                    let mut d_rng = Xoshiro256PlusPlus::seed_from_u64(splitmix64(
+                                        f_seed
+                                            ^ ((seat as u64 + 1)
+                                                .wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                                    ));
+                                    st.game.players[seat].deck.shuffle(&mut d_rng);
+                                }
+
+                                while !st.is_terminal() {
+                                    let (logits, _, mask) = eval_rl_state(&net_ref, reg_ref, &st);
+                                    let act =
+                                        sample_policy_action(&logits, &mask, 1.0, &mut p_rng);
+                                    st.step_until_decision_or_terminal(reg_ref, act)
+                                        .expect("legal action in diag-b5 rollout");
+                                }
+
+                                let (z_f32, _) = evaluate_terminal_win_probs(
+                                    &st.game, reg_ref, 256, term_seed,
+                                );
+                                for seat in 0..n {
+                                    let z = z_f32[seat] as f64;
+                                    if k < half {
+                                        sum_a[seat] += z;
+                                    } else {
+                                        sum_b[seat] += z;
+                                    }
+                                    var_z_acc += (z - p_bar) * (z - p_bar);
+                                    mse_mz_acc += (z - v_pred[seat]) * (z - v_pred[seat]);
+                                }
+                            }
+
+                            let mut p_a = [0.0f64; MAX_PLAYERS];
+                            let mut p_b = [0.0f64; MAX_PLAYERS];
+                            let mut p_star = [0.0f64; MAX_PLAYERS];
+                            let inv_half = 1.0 / (half as f64);
+                            let mut sig_var = 0.0f64;
+                            let mut mse_mb = 0.0f64;
+                            let mut mae = 0.0f64;
+                            for seat in 0..n {
+                                p_a[seat] = sum_a[seat] * inv_half;
+                                p_b[seat] = sum_b[seat] * inv_half;
+                                p_star[seat] = 0.5 * (p_a[seat] + p_b[seat]);
+                                sig_var += (p_a[seat] - p_bar) * (p_b[seat] - p_bar);
+                                mse_mb +=
+                                    (v_pred[seat] - p_a[seat]) * (v_pred[seat] - p_b[seat]);
+                                mae += (v_pred[seat] - p_star[seat]).abs();
+                            }
+                            let inv_n = 1.0 / (n as f64);
+                            let inv_nk = 1.0 / ((n * num_rollouts) as f64);
+                            let h_raw = entropy_nats(&p_star, n);
+                            let h_half_avg =
+                                0.5 * (entropy_nats(&p_a, n) + entropy_nats(&p_b, n));
+                            let h_corr = 2.0 * h_raw - h_half_avg;
+                            let v_ce = cross_entropy_nats(&p_star, v_pred, n);
+
+                            out.push(B5StateMetrics {
+                                round: *round,
+                                h_raw,
+                                h_corr,
+                                v_ce,
+                                kl_raw: v_ce - h_raw,
+                                kl_corr: v_ce - h_corr,
+                                var_z: var_z_acc * inv_nk,
+                                sig_var_unbiased: sig_var * inv_n,
+                                mse_model_bayes_unbiased: mse_mb * inv_n,
+                                mse_model_z: mse_mz_acc * inv_nk,
+                                mae_model_pstar: mae * inv_n,
+                            });
+                        }
+                        out
+                    }));
+                }
+                let mut merged = Vec::with_capacity(collected.len());
+                for h in handles {
+                    merged.extend(h.join().expect("diag-b5 worker panicked"));
+                }
+                merged
+            });
+
+            let secs = t0.elapsed().as_secs_f64();
+            let uniform_ce = (n as f64).ln();
+            println!(
+                "\n=== B5 Part 1 [{n}P Season2] states={num_states} rollouts={num_rollouts} (uniform_H={uniform_ce:.4} nats) elapsed={secs:.2}s ==="
+            );
+            print_b5_subset_row("R1-R3", n, &metrics_all);
+            for r in 1..=3u32 {
+                let sub: Vec<B5StateMetrics> =
+                    metrics_all.iter().copied().filter(|x| x.round == r).collect();
+                print_b5_subset_row(&format!("R{r}"), n, &sub);
+            }
+        }
+    }
+
+    // Part 2: 4P Seat-0 True Edge vs Calibration Residual Audit
+    if part == "all" || part == "2" {
+        let configs = [
+            ("temp=1.0", 1.0f32, seat0_games_t1),
+            ("temp=0.0", 0.0f32, seat0_games_t0),
+        ];
+        for (label, temp, n_games) in configs {
+            if n_games == 0 {
+                continue;
+            }
+            let t0 = Instant::now();
+            let chunk_size = (n_games + threads - 1) / threads;
+            let game_results: Vec<([f64; 4], [f64; 4], [f64; 4], u64)> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for t_idx in 0..threads {
+                        let start = t_idx * chunk_size;
+                        let end = ((t_idx + 1) * chunk_size).min(n_games);
+                        if start >= end {
+                            continue;
+                        }
+                        let net_ref = Arc::clone(&net);
+                        let reg_ref = &registry;
+                        handles.push(scope.spawn(move || {
+                            let mut out = Vec::with_capacity(end - start);
+                            for g in start..end {
+                                let g_seed = splitmix64(
+                                    base_seed
+                                        ^ 0x4F50_5330_0000_0000
+                                        ^ ((temp.to_bits() as u64) << 24)
+                                        ^ (g as u64),
+                                );
+                                let m_seed = splitmix64(g_seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+                                let f_seed = splitmix64(g_seed ^ 0x5A5A_A5A5_0F0F_F0F0);
+                                let mut p_rng = Xoshiro256PlusPlus::seed_from_u64(splitmix64(
+                                    g_seed ^ 0x2468_ACE0_1357_9BDF,
+                                ));
+                                let term_seed = splitmix64(g_seed ^ 0xFACE_B00C_1234_5678);
+
+                                let mut rl = RlState::new(GameState::new(
+                                    reg_ref,
+                                    Season::Season2,
+                                    4,
+                                    m_seed,
+                                    f_seed,
+                                ));
+                                rl.advance_to_decision_or_terminal(reg_ref);
+
+                                let mut v_r1 = [0.0f64; 4];
+                                let mut got_r1 = false;
+                                let mut v_sum = [0.0f64; 4];
+                                let mut dec_cnt = 0u64;
+
+                                while !rl.is_terminal() {
+                                    let (logits, abs_v, mask) =
+                                        eval_rl_state(&net_ref, reg_ref, &rl);
+                                    if !got_r1 && rl.game.round == 1 {
+                                        for s in 0..4 {
+                                            v_r1[s] = abs_v[s];
+                                        }
+                                        got_r1 = true;
+                                    }
+                                    for s in 0..4 {
+                                        v_sum[s] += abs_v[s];
+                                    }
+                                    dec_cnt += 1;
+                                    let act =
+                                        sample_policy_action(&logits, &mask, temp, &mut p_rng);
+                                    rl.step_until_decision_or_terminal(reg_ref, act)
+                                        .expect("legal action in diag-b5 part 2");
+                                }
+
+                                let (z_f32, _) = evaluate_terminal_win_probs(
+                                    &rl.game, reg_ref, 256, term_seed,
+                                );
+                                let mut z = [0.0f64; 4];
+                                let mut v_mean = [0.0f64; 4];
+                                for s in 0..4 {
+                                    z[s] = z_f32[s] as f64;
+                                    v_mean[s] = if dec_cnt > 0 {
+                                        v_sum[s] / (dec_cnt as f64)
+                                    } else {
+                                        0.25
+                                    };
+                                }
+                                out.push((z, v_r1, v_mean, dec_cnt));
+                            }
+                            out
+                        }));
+                    }
+                    let mut merged = Vec::with_capacity(n_games);
+                    for h in handles {
+                        merged.extend(h.join().expect("diag-b5 part 2 worker panicked"));
+                    }
+                    merged
+                });
+
+            let secs = t0.elapsed().as_secs_f64();
+            let total_decisions: u64 = game_results.iter().map(|r| r.3).sum();
+            println!(
+                "\n=== B5 Part 2 [4P Seat-0 Audit, {label}] games={n_games} total_decisions={total_decisions} elapsed={secs:.2}s ==="
+            );
+            for seat in 0..4usize {
+                let zs: Vec<f64> = game_results.iter().map(|r| r.0[seat]).collect();
+                let vr1s: Vec<f64> = game_results.iter().map(|r| r.1[seat]).collect();
+                let valls: Vec<f64> = game_results.iter().map(|r| r.2[seat]).collect();
+                let res_r1: Vec<f64> = game_results.iter().map(|r| r.1[seat] - r.0[seat]).collect();
+                let res_all: Vec<f64> =
+                    game_results.iter().map(|r| r.2[seat] - r.0[seat]).collect();
+
+                let (zm, zci) = mean_and_ci95(&zs);
+                let (r1m, r1ci) = mean_and_ci95(&vr1s);
+                let (am, aci) = mean_and_ci95(&valls);
+                let (rr1m, rr1ci) = mean_and_ci95(&res_r1);
+                let (ram, raci) = mean_and_ci95(&res_all);
+                let z_elo = elo_delta(zm, 4);
+                println!(
+                    "  seat {seat}: win_rate={:.2}% ± {:.2}% (elo={:+.1}) | V_r1={:.2}% ± {:.2}% | V_all={:.2}% ± {:.2}% | resid(V_r1-z)={:+.2}% ± {:.2}% | resid(V_all-z)={:+.2}% ± {:.2}%",
+                    zm * 100.0,
+                    zci * 100.0,
+                    z_elo,
+                    r1m * 100.0,
+                    r1ci * 100.0,
+                    am * 100.0,
+                    aci * 100.0,
+                    rr1m * 100.0,
+                    rr1ci * 100.0,
+                    ram * 100.0,
+                    raci * 100.0,
+                );
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
 }
