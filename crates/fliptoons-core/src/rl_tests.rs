@@ -480,3 +480,119 @@ fn rl_observation_edge_states_finite_0_unseen_0_dismissed_1_card_8p() {
     assert!(v_vec.iter().all(|v| v.is_finite() && *v >= 0.0));
     assert!((v_vec.iter().sum::<f32>() - 1.0).abs() < 1e-5);
 }
+
+#[test]
+fn rl_afterstate_capture_canonical_order_moments_and_margin() {
+    use crate::rl::{
+        compute_after_flip_moments, compute_final_fame_margin, encode_afterstate_observation,
+        AFTER_FLIP_K, AFTER_FLIP_MOMENTS_DIM,
+    };
+
+    let reg = CardRegistry::new();
+    let mut rl = RlState::new(GameState::new(&reg, Season::Season2, 3, 303, 404));
+    rl.advance_to_decision_or_terminal(&reg);
+
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(505);
+    let mut regular_after_count = 0usize;
+    let mut terminal_after_seen = false;
+    let mut non_after_count = 0usize;
+
+    for _step in 0..400 {
+        let mut mask = [false; NUM_ACTIONS];
+        rl.fill_action_mask(&reg, &mut mask);
+        let legal: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &ok)| ok.then_some(i))
+            .collect();
+        assert!(!legal.is_empty());
+        let act = legal[(rng.next_u64() as usize) % legal.len()];
+
+        let (meta, after_opt) = rl
+            .step_with_afterstate(&reg, act)
+            .expect("legal action must succeed");
+
+        if let Some(s_after) = after_opt {
+            assert!(
+                matches!(s_after.phase, Phase::Flip | Phase::FinalFlip),
+                "afterstate phase must be Flip or FinalFlip, got {:?}",
+                s_after.phase
+            );
+            for s in 0..3 {
+                assert_eq!(
+                    s_after.players[s].grid.total_cards(),
+                    0,
+                    "afterstate grids must be empty after cleanup"
+                );
+            }
+
+            let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+            let mut xg = [0.0f32; F_GLOBAL];
+            let mut sm = [false; MAX_PLAYERS];
+            encode_afterstate_observation(&s_after, &reg, &mut xs, &mut xg, &mut sm);
+            assert_eq!(sm, [true, true, true, false, false, false, false, false]);
+            // Canonical seat order: row[0] is hero indicator for perspective_seat=0,
+            // and row[2] marks first_player at its canonical seat index.
+            assert_eq!(xs[0][0], 1.0);
+            assert_eq!(xs[1][0], 0.0);
+            assert_eq!(xs[2][0], 0.0);
+            for s in 0..3 {
+                let expected_fp = if s_after.first_player as usize == s { 1.0 } else { 0.0 };
+                assert_eq!(xs[s][2], expected_fp);
+            }
+            assert!(xs.iter().flatten().all(|v| v.is_finite()));
+            assert!(xg.iter().all(|v| v.is_finite()));
+
+            let m1 = compute_after_flip_moments(&s_after, &reg, AFTER_FLIP_K, 777);
+            let m2 = compute_after_flip_moments(&s_after, &reg, AFTER_FLIP_K, 777);
+            assert_eq!(m1, m2, "after_flip_moments must be deterministic");
+            for s in 0..3 {
+                let [mean_n, std_n, p30, cond_n] = m1[s];
+                assert!(mean_n.is_finite() && std_n.is_finite() && p30.is_finite() && cond_n.is_finite());
+                assert!(std_n >= 0.0);
+                assert!((0.0..=1.0).contains(&p30));
+                if p30 == 0.0 {
+                    assert_eq!(cond_n, 0.0, "cond_mean_ge_30 must be 0 when p_ge_30 == 0");
+                } else {
+                    assert!(cond_n >= 1.0 - 1e-6, "cond_mean_ge_30/30 must be >= 1.0 when p_ge_30 > 0");
+                }
+            }
+            for s in 3..MAX_PLAYERS {
+                assert_eq!(m1[s], [0.0; AFTER_FLIP_MOMENTS_DIM]);
+            }
+
+            if meta.done {
+                assert_eq!(s_after.phase, Phase::FinalFlip);
+                terminal_after_seen = true;
+            } else {
+                assert!(meta.flip_occurred);
+                regular_after_count += 1;
+            }
+        } else {
+            assert!(!meta.done && !meta.flip_occurred);
+            non_after_count += 1;
+        }
+
+        if meta.done {
+            let (_p_vec, mean_fame) = evaluate_terminal_win_probs(&rl.game, &reg, 32, 888);
+            let margin = compute_final_fame_margin(3, &mean_fame);
+            for s in 0..3 {
+                assert!((-20.0..=20.0).contains(&margin[s]));
+                let max_opp = (0..3)
+                    .filter(|&j| j != s)
+                    .map(|j| mean_fame[j])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let expected = (mean_fame[s] - max_opp).clamp(-20.0, 20.0);
+                assert!((margin[s] - expected).abs() < 1e-6);
+            }
+            for s in 3..MAX_PLAYERS {
+                assert_eq!(margin[s], 0.0);
+            }
+            break;
+        }
+    }
+
+    assert!(regular_after_count >= 1, "must observe at least one regular round afterstate");
+    assert!(non_after_count >= 1, "must observe mid-market steps without afterstate");
+    assert!(terminal_after_seen, "must observe terminal FinalFlip afterstate on done");
+}

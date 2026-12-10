@@ -22,6 +22,8 @@ pub const ACT_HORSE_DISCARD: usize = 83;
 pub const ACT_PASS: usize = 84;
 
 pub const NUM_RL_SUBPHASES: usize = 10;
+pub const AFTER_FLIP_MOMENTS_DIM: usize = 4;
+pub const AFTER_FLIP_K: u32 = 32;
 
 /// Per-seat feature dimension:
 /// 8 scalars + 30 owned_hist + 30 owned_prop + 30 undrawn_hist + 2 deck_scalars
@@ -209,6 +211,18 @@ impl RlState {
         registry: &CardRegistry,
         action_id: usize,
     ) -> Result<StepMeta, IllegalActionReason> {
+        self.step_with_afterstate(registry, action_id)
+            .map(|(meta, _)| meta)
+    }
+
+    /// Applies one canonical action (0..85), advancing to the next decision or terminal state
+    /// while also capturing the pre-Flip Afterstate (`s_after`) right after Cleanup completes
+    /// (whenever a Market round ended and triggered a regular Flip or Final Flip).
+    pub fn step_with_afterstate(
+        &mut self,
+        registry: &CardRegistry,
+        action_id: usize,
+    ) -> Result<(StepMeta, Option<GameState>), IllegalActionReason> {
         if self.is_terminal() || action_id >= NUM_ACTIONS {
             return Err(IllegalActionReason::WrongPhase);
         }
@@ -220,9 +234,14 @@ impl RlState {
             self.apply_single_canonical_action(registry, action_id)?;
         let mut flip_occurred = false;
         let mut last_flip_fame = [0i16; MAX_PLAYERS];
+        let mut captured_afterstate: Option<GameState> = None;
 
         loop {
-            let (flipped, fames) = advance_phases_until_decision_or_final_flip(&mut self.game, registry);
+            let (flipped, fames, after) =
+                advance_phases_capturing_afterstate(&mut self.game, registry);
+            if after.is_some() {
+                captured_afterstate = after;
+            }
             if flipped {
                 flip_occurred = true;
                 last_flip_fame = fames;
@@ -230,13 +249,16 @@ impl RlState {
             }
             if self.is_terminal() {
                 self.raccoon_selected_pile = None;
-                return Ok(StepMeta {
-                    done: true,
-                    same_turn_next: false,
-                    hidden_reveal_occurred: hidden_reveal,
-                    flip_occurred,
-                    last_flip_fame,
-                });
+                return Ok((
+                    StepMeta {
+                        done: true,
+                        same_turn_next: false,
+                        hidden_reveal_occurred: hidden_reveal,
+                        flip_occurred,
+                        last_flip_fame,
+                    },
+                    captured_afterstate,
+                ));
             }
             if !matches!(self.game.subphase, SubPhase::RaccoonHire { .. }) {
                 self.raccoon_selected_pile = None;
@@ -267,13 +289,16 @@ impl RlState {
                 && self.game.round == prev_round
                 && self.game.phase == prev_phase
                 && self.game.active_player == prev_active;
-            return Ok(StepMeta {
-                done: false,
-                same_turn_next,
-                hidden_reveal_occurred: hidden_reveal,
-                flip_occurred,
-                last_flip_fame,
-            });
+            return Ok((
+                StepMeta {
+                    done: false,
+                    same_turn_next,
+                    hidden_reveal_occurred: hidden_reveal,
+                    flip_occurred,
+                    last_flip_fame,
+                },
+                captured_afterstate,
+            ));
         }
     }
 
@@ -330,8 +355,19 @@ pub fn advance_phases_until_decision_or_final_flip(
     state: &mut GameState,
     registry: &CardRegistry,
 ) -> (bool, [i16; MAX_PLAYERS]) {
+    let (flipped, fames, _) = advance_phases_capturing_afterstate(state, registry);
+    (flipped, fames)
+}
+
+/// Like `advance_phases_until_decision_or_final_flip`, but also snapshots `s_after`
+/// immediately after `resolve_cleanup` (right before the regular Flip or Final Flip executes).
+pub fn advance_phases_capturing_afterstate(
+    state: &mut GameState,
+    registry: &CardRegistry,
+) -> (bool, [i16; MAX_PLAYERS], Option<GameState>) {
     let mut flip_occurred = false;
     let mut last_flip_fame = [0i16; MAX_PLAYERS];
+    let mut afterstate: Option<GameState> = None;
     loop {
         match state.phase {
             Phase::Flip => {
@@ -351,10 +387,11 @@ pub fn advance_phases_until_decision_or_final_flip(
             }
             Phase::Cleanup => {
                 state.resolve_cleanup(registry);
+                afterstate = Some(*state);
             }
             Phase::AfterFlip | Phase::Market => {
                 if state.subphase != SubPhase::None {
-                    return (flip_occurred, last_flip_fame);
+                    return (flip_occurred, last_flip_fame, afterstate);
                 }
                 if state.phase == Phase::AfterFlip {
                     state.phase = Phase::Market;
@@ -364,7 +401,7 @@ pub fn advance_phases_until_decision_or_final_flip(
                 }
             }
             Phase::FinalFlip | Phase::GameOver => {
-                return (flip_occurred, last_flip_fame);
+                return (flip_occurred, last_flip_fame, afterstate);
             }
         }
     }
@@ -847,6 +884,17 @@ pub fn encode_observation(
     encode_observation_with_raccoon(state, registry, None, x_seat, x_global, seat_mask);
 }
 
+/// Encodes a pre-Flip Afterstate in canonical seat order `0..N-1` (`perspective_seat = 0`, zero rotation).
+pub fn encode_afterstate_observation(
+    state: &GameState,
+    registry: &CardRegistry,
+    x_seat: &mut [[f32; F_SEAT]; MAX_PLAYERS],
+    x_global: &mut [f32; F_GLOBAL],
+    seat_mask: &mut [bool; MAX_PLAYERS],
+) {
+    encode_observation_from_seat(state, registry, 0, None, x_seat, x_global, seat_mask);
+}
+
 pub fn encode_observation_with_raccoon(
     state: &GameState,
     registry: &CardRegistry,
@@ -855,8 +903,28 @@ pub fn encode_observation_with_raccoon(
     x_global: &mut [f32; F_GLOBAL],
     seat_mask: &mut [bool; MAX_PLAYERS],
 ) {
+    encode_observation_from_seat(
+        state,
+        registry,
+        state.active_player as usize,
+        raccoon_selected_pile,
+        x_seat,
+        x_global,
+        seat_mask,
+    );
+}
+
+pub fn encode_observation_from_seat(
+    state: &GameState,
+    registry: &CardRegistry,
+    perspective_seat: usize,
+    raccoon_selected_pile: Option<u8>,
+    x_seat: &mut [[f32; F_SEAT]; MAX_PLAYERS],
+    x_global: &mut [f32; F_GLOBAL],
+    seat_mask: &mut [bool; MAX_PLAYERS],
+) {
     let n = state.num_players as usize;
-    let active = state.active_player as usize;
+    let active = perspective_seat % n;
     let first = state.first_player as usize;
     let next_first = (first + 1) % n;
     let n_f = n as f32;
@@ -1446,4 +1514,199 @@ fn evaluate_coupled_joint_rollouts(
         mean_fame[s] = (fame_sum[s] * inv_m) as f32;
     }
     (p_vec, mean_fame)
+}
+
+// ============================================================================
+// Pre-Flip Afterstate Moments (32-Flip) & Terminal Fame Margin
+// ============================================================================
+
+/// Computes Rao-Blackwellized analytical moments per active seat `0..N-1` from `k_flips`
+/// deterministic Flips of `s_after`:
+/// `[mean_fame / 30.0, std_fame / 15.0, p_ge_30, cond_mean_fame_ge_30 / 30.0]`
+/// (`cond_mean_fame_ge_30 = 0.0` when `p_ge_30 == 0.0`; zeros for inactive seats `N..8`).
+pub fn compute_after_flip_moments(
+    state: &GameState,
+    registry: &CardRegistry,
+    k_flips: u32,
+    seed: u64,
+) -> [[f32; AFTER_FLIP_MOMENTS_DIM]; MAX_PLAYERS] {
+    let n = state.num_players as usize;
+    let k = k_flips.max(1);
+    let inv_k = 1.0 / (k as f64);
+    let mut out = [[0.0f32; AFTER_FLIP_MOMENTS_DIM]; MAX_PLAYERS];
+
+    if final_flips_are_independent(state) {
+        for seat in 0..n {
+            let mut base_deck = state.players[seat].deck;
+            for stack in &state.players[seat].grid.stacks {
+                for gc in stack.as_slice() {
+                    base_deck.push_bottom(gc.to_instance());
+                }
+            }
+            base_deck.canonicalize();
+            let base_dismissed = state.players[seat].dismissed;
+            let cc_bonus = if state.is_final_flip && state.critics_choice == Some(seat as u8) {
+                CRITICS_CHOICE_BONUS
+            } else {
+                0
+            };
+
+            let seat_seed = splitmix64(seed ^ ((seat as u64).wrapping_mul(0x9E3779B97F4A7C15)));
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(seat_seed);
+
+            let mut sum = 0.0f64;
+            let mut sum_sq = 0.0f64;
+            let mut ge_30_count = 0u32;
+            let mut ge_30_sum = 0.0f64;
+
+            for _ in 0..k {
+                let mut deck = base_deck;
+                deck.shuffle(&mut rng);
+                let mut grid = PlayerGrid::new();
+                let mut dismissed = base_dismissed;
+                let _ = execute_player_flip(registry, &mut deck, &mut grid, &mut dismissed, None);
+                let ctx = ScoreContext {
+                    market: &state.market,
+                    other_grids: &[],
+                    own_deck_remaining: deck.len(),
+                    own_dismissed: &dismissed,
+                };
+                let score = (score_player_grid(registry, &grid, &ctx) + cc_bonus) as f64;
+                sum += score;
+                sum_sq += score * score;
+                if score >= 30.0 {
+                    ge_30_count += 1;
+                    ge_30_sum += score;
+                }
+            }
+
+            let mean = sum * inv_k;
+            let var = (sum_sq * inv_k - mean * mean).max(0.0);
+            let std = var.sqrt();
+            let p_ge_30 = (ge_30_count as f64) * inv_k;
+            let cond_mean = if ge_30_count > 0 {
+                ge_30_sum / (ge_30_count as f64)
+            } else {
+                0.0
+            };
+            out[seat] = [
+                (mean / 30.0) as f32,
+                (std / 15.0) as f32,
+                p_ge_30 as f32,
+                (cond_mean / 30.0) as f32,
+            ];
+        }
+    } else {
+        let mut base_decks = [DeckBuf::new(); MAX_PLAYERS];
+        let mut base_dismissed = [DismissedPile::new(); MAX_PLAYERS];
+        for s in 0..n {
+            let mut d = state.players[s].deck;
+            for stack in &state.players[s].grid.stacks {
+                for gc in stack.as_slice() {
+                    d.push_bottom(gc.to_instance());
+                }
+            }
+            d.canonicalize();
+            base_decks[s] = d;
+            base_dismissed[s] = state.players[s].dismissed;
+        }
+        let mut base_toon = state.toon_deck;
+        base_toon.canonicalize();
+
+        let mut sums = [0.0f64; MAX_PLAYERS];
+        let mut sum_sqs = [0.0f64; MAX_PLAYERS];
+        let mut ge_30_counts = [0u32; MAX_PLAYERS];
+        let mut ge_30_sums = [0.0f64; MAX_PLAYERS];
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(splitmix64(seed ^ 0xA24BAED4963EE407));
+
+        for _ in 0..k {
+            let mut decks = base_decks;
+            let mut dismissed = base_dismissed;
+            let mut toon = base_toon;
+            toon.shuffle(&mut rng);
+            let mut grids = [PlayerGrid::new(); MAX_PLAYERS];
+
+            for offset in 0..n {
+                let seat = ((state.first_player as usize) + offset) % n;
+                decks[seat].shuffle(&mut rng);
+                let _ = execute_player_flip(
+                    registry,
+                    &mut decks[seat],
+                    &mut grids[seat],
+                    &mut dismissed[seat],
+                    Some(&mut toon),
+                );
+            }
+
+            for seat in 0..n {
+                let mut others_buf: [&PlayerGrid; MAX_PLAYERS] = [&grids[0]; MAX_PLAYERS];
+                let mut other_len = 0usize;
+                for o in 0..n {
+                    if o != seat {
+                        others_buf[other_len] = &grids[o];
+                        other_len += 1;
+                    }
+                }
+                let ctx = ScoreContext {
+                    market: &state.market,
+                    other_grids: &others_buf[..other_len],
+                    own_deck_remaining: decks[seat].len(),
+                    own_dismissed: &dismissed[seat],
+                };
+                let mut score = score_player_grid(registry, &grids[seat], &ctx);
+                if state.is_final_flip && state.critics_choice == Some(seat as u8) {
+                    score += CRITICS_CHOICE_BONUS;
+                }
+                let sf = score as f64;
+                sums[seat] += sf;
+                sum_sqs[seat] += sf * sf;
+                if score >= 30 {
+                    ge_30_counts[seat] += 1;
+                    ge_30_sums[seat] += sf;
+                }
+            }
+        }
+
+        for seat in 0..n {
+            let mean = sums[seat] * inv_k;
+            let var = (sum_sqs[seat] * inv_k - mean * mean).max(0.0);
+            let std = var.sqrt();
+            let p_ge_30 = (ge_30_counts[seat] as f64) * inv_k;
+            let cond_mean = if ge_30_counts[seat] > 0 {
+                ge_30_sums[seat] / (ge_30_counts[seat] as f64)
+            } else {
+                0.0
+            };
+            out[seat] = [
+                (mean / 30.0) as f32,
+                (std / 15.0) as f32,
+                p_ge_30 as f32,
+                (cond_mean / 30.0) as f32,
+            ];
+        }
+    }
+    out
+}
+
+/// Computes `(expected_final_fame[s] - max_{j != s} expected_final_fame[j]).clamp(-20.0, 20.0)`
+/// for each active seat `s in 0..num_players` (zeros for inactive seats `num_players..8`).
+#[inline]
+pub fn compute_final_fame_margin(
+    num_players: usize,
+    mean_fame: &[f32; MAX_PLAYERS],
+) -> [f32; MAX_PLAYERS] {
+    let mut margin = [0.0f32; MAX_PLAYERS];
+    if num_players <= 1 {
+        return margin;
+    }
+    for s in 0..num_players {
+        let mut max_opp = f32::NEG_INFINITY;
+        for j in 0..num_players {
+            if j != s && mean_fame[j] > max_opp {
+                max_opp = mean_fame[j];
+            }
+        }
+        margin[s] = (mean_fame[s] - max_opp).clamp(-20.0, 20.0);
+    }
+    margin
 }
