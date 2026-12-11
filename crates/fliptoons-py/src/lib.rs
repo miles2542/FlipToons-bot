@@ -6,7 +6,9 @@ use fliptoons_core::rl::{
     CARD_BINS, F_GLOBAL, F_SEAT, NUM_ACTIONS,
 };
 use fliptoons_core::rng::{splitmix64, Xoshiro256PlusPlus};
+use fliptoons_core::search_v3::{advise_search_v3, compute_completed_q_policy, SearchV3Config};
 use fliptoons_core::state::{GameState, MAX_PLAYERS};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use numpy::{
     PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3, PyUntypedArrayMethods,
@@ -726,10 +728,426 @@ pub fn nn_forward_bin<'py>(
     Ok((logits_arr, v_arr, v_after_arr))
 }
 
+struct ReanalyzeDecision {
+    obs_seat: [[f32; F_SEAT]; MAX_PLAYERS],
+    obs_global: [f32; F_GLOBAL],
+    seat_mask: [bool; MAX_PLAYERS],
+    action_mask: [bool; NUM_ACTIONS],
+    subphase: i32,
+    pi_search: [f32; NUM_ACTIONS],
+    v_search_root: [f32; MAX_PLAYERS],
+    z_game: [f32; MAX_PLAYERS],
+    active_seat: u8,
+    round_num: i32,
+    num_players: i32,
+}
+
+struct ReanalyzeAfterstate {
+    obs_seat: [[f32; F_SEAT]; MAX_PLAYERS],
+    obs_global: [f32; F_GLOBAL],
+    seat_mask: [bool; MAX_PLAYERS],
+    after_z: [f32; MAX_PLAYERS],
+}
+
+#[inline]
+fn sample_legal_action(
+    pi: &[f32; NUM_ACTIONS],
+    mask: &[bool; NUM_ACTIONS],
+    rng: &mut Xoshiro256PlusPlus,
+) -> usize {
+    let u = ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let mut cdf = 0.0f64;
+    let mut last_legal = 0usize;
+    for a in 0..NUM_ACTIONS {
+        if mask[a] {
+            last_legal = a;
+            cdf += (pi[a] as f64).max(0.0);
+            if u < cdf {
+                return a;
+            }
+        }
+    }
+    last_legal
+}
+
+#[inline]
+fn argmax_legal_action(pi: &[f32; NUM_ACTIONS], mask: &[bool; NUM_ACTIONS]) -> usize {
+    let mut best_a = 0usize;
+    let mut best_p = f32::NEG_INFINITY;
+    for a in 0..NUM_ACTIONS {
+        if mask[a] && pi[a] > best_p {
+            best_p = pi[a];
+            best_a = a;
+        }
+    }
+    best_a
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_reanalyze_game(
+    game_seed: u64,
+    season: Season,
+    mix: [f64; 4],
+    registry: &CardRegistry,
+    net: &PolicyValueNet,
+    fast_worlds: u32,
+    deep_worlds_late: u32,
+    m0_crn: f64,
+    tau_phase: f64,
+    c_scale: f64,
+) -> (Vec<ReanalyzeDecision>, Vec<ReanalyzeAfterstate>) {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(game_seed);
+    let n_players = sample_num_players(&mut rng, mix);
+    let m_seed = rng.next_u64();
+    let f_seed = rng.next_u64();
+    let mut rl = RlState::new(GameState::new(registry, season, n_players, m_seed, f_seed));
+    rl.advance_to_decision_or_terminal(registry);
+
+    let cfg_early = SearchV3Config {
+        fast_budget_ms: 500.0,
+        max_budget_ms: 500.0,
+        fast_worlds: fast_worlds.max(1),
+        max_deep_worlds: 0,
+        tau_phase,
+        m0_crn,
+        instant_flip_rollouts: 32,
+        ..SearchV3Config::default()
+    };
+    let cfg_late = SearchV3Config {
+        fast_budget_ms: 500.0,
+        max_budget_ms: if deep_worlds_late > 0 { 15_000.0 } else { 500.0 },
+        fast_worlds: fast_worlds.max(1),
+        max_deep_worlds: deep_worlds_late,
+        deep_batch_worlds: 16.min(deep_worlds_late.max(1)),
+        tau_phase,
+        m0_crn,
+        instant_flip_rollouts: 32,
+        ..SearchV3Config::default()
+    };
+
+    let mut decisions: Vec<ReanalyzeDecision> = Vec::with_capacity(48);
+    let mut afterstates: Vec<ReanalyzeAfterstate> = Vec::with_capacity(10);
+
+    let n = n_players as usize;
+    let mut guard = 0u32;
+    while !rl.is_terminal() && guard < 1024 {
+        guard += 1;
+        let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+        let mut xg = [0.0f32; F_GLOBAL];
+        let mut sm = [false; MAX_PLAYERS];
+        let mut am = [false; NUM_ACTIONS];
+        rl.encode_observation(registry, &mut xs, &mut xg, &mut sm);
+        rl.fill_action_mask(registry, &mut am);
+
+        let n_legal = am.iter().filter(|&&ok| ok).count();
+        if n_legal == 0 {
+            break;
+        }
+        let sub = rl.rl_subphase();
+
+        let mut root_logits = [0.0f32; NUM_ACTIONS];
+        let mut rel_v = [0.0f32; MAX_PLAYERS];
+        net.forward_one(&xs, &xg, &sm, sub, &mut root_logits, &mut rel_v);
+        let v_root = (rel_v[0] as f64).clamp(0.0, 1.0);
+
+        let cfg = if rl.game.round <= 3 { &cfg_early } else { &cfg_late };
+        let search_seed = rng.next_u64();
+        let advice = advise_search_v3(&rl.game, registry, net, cfg, search_seed);
+        let pi_search =
+            compute_completed_q_policy(&rl, &root_logits, &am, &advice, v_root, c_scale);
+
+        // Hero receives best candidate win_prob; remaining active seats scale proportionally from root v_vec.
+        let v_hero = advice
+            .candidates
+            .first()
+            .map(|c| c.win_prob)
+            .filter(|v| v.is_finite())
+            .unwrap_or(v_root)
+            .clamp(0.0, 1.0);
+        let rem = (1.0 - v_hero).max(0.0);
+        let mut v_search_root = [0.0f32; MAX_PLAYERS];
+        v_search_root[0] = v_hero as f32;
+        if n > 1 {
+            let opp_sum: f64 = (1..n).map(|k| (rel_v[k] as f64).max(0.0)).sum();
+            if opp_sum > 1e-8 {
+                for k in 1..n {
+                    v_search_root[k] = (rem * (rel_v[k] as f64).max(0.0) / opp_sum) as f32;
+                }
+            } else {
+                let share = (rem / ((n - 1) as f64)) as f32;
+                for k in 1..n {
+                    v_search_root[k] = share;
+                }
+            }
+        }
+
+        let active_seat = rl.game.active_player;
+        let round_num = rl.game.round as i32;
+
+        // Sample proportionally from pi_search on Rounds 1-4 for trajectory diversity, argmax on Round 5+.
+        let chosen_action = if rl.game.round <= 4 {
+            sample_legal_action(&pi_search, &am, &mut rng)
+        } else {
+            argmax_legal_action(&pi_search, &am)
+        };
+
+        decisions.push(ReanalyzeDecision {
+            obs_seat: xs,
+            obs_global: xg,
+            seat_mask: sm,
+            action_mask: am,
+            subphase: sub as i32,
+            pi_search,
+            v_search_root,
+            z_game: [0.0f32; MAX_PLAYERS],
+            active_seat,
+            round_num,
+            num_players: n_players as i32,
+        });
+
+        match rl.step_with_afterstate(registry, chosen_action) {
+            Ok((meta, after_opt)) => {
+                if let Some(s_after) = after_opt {
+                    let mut axs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                    let mut axg = [0.0f32; F_GLOBAL];
+                    let mut asm = [false; MAX_PLAYERS];
+                    encode_afterstate_observation(&s_after, registry, &mut axs, &mut axg, &mut asm);
+                    afterstates.push(ReanalyzeAfterstate {
+                        obs_seat: axs,
+                        obs_global: axg,
+                        seat_mask: asm,
+                        after_z: [0.0f32; MAX_PLAYERS],
+                    });
+                }
+                if meta.done {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let (z_abs, _) = evaluate_terminal_win_probs(&rl.game, registry, 64, rng.next_u64());
+    for dec in &mut decisions {
+        let active = dec.active_seat as usize;
+        let mut z_rot = [0.0f32; MAX_PLAYERS];
+        for k in 0..n {
+            z_rot[k] = z_abs[(active + k) % n];
+        }
+        dec.z_game = z_rot;
+    }
+    for after in &mut afterstates {
+        after.after_z = z_abs;
+    }
+
+    (decisions, afterstates)
+}
+
+/// Multi-threaded Rust Stage 2 Reanalyze self-play data generator.
+/// Runs phase-allocated `advise_search_v3` (fast-only R1-3, 2-round deepening R4+),
+/// computes Gumbel MuZero completed-Q policy targets, samples R1-4 / argmax R5+,
+/// captures pre-Flip afterstates, and backfills terminal `z_game` onto all decisions and afterstates.
+#[pyfunction]
+#[pyo3(signature = (
+    bin_bytes,
+    num_games,
+    seed=42,
+    season="s2",
+    player_mix=[0.50, 0.25, 0.20, 0.05],
+    fast_worlds=16,
+    deep_worlds_late=16,
+    m0_crn=2.0,
+    tau_phase=0.010,
+    c_scale=15.0,
+    num_threads=0
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn generate_reanalyze_batch(
+    py: Python<'_>,
+    bin_bytes: &[u8],
+    num_games: usize,
+    seed: u64,
+    season: &str,
+    player_mix: [f64; 4],
+    fast_worlds: u32,
+    deep_worlds_late: u32,
+    m0_crn: f64,
+    tau_phase: f64,
+    c_scale: f64,
+    num_threads: usize,
+) -> PyResult<Py<PyDict>> {
+    let net = PolicyValueNet::from_f16_bytes(bin_bytes).map_err(PyValueError::new_err)?;
+    let season_enum = parse_season(season)?;
+    let mix_sum: f64 = player_mix.iter().sum();
+    if mix_sum <= 0.0 || player_mix.iter().any(|&p| !p.is_finite() || p < 0.0) {
+        return Err(PyValueError::new_err("invalid player_mix probabilities"));
+    }
+    let mix = [
+        player_mix[0] / mix_sum,
+        player_mix[1] / mix_sum,
+        player_mix[2] / mix_sum,
+        player_mix[3] / mix_sum,
+    ];
+
+    let threads = if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        num_threads
+    }
+    .min(num_games.max(1));
+
+    let registry = CardRegistry::new();
+    let mut game_results: Vec<(usize, Vec<ReanalyzeDecision>, Vec<ReanalyzeAfterstate>)> =
+        py.allow_threads(|| {
+            if num_games == 0 {
+                return Vec::new();
+            }
+            let next_game = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(threads);
+                for _ in 0..threads {
+                    let next_ref = &next_game;
+                    let reg_ref = &registry;
+                    let net_ref = &net;
+                    handles.push(s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let g = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if g >= num_games {
+                                break;
+                            }
+                            let g_seed = splitmix64(
+                                seed ^ ((g as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                            );
+                            let (decs, afters) = run_single_reanalyze_game(
+                                g_seed,
+                                season_enum,
+                                mix,
+                                reg_ref,
+                                net_ref,
+                                fast_worlds,
+                                deep_worlds_late,
+                                m0_crn,
+                                tau_phase,
+                                c_scale,
+                            );
+                            local.push((g, decs, afters));
+                        }
+                        local
+                    }));
+                }
+                let mut merged = Vec::with_capacity(num_games);
+                for h in handles {
+                    merged.extend(h.join().expect("reanalyze worker thread panicked"));
+                }
+                merged.sort_unstable_by_key(|(g, _, _)| *g);
+                merged
+            })
+        });
+
+    let total_m: usize = game_results.iter().map(|(_, d, _)| d.len()).sum();
+    let total_k: usize = game_results.iter().map(|(_, _, a)| a.len()).sum();
+
+    let obs_seat = PyArray3::<f32>::zeros(py, [total_m, MAX_PLAYERS, F_SEAT], false);
+    let obs_global = PyArray2::<f32>::zeros(py, [total_m, F_GLOBAL], false);
+    let seat_mask = PyArray2::<bool>::zeros(py, [total_m, MAX_PLAYERS], false);
+    let action_mask = PyArray2::<bool>::zeros(py, [total_m, NUM_ACTIONS], false);
+    let subphase = PyArray1::<i32>::zeros(py, [total_m], false);
+    let pi_search = PyArray2::<f32>::zeros(py, [total_m, NUM_ACTIONS], false);
+    let v_search_root = PyArray2::<f32>::zeros(py, [total_m, MAX_PLAYERS], false);
+    let z_game = PyArray2::<f32>::zeros(py, [total_m, MAX_PLAYERS], false);
+    let round_num = PyArray1::<i32>::zeros(py, [total_m], false);
+    let num_players = PyArray1::<i32>::zeros(py, [total_m], false);
+
+    let after_obs_seat = PyArray3::<f32>::zeros(py, [total_k, MAX_PLAYERS, F_SEAT], false);
+    let after_obs_global = PyArray2::<f32>::zeros(py, [total_k, F_GLOBAL], false);
+    let after_seat_mask = PyArray2::<bool>::zeros(py, [total_k, MAX_PLAYERS], false);
+    let after_z = PyArray2::<f32>::zeros(py, [total_k, MAX_PLAYERS], false);
+
+    {
+        let obs_seat_s = unsafe { obs_seat.as_slice_mut()? };
+        let obs_global_s = unsafe { obs_global.as_slice_mut()? };
+        let seat_mask_s = unsafe { seat_mask.as_slice_mut()? };
+        let action_mask_s = unsafe { action_mask.as_slice_mut()? };
+        let subphase_s = unsafe { subphase.as_slice_mut()? };
+        let pi_search_s = unsafe { pi_search.as_slice_mut()? };
+        let v_search_root_s = unsafe { v_search_root.as_slice_mut()? };
+        let z_game_s = unsafe { z_game.as_slice_mut()? };
+        let round_num_s = unsafe { round_num.as_slice_mut()? };
+        let num_players_s = unsafe { num_players.as_slice_mut()? };
+
+        let after_seat_s = unsafe { after_obs_seat.as_slice_mut()? };
+        let after_global_s = unsafe { after_obs_global.as_slice_mut()? };
+        let after_sm_s = unsafe { after_seat_mask.as_slice_mut()? };
+        let after_z_s = unsafe { after_z.as_slice_mut()? };
+
+        let mut mi = 0usize;
+        let mut ki = 0usize;
+        for (_, decs, afters) in game_results.drain(..) {
+            for dec in decs {
+                let s_base = mi * MAX_PLAYERS * F_SEAT;
+                for s in 0..MAX_PLAYERS {
+                    obs_seat_s[s_base + s * F_SEAT..s_base + (s + 1) * F_SEAT]
+                        .copy_from_slice(&dec.obs_seat[s]);
+                }
+                obs_global_s[mi * F_GLOBAL..(mi + 1) * F_GLOBAL].copy_from_slice(&dec.obs_global);
+                seat_mask_s[mi * MAX_PLAYERS..(mi + 1) * MAX_PLAYERS]
+                    .copy_from_slice(&dec.seat_mask);
+                action_mask_s[mi * NUM_ACTIONS..(mi + 1) * NUM_ACTIONS]
+                    .copy_from_slice(&dec.action_mask);
+                subphase_s[mi] = dec.subphase;
+                pi_search_s[mi * NUM_ACTIONS..(mi + 1) * NUM_ACTIONS]
+                    .copy_from_slice(&dec.pi_search);
+                v_search_root_s[mi * MAX_PLAYERS..(mi + 1) * MAX_PLAYERS]
+                    .copy_from_slice(&dec.v_search_root);
+                z_game_s[mi * MAX_PLAYERS..(mi + 1) * MAX_PLAYERS].copy_from_slice(&dec.z_game);
+                round_num_s[mi] = dec.round_num;
+                num_players_s[mi] = dec.num_players;
+                mi += 1;
+            }
+            for after in afters {
+                let s_base = ki * MAX_PLAYERS * F_SEAT;
+                for s in 0..MAX_PLAYERS {
+                    after_seat_s[s_base + s * F_SEAT..s_base + (s + 1) * F_SEAT]
+                        .copy_from_slice(&after.obs_seat[s]);
+                }
+                after_global_s[ki * F_GLOBAL..(ki + 1) * F_GLOBAL]
+                    .copy_from_slice(&after.obs_global);
+                after_sm_s[ki * MAX_PLAYERS..(ki + 1) * MAX_PLAYERS]
+                    .copy_from_slice(&after.seat_mask);
+                after_z_s[ki * MAX_PLAYERS..(ki + 1) * MAX_PLAYERS]
+                    .copy_from_slice(&after.after_z);
+                ki += 1;
+            }
+        }
+    }
+
+    let d = PyDict::new(py);
+    d.set_item("obs_seat", obs_seat)?;
+    d.set_item("obs_global", obs_global)?;
+    d.set_item("seat_mask", seat_mask)?;
+    d.set_item("action_mask", action_mask)?;
+    d.set_item("subphase", subphase)?;
+    d.set_item("pi_search", pi_search)?;
+    d.set_item("v_search_root", v_search_root)?;
+    d.set_item("z_game", z_game)?;
+    d.set_item("round_num", round_num)?;
+    d.set_item("num_players", num_players)?;
+
+    d.set_item("after_obs_seat", after_obs_seat)?;
+    d.set_item("after_obs_global", after_obs_global)?;
+    d.set_item("after_seat_mask", after_seat_mask)?;
+    d.set_item("after_z", after_z)?;
+    Ok(d.unbind())
+}
+
 #[pymodule]
 fn fliptoons_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<VecEnv>()?;
     m.add_function(wrap_pyfunction!(nn_forward_bin, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_reanalyze_batch, m)?)?;
     m.add("F_SEAT", F_SEAT)?;
     m.add("F_GLOBAL", F_GLOBAL)?;
     m.add("NUM_ACTIONS", NUM_ACTIONS)?;

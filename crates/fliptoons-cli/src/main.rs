@@ -22,7 +22,7 @@ use fliptoons_core::state::MAX_PLAYERS;
 use fliptoons_core::rl::encode_afterstate_observation;
 use fliptoons_core::search::{advise_search, SearchConfig};
 use fliptoons_core::search_v3::{
-    run_flip_phase_priority_key, SearchV3Bot, SearchV3Config,
+    advise_search_v3, run_flip_phase_priority_key, SearchV3Config,
 };
 use fliptoons_core::solver::{
     enumerate_market_turn_candidates, evaluate_final_flip_candidates,
@@ -423,6 +423,62 @@ impl Bot for TelemetryExpectimaxBot {
     }
 }
 
+struct TelemetryV3Bot {
+    net: Arc<PolicyValueNet>,
+    config: SearchV3Config,
+    label: String,
+    telemetry: Arc<Mutex<SearchTelemetry>>,
+}
+
+impl TelemetryV3Bot {
+    fn new(
+        net: Arc<PolicyValueNet>,
+        config: SearchV3Config,
+        label: String,
+        telemetry: Arc<Mutex<SearchTelemetry>>,
+    ) -> Self {
+        Self {
+            net,
+            config,
+            label,
+            telemetry,
+        }
+    }
+}
+
+impl Bot for TelemetryV3Bot {
+    fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn choose_action(
+        &mut self,
+        state: &GameState,
+        registry: &CardRegistry,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> Action {
+        let search_seed = splitmix64(
+            rng.next_u64() ^ ((state.round as u64) << 16) ^ (state.active_player as u64),
+        );
+        let t0 = Instant::now();
+        let advice = advise_search_v3(state, registry, &self.net, &self.config, search_seed);
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.durations_ms.push(dt_ms);
+            t.nn_evals.push(advice.nn_evals);
+            t.rollouts.push(advice.total_rollouts);
+        }
+        if let Some(best) = advice.candidates.first() {
+            if let Some(&first) = best.actions.first() {
+                if state.is_action_legal(registry, first).is_ok() {
+                    return first;
+                }
+            }
+        }
+        state.legal_actions(registry, false)[0]
+    }
+}
+
 enum BotSpec {
     Random,
     McEv(McEvBotConfig),
@@ -441,6 +497,7 @@ enum BotSpec {
         label: String,
         net: Arc<PolicyValueNet>,
         cfg: SearchV3Config,
+        telemetry: Arc<Mutex<SearchTelemetry>>,
     },
 }
 
@@ -503,6 +560,7 @@ impl BotSpec {
                 label: format!("v3search[{mode_tag}]:{path}"),
                 net: Arc::new(net),
                 cfg: v3_cfg,
+                telemetry: Arc::new(Mutex::new(SearchTelemetry::default())),
             })
         } else {
             Err(format!("unknown bot spec '{spec}' (expected random, mc-ev, nn:<path.bin>, expectimax:<path.bin>, or v3search:<path.bin>)"))
@@ -518,18 +576,22 @@ impl BotSpec {
     }
 
     fn clear_telemetry(&self) {
-        if let Self::Expectimax { telemetry, .. } = self {
-            if let Ok(mut t) = telemetry.lock() {
-                t.clear();
+        match self {
+            Self::Expectimax { telemetry, .. } | Self::V3Search { telemetry, .. } => {
+                if let Ok(mut t) = telemetry.lock() {
+                    t.clear();
+                }
             }
+            _ => {}
         }
     }
 
     fn telemetry_summary(&self, role: &str) -> Option<String> {
-        if let Self::Expectimax { label, telemetry, .. } = self {
-            telemetry.lock().ok().and_then(|t| t.summary_line(role, label))
-        } else {
-            None
+        match self {
+            Self::Expectimax { label, telemetry, .. } | Self::V3Search { label, telemetry, .. } => {
+                telemetry.lock().ok().and_then(|t| t.summary_line(role, label))
+            }
+            _ => None,
         }
     }
 
@@ -544,10 +606,11 @@ impl BotSpec {
                 label.clone(),
                 Arc::clone(telemetry),
             )),
-            Self::V3Search { label, net, cfg } => Box::new(SearchV3Bot::new(
+            Self::V3Search { label, net, cfg, telemetry } => Box::new(TelemetryV3Bot::new(
                 Arc::clone(net),
                 *cfg,
                 label.clone(),
+                Arc::clone(telemetry),
             )),
         }
     }

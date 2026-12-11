@@ -2430,6 +2430,96 @@ pub fn advise_search_v3(
     sess.snapshot()
 }
 
+#[inline]
+fn map_root_action_to_canonical(rl: &RlState, action: Action) -> Option<usize> {
+    let hero = rl.game.active_player as usize;
+    let n = rl.game.num_players as usize;
+    match action {
+        Action::HireMarketSlot(slot) | Action::CrowChoose(Some(slot)) => {
+            Some(crate::rl::ACT_MARKET_START + slot)
+        }
+        Action::DismissGridCard { slot_idx, depth }
+        | Action::TargetGridCard(Some((slot_idx, depth))) => rl.game.players[hero].grid.stacks
+            [slot_idx]
+            .get(depth)
+            .map(|gc| {
+                crate::rl::ACT_GRID_TARGET_START
+                    + crate::rl::local_card_idx(rl.game.season, gc.card)
+            }),
+        Action::PassMarketTurn
+        | Action::CrowChoose(None)
+        | Action::TargetGridCard(None)
+        | Action::RaccoonChoose(None) => Some(ACT_PASS),
+        Action::HorseDiscardSlot(true) => Some(crate::rl::ACT_HORSE_DISCARD),
+        Action::HorseDiscardSlot(false) => Some(crate::rl::ACT_HORSE_KEEP),
+        Action::PigPlaceInDeck(Some(seat)) => {
+            let rel = (seat as usize + n - hero) % n;
+            Some(crate::rl::ACT_PIG_START + rel)
+        }
+        Action::PigPlaceInDeck(None) => Some(crate::rl::ACT_PIG_TOON_DECK),
+        Action::RaccoonChoose(Some((owner, idx))) => {
+            if let Some(sel_owner) = rl.effective_raccoon_pile() {
+                if owner == sel_owner {
+                    rl.game.players[owner as usize]
+                        .dismissed
+                        .as_slice()
+                        .get(idx)
+                        .map(|inst| {
+                            crate::rl::ACT_RACCOON_CARD_START
+                                + crate::rl::local_card_idx(rl.game.season, inst.card)
+                        })
+                } else {
+                    None
+                }
+            } else {
+                let rel = (owner as usize + n - hero) % n;
+                Some(ACT_RACCOON_PILE_START + rel)
+            }
+        }
+        Action::UndoLast => None,
+    }
+}
+
+/// Computes the Gumbel MuZero completed-Q improved policy over all legal canonical actions:
+/// evaluated root candidates use `q(a) = cand.win_prob`, un-evaluated legal actions use `q(a) = v_root`,
+/// and improved logits are `root_logits[a] + c_scale * (q(a) - v_root)` followed by a masked softmax.
+pub fn compute_completed_q_policy(
+    rl: &RlState,
+    root_logits: &[f32; NUM_ACTIONS],
+    action_mask: &[bool; NUM_ACTIONS],
+    advice: &SearchAdvice,
+    v_root: f64,
+    c_scale: f64,
+) -> [f32; NUM_ACTIONS] {
+    let mut q_eval = [None::<f64>; NUM_ACTIONS];
+    for cand in &advice.candidates {
+        if !cand.win_prob.is_finite() {
+            continue;
+        }
+        if let Some(&first_act) = cand.actions.first() {
+            if let Some(a) = map_root_action_to_canonical(rl, first_act) {
+                if a < NUM_ACTIONS && action_mask[a] {
+                    q_eval[a] = Some(match q_eval[a] {
+                        Some(prev) => prev.max(cand.win_prob),
+                        None => cand.win_prob,
+                    });
+                }
+            }
+        }
+    }
+
+    let scale = if c_scale.is_finite() { c_scale } else { 0.0 };
+    let v_base = if v_root.is_finite() { v_root } else { 0.5 };
+    let mut improved = [f32::NEG_INFINITY; NUM_ACTIONS];
+    for a in 0..NUM_ACTIONS {
+        if action_mask[a] {
+            let q_a = q_eval[a].unwrap_or(v_base);
+            improved[a] = root_logits[a] + (scale * (q_a - v_base)) as f32;
+        }
+    }
+    legal_softmax(&improved, action_mask)
+}
+
 /// `Bot` trait wrapper around `SearchSessionV3` for deterministic CLI CRN tournaments.
 #[derive(Clone, Debug)]
 pub struct SearchV3Bot {
@@ -2629,5 +2719,122 @@ mod tests {
         let final_snap = sess.snapshot();
         assert!(!final_snap.candidates.is_empty());
         assert!(final_snap.nn_evals > 1);
+    }
+
+    #[test]
+    fn completed_q_policy_sums_to_one_respects_mask_and_is_monotonic() {
+        let reg = CardRegistry::new();
+        let st = advance_to_market(&reg, 2, 404);
+        let rl = RlState::new(st);
+
+        // Synthetic controlled test: 3 legal market actions + Pass (4 legal total), equal priors.
+        let mut mask = [false; NUM_ACTIONS];
+        mask[0] = true; // HireMarketSlot(0): high win_prob
+        mask[1] = true; // HireMarketSlot(1): low win_prob
+        mask[2] = true; // HireMarketSlot(2): un-evaluated (completed with v_root)
+        mask[ACT_PASS] = true; // PassMarketTurn: medium-high win_prob
+
+        let mut logits = [0.0f32; NUM_ACTIONS];
+        logits[3] = 10.0; // Illegal action with huge logit must still get 0.0 mass.
+        logits[10] = 5.0;
+
+        let v_root = 0.50;
+        let c_scale = 15.0;
+        let advice = SearchAdvice {
+            mode: SearchMode::Expectimax1Ply,
+            active_player: st.active_player,
+            num_players: st.num_players,
+            is_final_market_turn: false,
+            num_opponents_yet_to_act: 1,
+            v_vec: [0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            current_flip_stats: FlipStats {
+                mean_fame: 10.0,
+                std_fame: 2.0,
+                p_ge_30: 0.0,
+            },
+            total_rollouts: 16,
+            nn_evals: 20,
+            stopped_early: false,
+            candidates: vec![
+                SearchCandidateAdvice {
+                    actions: vec![Action::HireMarketSlot(0)],
+                    win_prob: 0.62,
+                    score: 0.62,
+                    log_prior: -1.38,
+                    rollouts: 16,
+                    truncated_at_reveal: false,
+                    flip_stats: None,
+                },
+                SearchCandidateAdvice {
+                    actions: vec![Action::PassMarketTurn],
+                    win_prob: 0.54,
+                    score: 0.54,
+                    log_prior: -1.38,
+                    rollouts: 16,
+                    truncated_at_reveal: false,
+                    flip_stats: None,
+                },
+                SearchCandidateAdvice {
+                    actions: vec![Action::HireMarketSlot(1)],
+                    win_prob: 0.40,
+                    score: 0.40,
+                    log_prior: -1.38,
+                    rollouts: 16,
+                    truncated_at_reveal: false,
+                    flip_stats: None,
+                },
+            ],
+        };
+
+        let pi = compute_completed_q_policy(&rl, &logits, &mask, &advice, v_root, c_scale);
+        let sum: f32 = pi.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "completed-Q policy must sum to 1.0, got {sum}");
+        for a in 0..NUM_ACTIONS {
+            if !mask[a] {
+                assert_eq!(pi[a], 0.0, "illegal action {a} must have zero mass");
+            } else {
+                assert!(pi[a] > 0.0 && pi[a].is_finite(), "legal action {a} must have positive finite mass");
+            }
+        }
+        // Strict monotonicity: q(0)=0.62 > q(PASS)=0.54 > q(2)=v_root=0.50 > q(1)=0.40
+        assert!(pi[0] > pi[ACT_PASS], "higher win_prob must get strictly higher prob");
+        assert!(pi[ACT_PASS] > pi[2], "above-v_root candidate must beat baseline completion");
+        assert!(pi[2] > pi[1], "baseline completion must beat below-v_root candidate");
+
+        // Also check non-uniform prior monotonicity relative to prior (ratio pi[a] / prior[a]).
+        let mut skewed_logits = [0.0f32; NUM_ACTIONS];
+        skewed_logits[0] = -1.0;
+        skewed_logits[1] = 1.0;
+        skewed_logits[2] = 0.2;
+        skewed_logits[ACT_PASS] = -0.3;
+        let prior = legal_softmax(&skewed_logits, &mask);
+        let pi_skewed = compute_completed_q_policy(&rl, &skewed_logits, &mask, &advice, v_root, c_scale);
+        let r0 = pi_skewed[0] / prior[0];
+        let r_pass = pi_skewed[ACT_PASS] / prior[ACT_PASS];
+        let r2 = pi_skewed[2] / prior[2];
+        let r1 = pi_skewed[1] / prior[1];
+        assert!(r0 > r_pass && r_pass > r2 && r2 > r1, "likelihood ratios must be strictly monotonic in completed Q");
+        assert!((pi_skewed.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+
+        // End-to-end check on real advise_search_v3 output.
+        let net = make_dummy_net_v3();
+        let cfg = SearchV3Config::fast_only(4);
+        let real_adv = advise_search_v3(&st, &reg, &net, &cfg, 909);
+        let mut real_mask = [false; NUM_ACTIONS];
+        rl.fill_action_mask(&reg, &mut real_mask);
+        let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+        let mut xg = [0.0f32; F_GLOBAL];
+        let mut sm = [false; MAX_PLAYERS];
+        rl.encode_observation(&reg, &mut xs, &mut xg, &mut sm);
+        let mut real_logits = [0.0f32; NUM_ACTIONS];
+        let mut rel_v = [0.0f32; MAX_PLAYERS];
+        net.forward_one(&xs, &xg, &sm, rl.rl_subphase(), &mut real_logits, &mut rel_v);
+        let real_pi = compute_completed_q_policy(&rl, &real_logits, &real_mask, &real_adv, rel_v[0] as f64, 15.0);
+        assert!((real_pi.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        for a in 0..NUM_ACTIONS {
+            if !real_mask[a] {
+                assert_eq!(real_pi[a], 0.0);
+            }
+        }
     }
 }
