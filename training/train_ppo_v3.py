@@ -69,6 +69,8 @@ class PPOv3Config:
     ent_floor_late: float = 0.06  # R5-8+
     ent_early_max_round: int = 4
     beta_kl: float = 0.02
+    kl_anchor_bin: Optional[str] = None
+    beta_anchor: float = 0.0
 
     # Value & Auxiliary loss weights
     vf_dec_coef: float = 0.5
@@ -253,6 +255,24 @@ def compute_kl_to_ema_loss(
     m = valid_mask.to(kl_per_step.dtype)
     denom = m.sum()
     return torch.where(denom > 0.0, (kl_per_step * m).sum() / denom.clamp(min=1e-8), torch.zeros_like(denom))
+
+
+def load_kl_anchor_model(path: Union[str, Path], device: torch.device) -> AnchorModel:
+    """Load a frozen FTN3 or FTN2 binary anchor model onto device for KL-anchored PPO polish."""
+    anchor = load_f16_file(path).to(device).eval()
+    for p in anchor.parameters():
+        p.requires_grad_(False)
+    return anchor
+
+
+def compute_kl_anchor_loss(
+    logits: torch.Tensor,
+    anchor_logits: torch.Tensor,
+    action_mask: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Exact masked forward KL(pi_theta || pi_anchor) over legal actions."""
+    return compute_kl_to_ema_loss(logits, anchor_logits, action_mask, valid_mask)
 
 
 def compute_entropy_floor_hinge_loss(
@@ -871,6 +891,10 @@ def train(cfg: PPOv3Config) -> Dict[str, Any]:
         for p in net.parameters():
             p.requires_grad_(False)
 
+    kl_anchor_net: Optional[AnchorModel] = None
+    if cfg.kl_anchor_bin:
+        kl_anchor_net = load_kl_anchor_model(cfg.kl_anchor_bin, device)
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, eps=1e-5, weight_decay=1e-4)
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
@@ -1223,6 +1247,7 @@ def train(cfg: PPOv3Config) -> Dict[str, Any]:
         acc_ent = torch.zeros((), device=device)
         acc_ent_hinge = torch.zeros((), device=device)
         acc_kl_ema = torch.zeros((), device=device)
+        acc_kl_anchor = torch.zeros((), device=device)
         acc_approx_kl = torch.zeros((), device=device)
         acc_clip = torch.zeros((), device=device)
         all_finite = torch.tensor(True, device=device)
@@ -1269,6 +1294,13 @@ def train(cfg: PPOv3Config) -> Dict[str, Any]:
                     )
                     v_dec_loss = compute_v_vec_ce_loss(fwd["v_dec_log_probs"], mb_vt, mb_sm, mb_vw, mb_mir)
                     kl_ema_loss = compute_kl_to_ema_loss(fwd["logits"], ema_pol_out["logits"], mb_am, mb_hero)
+                    kl_anchor_loss = torch.zeros((), device=device)
+                    if kl_anchor_net is not None:
+                        with torch.no_grad():
+                            anchor_out = kl_anchor_net(mb_seat, mb_glob, mb_sm, mb_sp)
+                        kl_anchor_loss = compute_kl_anchor_loss(
+                            fwd["logits"], anchor_out["logits"], mb_am, mb_hero
+                        )
                     ent_hinge_loss = compute_entropy_floor_hinge_loss(
                         fwd["entropy"],
                         mb_am,
@@ -1326,6 +1358,7 @@ def train(cfg: PPOv3Config) -> Dict[str, Any]:
                         - cfg.ent_coef * ent_loss
                         + cfg.ent_floor_coef * ent_hinge_loss
                         + cfg.beta_kl * kl_ema_loss
+                        + (cfg.beta_anchor * kl_anchor_loss if kl_anchor_net is not None and cfg.beta_anchor > 0.0 else 0.0)
                         + cfg.vf_dec_coef * v_dec_loss
                         + cfg.vf_after_coef * v_after_loss
                         + cfg.aux_flip_coef * aux_flip_loss
@@ -1352,6 +1385,7 @@ def train(cfg: PPOv3Config) -> Dict[str, Any]:
                     acc_ent = acc_ent + ent_loss.detach()
                     acc_ent_hinge = acc_ent_hinge + ent_hinge_loss.detach()
                     acc_kl_ema = acc_kl_ema + kl_ema_loss.detach()
+                    acc_kl_anchor = acc_kl_anchor + kl_anchor_loss.detach()
                     acc_approx_kl = acc_approx_kl + approx_kl.detach()
                     acc_clip = acc_clip + clipfrac.detach()
                     mb_count += 1
@@ -1380,6 +1414,7 @@ def train(cfg: PPOv3Config) -> Dict[str, Any]:
             "entropy": float(acc_ent.item() * inv_mb),
             "ent_hinge": float(acc_ent_hinge.item() * inv_mb),
             "kl_ema": float(acc_kl_ema.item() * inv_mb),
+            "kl_anchor": float(acc_kl_anchor.item() * inv_mb),
             "approx_kl": float(acc_approx_kl.item() * inv_mb),
             "clipfrac": float(acc_clip.item() * inv_mb),
             "recent_pool": len(pool.recent_pool),
@@ -1454,6 +1489,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ent-floor-early", type=float, default=0.12)
     p.add_argument("--ent-floor-late", type=float, default=0.06)
     p.add_argument("--beta-kl", type=float, default=0.02)
+    p.add_argument("--kl-anchor-bin", type=str, default=None)
+    p.add_argument("--beta-anchor", type=float, default=0.0)
 
     p.add_argument("--vf-dec-coef", type=float, default=0.5)
     p.add_argument("--vf-after-coef", type=float, default=0.5)
@@ -1515,6 +1552,8 @@ def main() -> None:
         ent_floor_early=args.ent_floor_early,
         ent_floor_late=args.ent_floor_late,
         beta_kl=args.beta_kl,
+        kl_anchor_bin=args.kl_anchor_bin,
+        beta_anchor=args.beta_anchor,
         vf_dec_coef=args.vf_dec_coef,
         vf_after_coef=args.vf_after_coef,
         aux_flip_coef=args.aux_flip_coef,
