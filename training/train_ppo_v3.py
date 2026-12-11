@@ -851,8 +851,9 @@ def load_v3_checkpoint(
         ema_policy_net.load_state_dict(ckpt["ema_policy_state_dict"])
     else:
         ema_policy_net.load_state_dict(ckpt["model_state_dict"])
-    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-    if "scaler_state_dict" in ckpt:
+    if ckpt.get("stage") != "reanalyze_stage2" and "optimizer_state_dict" in ckpt:
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    if ckpt.get("stage") != "reanalyze_stage2" and "scaler_state_dict" in ckpt:
         scaler.load_state_dict(ckpt["scaler_state_dict"])
     if "pool_state" in ckpt:
         pool.load_state_dict(ckpt["pool_state"])
@@ -864,7 +865,7 @@ def load_v3_checkpoint(
         torch.set_rng_state(ckpt["torch_rng_state"].cpu())
     if torch.cuda.is_available() and ckpt.get("torch_cuda_rng_state") is not None:
         torch.cuda.set_rng_state_all([s.cpu() for s in ckpt["torch_cuda_rng_state"]])
-    return int(ckpt["update"]), int(ckpt["global_step"])
+    return int(ckpt.get("update", 0)), int(ckpt.get("global_step", 0))
 
 
 def train(cfg: PPOv3Config) -> Dict[str, Any]:
