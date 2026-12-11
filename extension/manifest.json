@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FlipToons BGA Advisor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Read-only Expectimax + Neural Network advisor for FlipToons on Board Game Arena (local SIMD128 WASM, zero server, zero clicks).",
   "browser_specific_settings": {
     "gecko": {
@@ -20,8 +20,12 @@
         "https://boardgamearena.com/tutorial/tutorial/frame.html?*game=fliptoons*",
         "https://*.boardgamearena.com/tutorial/tutorial/frame.html?*game=fliptoons*"
       ],
-      "js": ["content_bridge.js"],
-      "css": ["overlay.css"],
+      "js": [
+        "advisor_controller.js",
+        "board_overlay.js",
+        "advisor_panel.js",
+        "content_bridge.js"
+      ],
       "run_at": "document_idle",
       "all_frames": true
     }

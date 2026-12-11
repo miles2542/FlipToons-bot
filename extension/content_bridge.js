@@ -1,213 +1,684 @@
-(function () {
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === "object" && module.exports) {
+    module.exports = api;
+  }
+  if (typeof window !== "undefined" && typeof document !== "undefined" && !api.__skipAutoInit) {
+    api.bootstrap();
+  }
+})(typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : this, function () {
   "use strict";
 
   const MSG_SOURCE = "fliptoons-advisor-page";
-  const runtimeApi = typeof browser !== "undefined" ? browser.runtime : chrome.runtime;
+  const SLOW_SEARCH_MS = 700;
 
-  let worker = null;
-  let reqCounter = 0;
-  let overlayEl = null;
-  let lastPlayerNames = [];
-  let lastActiveSeat = 0;
-
-  function injectPageScript(relPath) {
-    return new Promise((resolve, reject) => {
-      const s = document.createElement("script");
-      s.src = runtimeApi.getURL(relPath);
-      s.onload = () => {
-        s.remove();
-        resolve();
-      };
-      s.onerror = (e) => {
-        s.remove();
-        reject(e);
-      };
-      (document.head || document.documentElement).appendChild(s);
-    });
+  function formatSignedPp(val) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return "";
+    const sign = val > 0 ? "+" : "";
+    return `${sign}${val.toFixed(1)}%`;
   }
 
-  function createAdvisorWorker() {
-    const workerUrl = runtimeApi.getURL("worker.js");
-    const glueUrl = runtimeApi.getURL("wasm/fliptoons_wasm.js");
-    const wasmUrl = runtimeApi.getURL("wasm/fliptoons_wasm_bg.wasm");
-    const bootstrap = `importScripts(${JSON.stringify(workerUrl)});`;
-    const blob = new Blob([bootstrap], { type: "application/javascript" });
-    const blobUrl = URL.createObjectURL(blob);
-    const w = new Worker(blobUrl);
-    URL.revokeObjectURL(blobUrl);
-    w.onmessage = (ev) => handleWorkerMessage(ev.data || {});
-    w.onerror = () => {
-      const el = mountOverlay();
-      el.querySelector('[data-role="timing"]').textContent = "WORKER ERR";
+  function formatPlanBDelta(staged) {
+    if (!staged) return "";
+    if (staged.metric === "win_prob") {
+      return `+${Number(staged.deltaWinPp || 0).toFixed(1)}%`;
+    }
+    return `+${Number(staged.deltaFlipEv || 0).toFixed(1)} Fame`;
+  }
+
+  function getSeatName(seat, playerNames) {
+    if (
+      typeof seat === "number" &&
+      Array.isArray(playerNames) &&
+      typeof playerNames[seat] === "string" &&
+      playerNames[seat].trim().length > 0
+    ) {
+      return playerNames[seat].trim();
+    }
+    if (typeof seat === "number" && Number.isInteger(seat)) {
+      return `Player ${seat + 1}`;
+    }
+    return "Opponent";
+  }
+
+  function actionZoneFor(kind) {
+    switch (kind) {
+      case "hire":
+      case "crow_hire":
+        return "market";
+      case "dismiss":
+      case "target_dismiss":
+        return "grid";
+      case "raccoon_hire":
+        return "modal";
+      case "pig_place":
+        return "deck";
+      case "pass":
+      case "skip":
+      case "confirm":
+      case "horse_cycle":
+        return "action_bar";
+      default:
+        return "board";
+    }
+  }
+
+  function toBoardTarget(act, activePid, playerIds, stepNum) {
+    if (!act) return null;
+    const zone = actionZoneFor(act.kind);
+    const ids = Array.isArray(playerIds) ? playerIds : [];
+    let playerId = null;
+    if (act.kind === "dismiss" || act.kind === "target_dismiss") {
+      playerId = activePid ?? null;
+    } else if (act.kind === "pig_place" || act.kind === "raccoon_hire") {
+      if (act.targetSeat !== null && act.targetSeat !== undefined && ids[act.targetSeat] != null) {
+        playerId = ids[act.targetSeat];
+      }
+    }
+
+    const slot =
+      act.kind === "dismiss" || act.kind === "target_dismiss"
+        ? act.bgaSlot !== undefined
+          ? act.bgaSlot
+          : null
+        : act.slot !== undefined
+        ? act.slot
+        : null;
+
+    return {
+      stepNum,
+      kind: act.kind,
+      zone,
+      cardId: act.cardId !== undefined && act.cardId !== null ? act.cardId : null,
+      slot,
+      depth: act.depth !== undefined ? act.depth : null,
+      playerId,
     };
-    w.postMessage({ type: "init", glueUrl, wasmUrl });
-    return { worker: w, glueUrl, wasmUrl };
   }
 
-  let workerCtx = null;
+  function toPanelViewModel(vm, offscreenState, opts) {
+    const view = vm || {};
+    const options = opts || {};
+    const slowSearchElapsed = Boolean(options.slowSearchElapsed);
+    const offscreenDir =
+      offscreenState && (offscreenState.direction === "above" || offscreenState.direction === "below")
+        ? offscreenState.direction
+        : null;
 
-  function mountOverlay() {
-    if (overlayEl) return overlayEl;
-    const el = document.createElement("div");
-    el.id = "ft-advisor-overlay";
-    el.innerHTML = `
-      <div class="ft-adv-header">
-        <span class="ft-adv-title">FlipToons Advisor</span>
-        <div class="ft-adv-badges">
-          <span class="ft-adv-badge" data-role="badge">INIT</span>
-          <button type="button" class="ft-adv-toggle" data-role="toggle" title="Collapse/Expand">−</button>
-        </div>
-      </div>
-      <div class="ft-adv-body">
-        <div class="ft-adv-metrics">
-          <div class="ft-adv-metric">
-            <span class="ft-adv-metric-label">Win Prob</span>
-            <span class="ft-adv-metric-val" data-role="win">--</span>
-          </div>
-          <div class="ft-adv-metric">
-            <span class="ft-adv-metric-label">Flip E[Fame]</span>
-            <span class="ft-adv-metric-val" data-role="ev">--</span>
-          </div>
-          <div class="ft-adv-metric">
-            <span class="ft-adv-metric-label">P(&ge;30)</span>
-            <span class="ft-adv-metric-val" data-role="p30">--</span>
-          </div>
-        </div>
-        <ol class="ft-adv-recs" data-role="recs">
-          <li class="ft-adv-rec"><span class="ft-adv-rec-text">Waiting for Market turn...</span></li>
-        </ol>
-        <div class="ft-adv-footer">
-          <span data-role="turn">Read-only · Local WASM</span>
-          <span data-role="timing"></span>
-        </div>
-      </div>
-    `;
-    const toggleBtn = el.querySelector('[data-role="toggle"]');
-    toggleBtn.addEventListener("click", () => {
-      const collapsed = el.classList.toggle("ft-collapsed");
-      toggleBtn.textContent = collapsed ? "+" : "−";
-    });
-    document.body.appendChild(el);
-    overlayEl = el;
-    return el;
-  }
-
-  function escapeHtml(str) {
-    return String(str)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-  }
-
-  function renderInstant(data) {
-    const el = mountOverlay();
-    const badge = el.querySelector('[data-role="badge"]');
-    badge.textContent = data.is_final_market_turn ? "FINAL · INSTANT" : "INSTANT";
-    badge.className = data.is_final_market_turn ? "ft-adv-badge ft-final" : "ft-adv-badge ft-instant";
-
-    el.querySelector('[data-role="win"]').textContent = `${(data.hero_win_prob * 100).toFixed(1)}%`;
-    el.querySelector('[data-role="ev"]').textContent = `${data.flip_ev.mean_fame.toFixed(1)}`;
-    el.querySelector('[data-role="p30"]').textContent = `${(data.flip_ev.p_ge_30 * 100).toFixed(0)}%`;
-
-    const recsEl = el.querySelector('[data-role="recs"]');
-    const items = (data.top_actions || []).slice(0, 3);
-    recsEl.innerHTML = items
-      .map(
-        (r, i) => `
-      <li class="ft-adv-rec${i === 0 ? " ft-best" : ""}">
-        <span class="ft-adv-rec-text">${i + 1}. ${escapeHtml(r.action.label)}</span>
-        <span class="ft-adv-rec-score">${(r.policy_prob * 100).toFixed(0)}%</span>
-      </li>`
-      )
-      .join("");
-
-    const activeName = lastPlayerNames[lastActiveSeat] || `P${lastActiveSeat + 1}`;
-    el.querySelector('[data-role="turn"]').textContent = `Turn: ${activeName}`;
-    el.querySelector('[data-role="timing"]').textContent = `NN ${data.elapsed_ms.toFixed(1)} ms`;
-  }
-
-  function renderSearch(data) {
-    const el = mountOverlay();
-    const badge = el.querySelector('[data-role="badge"]');
-    const isFinal = data.is_final_market_turn;
-    badge.textContent = isFinal ? "FINAL · SOLVED" : "SEARCH";
-    badge.className = isFinal ? "ft-adv-badge ft-final" : "ft-adv-badge ft-search";
-
-    const bestWin = data.candidates && data.candidates[0] ? data.candidates[0].win_prob : data.v_vec[data.active_player] || 0;
-    el.querySelector('[data-role="win"]').textContent = `${(bestWin * 100).toFixed(1)}%`;
-    el.querySelector('[data-role="ev"]').textContent = `${data.current_flip_ev.mean_fame.toFixed(1)}`;
-    el.querySelector('[data-role="p30"]').textContent = `${(data.current_flip_ev.p_ge_30 * 100).toFixed(0)}%`;
-
-    const recsEl = el.querySelector('[data-role="recs"]');
-    const items = (data.candidates || []).slice(0, 3);
-    recsEl.innerHTML = items
-      .map(
-        (c, i) => `
-      <li class="ft-adv-rec${i === 0 ? " ft-best" : ""}">
-        <span class="ft-adv-rec-text">${i + 1}. ${escapeHtml(c.summary)}</span>
-        <span class="ft-adv-rec-score">${(c.win_prob * 100).toFixed(1)}%</span>
-      </li>`
-      )
-      .join("");
-
-    const activeName = lastPlayerNames[lastActiveSeat] || `P${lastActiveSeat + 1}`;
-    el.querySelector('[data-role="turn"]').textContent = `Turn: ${activeName} (${data.total_rollouts} sims)`;
-    el.querySelector('[data-role="timing"]').textContent = `${data.elapsed_ms.toFixed(0)} ms`;
-  }
-
-  function handleWorkerMessage(msg) {
-    if (msg.type === "ready") {
-      const el = mountOverlay();
-      const badge = el.querySelector('[data-role="badge"]');
-      badge.textContent = msg.info && msg.info.simd128 ? "SIMD READY" : "READY";
-    } else if (msg.type === "instant" && msg.reqId === reqCounter) {
-      renderInstant(msg.data);
-    } else if (msg.type === "search" && msg.reqId === reqCounter) {
-      renderSearch(msg.data);
-    } else if (msg.type === "error") {
-      const el = mountOverlay();
-      el.querySelector('[data-role="timing"]').textContent = "ERR";
+    const rawStatus = view.status || "cold_start";
+    let lifecycle = rawStatus;
+    if (rawStatus === "calculating" && !slowSearchElapsed) {
+      lifecycle = "waiting";
+    } else if (rawStatus === "error") {
+      lifecycle = "waiting";
     }
+
+    const playerNames = Array.isArray(view.playerNames) ? view.playerNames : [];
+    const playerColors = Array.isArray(view.playerColors) ? view.playerColors : [];
+    const heroSeat = typeof view.heroSeat === "number" ? view.heroSeat : 0;
+    const activeSeat = typeof view.activeSeat === "number" ? view.activeSeat : null;
+    const isEndgame = Boolean(view.isFinalMarketTurn || view.finalFlipTriggered);
+
+    let statusText = "FLIPTOONS";
+    let statusKind = "opp";
+    if (rawStatus === "cold_start") {
+      statusText = "LOADING…";
+      statusKind = "opp";
+    } else if (rawStatus === "unsupported") {
+      statusText = "UNSUPPORTED";
+      statusKind = "opp";
+    } else if (rawStatus === "game_end") {
+      statusText = "GAME OVER";
+      statusKind = "opp";
+    } else if (rawStatus === "error") {
+      statusText = "ADVISOR ERROR";
+      statusKind = "opp";
+    } else if (view.isHeroTurn && (rawStatus === "active" || rawStatus === "calculating")) {
+      const heroLabel = view.isSpectator
+        ? `${getSeatName(heroSeat, playerNames).toUpperCase()}'S TURN`
+        : "YOUR TURN";
+      statusText = isEndgame ? `FINAL · ${heroLabel}` : heroLabel;
+      statusKind = isEndgame ? "final" : "hero";
+    } else if (rawStatus === "opponent_turn") {
+      const oppLabel =
+        activeSeat !== null
+          ? `${getSeatName(activeSeat, playerNames).toUpperCase()}'S TURN`
+          : "OPPONENT TURN";
+      statusText = isEndgame ? `FINAL · ${oppLabel}` : oppLabel;
+      statusKind = isEndgame ? "final" : "opp";
+    } else {
+      if (view.stateName === "flip" || view.stateName === "afterFlipStart") {
+        statusText = isEndgame ? "FINAL FLIP…" : "FLIPPING…";
+      } else if (typeof view.round === "number") {
+        statusText = isEndgame ? `FINAL · ROUND ${view.round}` : `ROUND ${view.round}`;
+      }
+      statusKind = isEndgame ? "final" : "opp";
+    }
+
+    const outlook = view.outlook || {};
+    const flipEvObj = outlook.projectedFlipEv || outlook.currentFlipEv || null;
+    const flipEv =
+      flipEvObj && Number.isFinite(flipEvObj.mean_fame) ? Number(flipEvObj.mean_fame) : null;
+    const hit30Prob =
+      flipEvObj && Number.isFinite(flipEvObj.p_ge_30) ? Number(flipEvObj.p_ge_30) : null;
+
+    const opponents = [];
+    const seatCount = Math.max(
+      playerNames.length,
+      playerColors.length,
+      Array.isArray(outlook.vVec) ? outlook.vVec.length : 0
+    );
+    for (let s = 0; s < seatCount; s++) {
+      if (s === heroSeat) continue;
+      opponents.push({
+        seatIndex: s,
+        name: getSeatName(s, playerNames),
+        color: playerColors[s] || "818181",
+        winProb:
+          Array.isArray(outlook.vVec) && Number.isFinite(outlook.vVec[s])
+            ? Number(outlook.vVec[s])
+            : null,
+        criticsChoice: view.criticsChoiceSeat === s,
+      });
+    }
+
+    const steps = [];
+    const completed = Array.isArray(view.completedSteps) ? view.completedSteps : [];
+    for (const c of completed) {
+      if (!c) continue;
+      steps.push({
+        completed: true,
+        kind: c.kind,
+        label: c.label || "",
+        cost: c.cost !== undefined ? c.cost : null,
+      });
+    }
+
+    const rawActions =
+      view.displayedPlan && Array.isArray(view.displayedPlan.actions)
+        ? view.displayedPlan.actions
+        : [];
+    let nextStepNum = 1;
+    for (let i = 0; i < rawActions.length; i++) {
+      const act = rawActions[i];
+      if (!act) continue;
+      if (act.isSubstep && steps.length > 0 && !steps[steps.length - 1].completed) {
+        const parent = steps[steps.length - 1];
+        if (!Array.isArray(parent.substeps)) parent.substeps = [];
+        parent.substeps.push(act.label || "");
+        continue;
+      }
+      const stepNum = nextStepNum++;
+      steps.push({
+        stepNum,
+        completed: false,
+        kind: act.kind,
+        label: act.label || "",
+        cost: act.cost !== undefined ? act.cost : null,
+        offscreen: stepNum === 1 ? offscreenDir : null,
+      });
+    }
+
+    const rawAlts = Array.isArray(view.alternatives) ? view.alternatives : [];
+    const alternatives = rawAlts.map((alt, idx) => ({
+      rank: idx + 2,
+      summary: alt && alt.summary ? alt.summary : "",
+      delta: alt && typeof alt.deltaWinPp === "number" ? alt.deltaWinPp : null,
+      deltaText:
+        alt && typeof alt.deltaWinPp === "number" ? formatSignedPp(alt.deltaWinPp) : "",
+    }));
+
+    let planB = null;
+    if (view.stagedUpgrade) {
+      const firstAct =
+        Array.isArray(view.stagedUpgrade.formattedActions) &&
+        view.stagedUpgrade.formattedActions.length > 0
+          ? view.stagedUpgrade.formattedActions[0]
+          : null;
+      planB = {
+        kind: firstAct ? firstAct.kind : "hire",
+        deltaText: formatPlanBDelta(view.stagedUpgrade),
+        headline: view.stagedUpgrade.label || (firstAct ? firstAct.label : ""),
+      };
+    }
+
+    let offPlanNote = null;
+    if (view.playedMove) {
+      offPlanNote = {
+        label: view.playedMove.label || "",
+        deltaText:
+          typeof view.playedMove.deltaWinPp === "number"
+            ? ` (${formatSignedPp(view.playedMove.deltaWinPp)})`
+            : "",
+      };
+    }
+
+    const ctrlSettings = view.settings || {};
+    const seats = [];
+    for (let s = 0; s < seatCount; s++) {
+      seats.push({ seatIndex: s, name: getSeatName(s, playerNames) });
+    }
+
+    let emptyMessage = "Waiting for market turn…";
+    if (rawStatus === "error") {
+      emptyMessage = view.errorMessage || "Advisor error";
+    } else if (rawStatus === "calculating" && !slowSearchElapsed) {
+      emptyMessage = "Analyzing…";
+    }
+
+    const turnKey = [
+      view.round ?? 0,
+      view.phase ?? "",
+      view.subphase ?? "",
+      activeSeat ?? "",
+      completed.length,
+      view.playedMove ? view.playedMove.label : "",
+    ].join(":");
+
+    return {
+      lifecycle,
+      statusText,
+      statusKind,
+      isEndgame,
+      isFinalFlip: Boolean(view.finalFlipTriggered),
+      heroWinProb: typeof outlook.winProb === "number" ? outlook.winProb : null,
+      settled: view.deepState === "settled",
+      flipEv,
+      hit30Prob,
+      heroHasCriticsChoice:
+        view.criticsChoiceSeat !== null && view.criticsChoiceSeat === heroSeat,
+      opponents,
+      offPlanNote,
+      steps,
+      truncatedAtReveal: Boolean(view.displayedPlan && view.displayedPlan.truncatedAtReveal),
+      searchProgress: view.deepDone ? 0 : Number(view.deepProgress || 0),
+      turnKey,
+      alternatives,
+      pinnedAltIndex:
+        typeof view.pinnedAltIndex === "number" ? view.pinnedAltIndex + 2 : null,
+      planB,
+      settings: {
+        opponentTurns: ctrlSettings.opponentTurns || "outlook",
+        boardHighlights: ctrlSettings.boardHighlights !== false,
+        deepSearchMs:
+          typeof ctrlSettings.deepBudgetMs === "number" ? ctrlSettings.deepBudgetMs : 2500,
+      },
+      isSpectating: Boolean(view.isSpectator),
+      seats,
+      followedSeat: heroSeat,
+      unsupportedReason: view.unsupportedReason || null,
+      emptyMessage,
+    };
   }
 
-  window.addEventListener("message", (ev) => {
-    if (ev.origin !== window.location.origin) return;
-    const msg = ev.data;
-    if (!msg || msg.source !== MSG_SOURCE || msg.type !== "decision_state") return;
+  function toBoardModel(vm, playerIds) {
+    const view = vm || {};
+    const ids = Array.isArray(playerIds) ? playerIds : [];
+    const enabled = Boolean(view.board && view.board.highlightsActive);
+    if (!enabled) {
+      return {
+        enabled: false,
+        modalMode: null,
+        steps: [],
+        planB: null,
+        previewAltIndex: null,
+        previewSteps: [],
+      };
+    }
 
-    lastPlayerNames = Array.isArray(msg.playerNames) ? msg.playerNames : [];
-    lastActiveSeat = Number(msg.state?.active_player || 0);
-    reqCounter += 1;
+    const activeSeat = typeof view.activeSeat === "number" ? view.activeSeat : view.heroSeat;
+    const activePid =
+      typeof activeSeat === "number" && ids[activeSeat] !== undefined ? ids[activeSeat] : null;
 
-    if (!workerCtx) {
+    const planAActions =
+      view.planA && Array.isArray(view.planA.actions)
+        ? view.planA.actions
+        : Array.isArray(view.board.steps)
+        ? view.board.steps
+        : [];
+
+    const steps = [];
+    let stepNum = 1;
+    for (let i = 0; i < planAActions.length; i++) {
+      const act = planAActions[i];
+      if (!act) continue;
+      if (stepNum > 3) break;
+      steps.push(toBoardTarget(act, activePid, ids, stepNum));
+      stepNum += 1;
+    }
+
+    let previewAltIndex = null;
+    let previewSteps = [];
+    const altIdx =
+      typeof view.hoveredAltIndex === "number"
+        ? view.hoveredAltIndex
+        : typeof view.pinnedAltIndex === "number"
+        ? view.pinnedAltIndex
+        : null;
+    if (
+      altIdx !== null &&
+      Array.isArray(view.alternatives) &&
+      view.alternatives[altIdx] &&
+      Array.isArray(view.alternatives[altIdx].actions)
+    ) {
+      previewAltIndex = altIdx + 2;
+      const altActions = view.alternatives[altIdx].actions;
+      for (let i = 0; i < altActions.length && i < 3; i++) {
+        const target = toBoardTarget(altActions[i], activePid, ids, i + 1);
+        if (target) {
+          target.altRank = previewAltIndex;
+          previewSteps.push(target);
+        }
+      }
+    }
+
+    let planB = null;
+    if (view.board.orStep && view.stagedUpgrade && previewAltIndex === null) {
+      const target = toBoardTarget(view.board.orStep, activePid, ids, 1);
+      if (target) {
+        target.deltaText = formatPlanBDelta(view.stagedUpgrade);
+        planB = target;
+      }
+    }
+
+    return {
+      enabled: true,
+      modalMode: view.subphase === "raccoon_hire" ? "raccoon_hire" : null,
+      steps,
+      planB,
+      previewAltIndex,
+      previewSteps,
+    };
+  }
+
+  function bootstrap() {
+    const runtimeApi =
+      typeof browser !== "undefined" && browser.runtime
+        ? browser.runtime
+        : typeof chrome !== "undefined" && chrome.runtime
+        ? chrome.runtime
+        : null;
+    if (!runtimeApi) return;
+
+    let workerCtx = null;
+    let controller = null;
+    let panel = null;
+    let boardOverlay = null;
+    let mounted = false;
+
+    let currentPlayerIds = [];
+    let offscreenState = { direction: null, step: null };
+    let pendingSearchReqId = 0;
+    let slowSearchElapsed = false;
+    let slowSearchTimer = null;
+
+    function clearSlowSearchTimer() {
+      if (slowSearchTimer !== null) {
+        clearTimeout(slowSearchTimer);
+        slowSearchTimer = null;
+      }
+      pendingSearchReqId = 0;
+      slowSearchElapsed = false;
+    }
+
+    function armSlowSearchTimer(reqId) {
+      clearSlowSearchTimer();
+      pendingSearchReqId = reqId;
+      slowSearchElapsed = false;
+      slowSearchTimer = setTimeout(() => {
+        slowSearchTimer = null;
+        if (pendingSearchReqId === reqId && controller) {
+          slowSearchElapsed = true;
+          renderAll(controller.getViewModel());
+        }
+      }, SLOW_SEARCH_MS);
+    }
+
+    function renderAll(vm) {
+      if (!mounted || !panel || !boardOverlay) return;
+      panel.render(toPanelViewModel(vm, offscreenState, { slowSearchElapsed }));
+      boardOverlay.update(toBoardModel(vm, currentPlayerIds));
+    }
+
+    function postWorkerCancel(reqId) {
+      if (!workerCtx || !workerCtx.worker) return;
+      const msg = reqId ? { type: "cancel", reqId } : { type: "cancel" };
+      workerCtx.worker.postMessage(msg);
+    }
+
+    function createAdvisorWorker() {
+      const workerUrl = runtimeApi.getURL("worker.js");
+      const glueUrl = runtimeApi.getURL("wasm/fliptoons_wasm.js");
+      const wasmUrl = runtimeApi.getURL("wasm/fliptoons_wasm_bg.wasm");
+      const bootstrapSrc = `importScripts(${JSON.stringify(workerUrl)});`;
+      const blob = new Blob([bootstrapSrc], { type: "application/javascript" });
+      const blobUrl = URL.createObjectURL(blob);
+      const w = new Worker(blobUrl);
+      URL.revokeObjectURL(blobUrl);
+
+      w.onmessage = (ev) => {
+        const msg = ev.data || {};
+        if (!controller) return;
+        if (msg.type === "ready") {
+          controller.onWorkerReady(msg.info);
+        } else if (msg.type === "snapshot") {
+          if (msg.reqId === pendingSearchReqId) {
+            clearSlowSearchTimer();
+          }
+          controller.onSearchSnapshot(msg.reqId, msg);
+        } else if (msg.type === "error") {
+          if (!msg.reqId || msg.reqId === pendingSearchReqId) {
+            clearSlowSearchTimer();
+          }
+          controller.onSearchError(msg.reqId, msg.error);
+        }
+      };
+
+      w.onerror = (err) => {
+        clearSlowSearchTimer();
+        if (controller) {
+          controller.onSearchError(0, err && err.message ? err.message : "Worker error");
+        }
+      };
+
+      w.postMessage({ type: "init", glueUrl, wasmUrl });
+      return { worker: w, glueUrl, wasmUrl };
+    }
+
+    function ensureMounted() {
+      if (mounted) return;
+      if (
+        !window.FlipToonsAdvisorController ||
+        !window.FlipToonsAdvisorPanel ||
+        !window.FlipToonsBoardOverlay
+      ) {
+        return;
+      }
+      mounted = true;
+
+      boardOverlay = window.FlipToonsBoardOverlay.createBoardOverlay({
+        onOffscreenChange(info) {
+          const nextDir = info && info.direction ? info.direction : null;
+          if (nextDir === offscreenState.direction) return;
+          offscreenState = { direction: nextDir, step: info ? info.step : null };
+          if (controller && panel) {
+            panel.render(
+              toPanelViewModel(controller.getViewModel(), offscreenState, {
+                slowSearchElapsed,
+              })
+            );
+          }
+        },
+      });
+
+      panel = window.FlipToonsAdvisorPanel.createAdvisorPanel({
+        onHoverAlt(rank) {
+          if (!controller) return;
+          controller.setHoveredAlt(typeof rank === "number" ? rank - 2 : null);
+        },
+        onPinAlt(rank) {
+          if (!controller) return;
+          controller.setPinnedAlt(typeof rank === "number" ? rank - 2 : null);
+        },
+        onAcceptPlanB() {
+          if (!controller) return;
+          controller.acceptStagedUpgrade();
+        },
+        onDismissPlanB() {
+          if (!controller) return;
+          controller.dismissStagedUpgrade();
+        },
+        onSettingChange(key, value) {
+          if (!controller) return;
+          const mappedKey =
+            key === "deepSearchMs"
+              ? "deepBudgetMs"
+              : key === "followedSeat"
+              ? "followSeat"
+              : key;
+          controller.updateSettings({ [mappedKey]: value });
+        },
+        onFollowSeat(seatIndex) {
+          if (!controller) return;
+          controller.updateSettings({ followSeat: seatIndex });
+        },
+      });
+
+      controller = window.FlipToonsAdvisorController.createController({
+        onChange(vm) {
+          renderAll(vm);
+        },
+        onRequestSearch({ reqId, state, deepBudgetMs }) {
+          if (!workerCtx) {
+            workerCtx = createAdvisorWorker();
+          }
+          armSlowSearchTimer(reqId);
+          workerCtx.worker.postMessage({
+            type: "advise",
+            reqId,
+            glueUrl: workerCtx.glueUrl,
+            wasmUrl: workerCtx.wasmUrl,
+            state,
+            deepBudgetMs,
+          });
+        },
+        onCancelSearch({ reqId }) {
+          clearSlowSearchTimer();
+          postWorkerCancel(reqId);
+        },
+      });
+
       workerCtx = createAdvisorWorker();
-      worker = workerCtx.worker;
+      renderAll(controller.getViewModel());
     }
-    worker.postMessage({
-      type: "advise",
-      reqId: reqCounter,
-      glueUrl: workerCtx.glueUrl,
-      wasmUrl: workerCtx.wasmUrl,
-      state: msg.state,
-      budgetMs: 350,
-    });
-  });
 
-  async function init() {
-    mountOverlay();
-    workerCtx = createAdvisorWorker();
-    worker = workerCtx.worker;
-    await injectPageScript("state_tracker.js");
-    await injectPageScript("page_hook.js");
+    function injectPageScript(relPath) {
+      return new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = runtimeApi.getURL(relPath);
+        s.onload = () => {
+          s.remove();
+          resolve();
+        };
+        s.onerror = (e) => {
+          s.remove();
+          reject(e);
+        };
+        (document.head || document.documentElement).appendChild(s);
+      });
+    }
+
+    window.addEventListener("message", (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      const msg = ev.data;
+      if (!msg || msg.source !== MSG_SOURCE) return;
+
+      if (
+        msg.type !== "fliptoons_ready" &&
+        msg.type !== "decision_state" &&
+        msg.type !== "non_decision_state"
+      ) {
+        return;
+      }
+
+      if (Array.isArray(msg.playerIds)) {
+        currentPlayerIds = msg.playerIds.slice();
+      }
+
+      ensureMounted();
+      if (!controller) return;
+
+      if (msg.type === "fliptoons_ready") {
+        const isUnsupportedSeason =
+          (msg.season && msg.season !== "s2") ||
+          (Array.isArray(msg.playerIds) && msg.playerIds.length > 0 && msg.playerIds.length < 2);
+        if (isUnsupportedSeason) {
+          controller.onNonDecisionState({
+            stateName: "init",
+            mySeat: msg.mySeat,
+            playerNames: msg.playerNames,
+            playerColors: msg.playerColors,
+            state: {
+              season: msg.season || "s1",
+              players: (msg.playerIds || []).map(() => ({})),
+            },
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "decision_state") {
+        controller.onDecisionState({
+          stateName: msg.stateName,
+          mySeat: msg.mySeat,
+          playerNames: msg.playerNames,
+          playerColors: msg.playerColors,
+          clockSec: msg.clockSec,
+          state: msg.state,
+        });
+        return;
+      }
+
+      if (msg.type === "non_decision_state") {
+        clearSlowSearchTimer();
+        postWorkerCancel(null);
+        controller.onNonDecisionState({
+          stateName: msg.stateName,
+          mySeat: msg.mySeat,
+          playerNames: msg.playerNames,
+          playerColors: msg.playerColors,
+        });
+      }
+    });
+
+    window.addEventListener("pagehide", () => {
+      clearSlowSearchTimer();
+      if (workerCtx && workerCtx.worker) {
+        workerCtx.worker.terminate();
+      }
+      workerCtx = null;
+      if (boardOverlay) {
+        boardOverlay.destroy();
+        boardOverlay = null;
+      }
+      if (panel) {
+        panel.destroy();
+        panel = null;
+      }
+      controller = null;
+      mounted = false;
+    });
+
+    // Lazy mount: only inject page-world hooks on init; UI + Worker mount upon fliptoons_ready.
+    injectPageScript("state_tracker.js")
+      .then(() => injectPageScript("page_hook.js"))
+      .catch(() => {});
   }
 
-  window.addEventListener("pagehide", () => {
-    if (worker) {
-      worker.terminate();
-      worker = null;
-      workerCtx = null;
-    }
-  });
-
-  init().catch(() => {});
-})();
+  return {
+    toPanelViewModel,
+    toBoardModel,
+    toBoardTarget,
+    bootstrap,
+  };
+});

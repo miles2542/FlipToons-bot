@@ -5,6 +5,8 @@
   const MSG_SOURCE = "fliptoons-advisor-page";
   let tracker = null;
   let finalFlipActive = false;
+  let pendingEmit = null;
+  let emitScheduled = false;
 
   function compactCard(c) {
     if (!c || typeof c !== "object") return null;
@@ -17,6 +19,77 @@
       locationArg: c.locationArg ?? null,
       flipped: Boolean(c.flipped),
     };
+  }
+
+  function extractPlayerColors(g) {
+    const gdPlayers = g.gamedatas?.players || {};
+    return tracker.playerOrder.map((pid) => {
+      const raw = gdPlayers[pid]?.color;
+      if (typeof raw === "string") {
+        const cleaned = raw.trim().replace(/^#/, "");
+        if (/^[0-9a-fA-F]{6}$/.test(cleaned)) return cleaned;
+        if (/^[0-9a-fA-F]{3}$/.test(cleaned)) {
+          return (
+            cleaned[0] +
+            cleaned[0] +
+            cleaned[1] +
+            cleaned[1] +
+            cleaned[2] +
+            cleaned[2]
+          );
+        }
+      }
+      return "818181";
+    });
+  }
+
+  function getSeatContext(g) {
+    const rawPid =
+      g.player_id !== undefined && g.player_id !== null ? String(g.player_id) : null;
+    const isSpectator =
+      Boolean(g.isSpectator) || !rawPid || !tracker.pidToSeat.has(rawPid);
+    const heroPid = !isSpectator ? rawPid : null;
+    const mySeat = !isSpectator ? tracker.pidToSeat.get(rawPid) : null;
+    return {
+      mySeat,
+      heroPid,
+      isSpectator,
+      playerNames: tracker.playerNames.slice(),
+      playerColors: extractPlayerColors(g),
+      playerIds: tracker.playerOrder.slice(),
+    };
+  }
+
+  function readClockSec(pid) {
+    if (pid === null || pid === undefined || pid === "") return null;
+    const el = document.getElementById(`timeToThink_${pid}`);
+    if (!el) return null;
+    const text = (el.textContent || "").trim();
+    if (!text) return null;
+    const parts = text.split(":");
+    if (parts.length === 2) {
+      const mStr = parts[0].trim();
+      const sStr = parts[1].trim();
+      if (!/^\d+$/.test(mStr) || !/^\d+$/.test(sStr)) return null;
+      const m = Number(mStr);
+      const s = Number(sStr);
+      if (!Number.isFinite(m) || !Number.isFinite(s) || s >= 60) return null;
+      return m * 60 + s;
+    }
+    if (parts.length === 3) {
+      const hStr = parts[0].trim();
+      const mStr = parts[1].trim();
+      const sStr = parts[2].trim();
+      if (!/^\d+$/.test(hStr) || !/^\d+$/.test(mStr) || !/^\d+$/.test(sStr)) return null;
+      const h = Number(hStr);
+      const m = Number(mStr);
+      const s = Number(sStr);
+      if (!Number.isFinite(h) || !Number.isFinite(m) || !Number.isFinite(s) || m >= 60 || s >= 60) {
+        return null;
+      }
+      return h * 3600 + m * 60 + s;
+    }
+    return null;
   }
 
   function readBoardSnapshot(g) {
@@ -48,23 +121,90 @@
     };
   }
 
-  function emitAdvisorState(g, stateName) {
+  function emitReady(g) {
+    if (!tracker) return;
+    const ctx = getSeatContext(g);
+    window.postMessage(
+      {
+        source: MSG_SOURCE,
+        type: "fliptoons_ready",
+        mySeat: ctx.mySeat,
+        heroPid: ctx.heroPid,
+        isSpectator: ctx.isSpectator,
+        playerNames: ctx.playerNames,
+        playerColors: ctx.playerColors,
+        playerIds: ctx.playerIds,
+        season: tracker.season,
+      },
+      window.location.origin
+    );
+  }
+
+  function emitDecisionState(g, stateName) {
     if (!tracker) return;
     const state = tracker.toAdvisorStateInput();
-    const myPid = g.player_id !== undefined && g.player_id !== null ? String(g.player_id) : null;
-    const mySeat =
-      !g.isSpectator && myPid && tracker.pidToSeat.has(myPid) ? tracker.pidToSeat.get(myPid) : null;
+    const ctx = getSeatContext(g);
+    const activePid =
+      Number.isInteger(state.active_player) && ctx.playerIds[state.active_player]
+        ? ctx.playerIds[state.active_player]
+        : null;
+    const clockSec = readClockSec(ctx.heroPid || activePid);
     window.postMessage(
       {
         source: MSG_SOURCE,
         type: "decision_state",
         stateName,
-        mySeat,
-        playerNames: tracker.playerNames,
+        mySeat: ctx.mySeat,
+        heroPid: ctx.heroPid,
+        isSpectator: ctx.isSpectator,
+        playerNames: ctx.playerNames,
+        playerColors: ctx.playerColors,
+        playerIds: ctx.playerIds,
+        clockSec,
         state,
       },
       window.location.origin
     );
+  }
+
+  function emitNonDecisionState(g, stateName) {
+    if (!tracker) return;
+    const ctx = getSeatContext(g);
+    window.postMessage(
+      {
+        source: MSG_SOURCE,
+        type: "non_decision_state",
+        stateName,
+        activeSeat: tracker.activePlayer,
+        mySeat: ctx.mySeat,
+        isSpectator: ctx.isSpectator,
+        round: tracker.round,
+        finalFlipTriggered: Boolean(tracker.finalFlipTriggered),
+        playerNames: ctx.playerNames,
+        playerColors: ctx.playerColors,
+        playerIds: ctx.playerIds,
+      },
+      window.location.origin
+    );
+  }
+
+  function scheduleStateEmit(g, stateName, isDecision) {
+    pendingEmit = { g, stateName, isDecision };
+    if (emitScheduled) return;
+    emitScheduled = true;
+    Promise.resolve().then(() => {
+      emitScheduled = false;
+      const item = pendingEmit;
+      pendingEmit = null;
+      if (!item || !tracker) return;
+      try {
+        if (item.isDecision) {
+          emitDecisionState(item.g, item.stateName);
+        } else {
+          emitNonDecisionState(item.g, item.stateName);
+        }
+      } catch (_) {}
+    });
   }
 
   function attach(g) {
@@ -72,9 +212,13 @@
     g.__ftAdvisorAttached = true;
 
     tracker = new window.FlipToonsStateTracker();
-    finalFlipActive = Boolean(document.querySelector("#jj-final-turn-notice p") || g.gamedatas?.finalFlip);
+    finalFlipActive = Boolean(
+      document.querySelector("#jj-final-turn-notice p") || g.gamedatas?.finalFlip
+    );
     tracker.initFromGamedatas(g.gamedatas, null);
     tracker.syncFromBoardSnapshot(readBoardSnapshot(g));
+
+    emitReady(g);
 
     const nm = g.notificationManager;
     if (nm) {
@@ -116,18 +260,20 @@
         try {
           if (stateName === "gameEnd") finalFlipActive = false;
           const isDecision = tracker.applyStateEvent(stateName, stateObj, readBoardSnapshot(g));
-          if (isDecision) {
-            emitAdvisorState(g, stateName);
-          }
+          scheduleStateEmit(g, stateName, isDecision);
         } catch (_) {}
         return res;
       };
     }
 
-    // If joined mid-turn during a decision state, emit immediately (initFromGamedatas already applied it).
+    // If joined mid-turn, emit the initial settled state immediately.
     const initState = g.gamedatas?.gamestate?.name;
-    if (initState && tracker.isDecisionState(initState, g.gamedatas.gamestate)) {
-      emitAdvisorState(g, initState);
+    if (initState) {
+      if (tracker.isDecisionState(initState, g.gamedatas.gamestate)) {
+        emitDecisionState(g, initState);
+      } else {
+        emitNonDecisionState(g, initState);
+      }
     }
   }
 
