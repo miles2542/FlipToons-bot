@@ -858,9 +858,6 @@ struct RootCandV3 {
     fast_worlds: u32,
     fast_flip_stats: Option<FlipStats>,
 
-    // Final-Market 0-opps progressive MC counts (when !is_exact)
-    final_mc_counts: [u64; FAME_BINS],
-    final_mc_samples: u32,
     final_is_exact: bool,
 
     // Deep pass paired per-world arrays (strictly lockstep across active deep candidates)
@@ -1393,8 +1390,6 @@ impl SearchSessionV3 {
                     fast_v_sum: v_vec[hero as usize] as f64,
                     fast_worlds: 1,
                     fast_flip_stats: Some(current_flip_stats),
-                    final_mc_counts: [0u64; FAME_BINS],
-                    final_mc_samples: 0,
                     final_is_exact: true,
                     deep_active: false,
                     deep_search_r1: Vec::new(),
@@ -1479,8 +1474,6 @@ impl SearchSessionV3 {
                 fast_v_sum: 0.0,
                 fast_worlds: 0,
                 fast_flip_stats: None,
-                final_mc_counts: [0u64; FAME_BINS],
-                final_mc_samples: 0,
                 final_is_exact: false,
                 deep_active: false,
                 deep_search_r1: Vec::new(),
@@ -1641,56 +1634,44 @@ impl SearchSessionV3 {
             }
         }
 
-        // 2. Evaluate each candidate (apply root action + finish hero's Final Market turn greedily).
-        for ci in 0..self.candidates.len() {
-            if self.phase == SearchV3Phase::Deep && !self.candidates[ci].deep_active {
-                continue;
-            }
-            let mut st = self.sanitized_root;
-            if st.apply_action(registry, self.candidates[ci].root_action).is_err() {
-                continue;
-            }
-            let mut rl = [RlState::new(st)];
-            let w_seeds = [splitmix64(self.seed ^ 0xF1A1_0002)];
-            rollout_to_afterstate_batched(&mut rl, &w_seeds, registry, net, 0.0, &mut self.nn_evals);
-            let post = rl[0].game;
-
-            let cand_independent = self.base_independent && final_flips_are_independent(&post);
+        // Helper to evaluate a terminal Final-Market post-turn state using exact/MC PMF DP.
+        let eval_final_post = |post: &GameState,
+                               mc_flips: u32,
+                               eval_seed: u64,
+                               base_indep: bool,
+                               opp_pmfs: &[Option<SeatPmf>; MAX_PLAYERS]|
+         -> (f64, FlipStats, bool, u32) {
+            let cand_independent = base_indep && final_flips_are_independent(post);
             if cand_independent {
-                let hero_deck = build_owned_deck(&post, hero);
+                let hero_deck = build_owned_deck(post, hero);
                 let has_cc = post.critics_choice == Some(self.hero);
-                let hero_spmf = if count_unique_deck_perms_bounded(&hero_deck).is_some() {
-                    self.candidates[ci].final_is_exact = true;
-                    compute_exact_seat_pmf(
-                        registry,
-                        &hero_deck,
-                        &post.players[hero].dismissed,
-                        &post.market,
-                        has_cc,
-                    )
-                } else {
-                    all_exact = false;
-                    let already = self.candidates[ci].final_mc_samples;
-                    if target_mc > already {
-                        compute_mc_seat_pmf(
+                let (hero_spmf, is_exact) = if count_unique_deck_perms_bounded(&hero_deck).is_some()
+                {
+                    (
+                        compute_exact_seat_pmf(
                             registry,
                             &hero_deck,
                             &post.players[hero].dismissed,
                             &post.market,
                             has_cc,
-                            already,
-                            target_mc - already,
-                            splitmix64(self.seed ^ 0xF1A1_0003),
-                            hero,
-                            &mut self.candidates[ci].final_mc_counts,
-                        );
-                        self.candidates[ci].final_mc_samples = target_mc;
-                    }
-                    SeatPmf::from_counts(
-                        &self.candidates[ci].final_mc_counts,
-                        self.candidates[ci].final_mc_samples as u64,
-                        false,
+                        ),
+                        true,
                     )
+                } else {
+                    let mut counts = [0u64; FAME_BINS];
+                    compute_mc_seat_pmf(
+                        registry,
+                        &hero_deck,
+                        &post.players[hero].dismissed,
+                        &post.market,
+                        has_cc,
+                        0,
+                        mc_flips,
+                        eval_seed,
+                        hero,
+                        &mut counts,
+                    );
+                    (SeatPmf::from_counts(&counts, mc_flips as u64, false), false)
                 };
 
                 let mut pmfs = [[0.0f64; FAME_BINS]; MAX_PLAYERS];
@@ -1700,38 +1681,186 @@ impl SearchSessionV3 {
                     turn_order_rank[s] = ((s + n - fp) % n) as u8;
                     if s == hero {
                         pmfs[s] = hero_spmf.pmf;
-                    } else if let Some(ref op) = self.opp_pmfs[s] {
+                    } else if let Some(ref op) = opp_pmfs[s] {
                         pmfs[s] = op.pmf;
                     }
                 }
                 let cc_local = post.critics_choice.map(|c| c as usize);
                 let win_probs =
                     solve_independent_tie_dp(n, &pmfs[..n], cc_local, &turn_order_rank[..n]);
-                let wp = win_probs[hero];
-                self.candidates[ci].fast_v_sum = wp * (hero_spmf.samples.max(1) as f64);
-                self.candidates[ci].fast_worlds = hero_spmf.samples.max(1);
-                self.candidates[ci].fast_flip_stats = Some(hero_spmf.flip_stats());
+                (
+                    win_probs[hero],
+                    hero_spmf.flip_stats(),
+                    is_exact,
+                    hero_spmf.samples.max(1),
+                )
             } else {
-                all_exact = false;
                 let wp = evaluate_final_state_win_prob(
-                    &post,
+                    post,
                     registry,
                     hero,
-                    target_mc,
-                    splitmix64(self.seed ^ 0xF1A1_0004),
+                    mc_flips,
+                    eval_seed ^ 0x51A1_0004,
                 );
-                self.candidates[ci].fast_v_sum = wp * (target_mc as f64);
-                self.candidates[ci].fast_worlds = target_mc;
-                let hdeck = build_owned_deck(&post, hero);
-                self.candidates[ci].fast_flip_stats = Some(evaluate_deck_flip_ev(
+                let hdeck = build_owned_deck(post, hero);
+                let fstats = evaluate_deck_flip_ev(
                     registry,
                     &hdeck,
                     &post.players[hero].dismissed,
                     &post.market,
                     Some(&post.toon_deck),
                     128,
-                    splitmix64(self.seed ^ (ci as u64)),
-                ));
+                    eval_seed ^ 0x51A1_0005,
+                );
+                (wp, fstats, false, mc_flips.max(1))
+            }
+        };
+
+        // 2. Evaluate each candidate with full-turn Final Market branching (top-8 2nd actions).
+        for ci in 0..self.candidates.len() {
+            if self.phase == SearchV3Phase::Deep && !self.candidates[ci].deep_active {
+                continue;
+            }
+            let root_act = self.candidates[ci].root_action;
+            let mut probe = self.sanitized_root;
+            if probe.apply_action(registry, root_act).is_err() {
+                continue;
+            }
+            let reveals = step_reveals_hidden(&self.sanitized_root, root_act, &probe);
+            // If root_action reveals a hidden market refill and hero still has decisions,
+            // average over 4 CRN refill worlds to prevent overfitting to one determinized refill.
+            let num_refill_worlds: u32 = if reveals { 4 } else { 1 };
+            let mc_per_world = (target_mc / num_refill_worlds).max(64);
+
+            let mut wp_sum = 0.0f64;
+            let mut cand_exact = !reveals;
+            let mut last_fstats: Option<FlipStats> = None;
+            let mut best_followup_act: Option<Action> = None;
+
+            for rw in 0..num_refill_worlds {
+                let rw_seed = splitmix64(
+                    self.seed
+                        ^ 0xF1A1_0002
+                        ^ ((rw as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                );
+                let mut st = self.sanitized_root;
+                if reveals {
+                    st.toon_deck.shuffle_by_crn_key(rw_seed, 0);
+                }
+                if st.apply_action(registry, root_act).is_err() {
+                    continue;
+                }
+                let mut rl = RlState::new(st);
+                let meta = rl.advance_to_decision_or_terminal(registry);
+
+                if meta.done
+                    || matches!(rl.game.phase, Phase::Flip | Phase::FinalFlip | Phase::GameOver)
+                    || rl.game.active_player != self.hero
+                {
+                    let mut arr = [rl];
+                    let ws = [rw_seed];
+                    rollout_to_afterstate_batched(&mut arr, &ws, registry, net, 0.0, &mut self.nn_evals);
+                    let (wp, fstats, is_ex, _) = eval_final_post(
+                        &arr[0].game,
+                        mc_per_world,
+                        splitmix64(self.seed ^ 0xF1A1_0003 ^ (rw as u64)),
+                        self.base_independent,
+                        &self.opp_pmfs,
+                    );
+                    wp_sum += wp;
+                    cand_exact &= is_ex;
+                    last_fstats = Some(fstats);
+                } else {
+                    // Hero still has another action in Final Market: branch top-8 legal actions + Pass.
+                    let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                    let mut xg = [0.0f32; F_GLOBAL];
+                    let mut sm = [false; MAX_PLAYERS];
+                    rl.encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                    let sub = rl.rl_subphase();
+                    let mut logits = [0.0f32; NUM_ACTIONS];
+                    let mut rel_v = [0.0f32; MAX_PLAYERS];
+                    net.forward_one(&xs, &xg, &sm, sub, &mut logits, &mut rel_v);
+                    self.nn_evals += 1;
+                    let mut mask = [false; NUM_ACTIONS];
+                    rl.fill_action_mask(registry, &mut mask);
+                    let probs = legal_softmax(&logits, &mask);
+
+                    let mut top: Vec<(usize, f32)> = (0..NUM_ACTIONS)
+                        .filter(|&a| mask[a])
+                        .map(|a| (a, probs[a]))
+                        .collect();
+                    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let has_pass_in_top = top.iter().take(8).any(|&(a, _)| a == ACT_PASS);
+                    top.truncate(8);
+                    if mask[ACT_PASS] && !has_pass_in_top {
+                        top.push((ACT_PASS, probs[ACT_PASS]));
+                    }
+
+                    let mut best_wp = f64::NEG_INFINITY;
+                    let mut best_fs: Option<FlipStats> = None;
+                    let mut best_ex = true;
+                    let mut best_a2_id: Option<usize> = None;
+
+                    for (a2_id, _) in top {
+                        let mut child = rl.clone();
+                        if child.apply_single_canonical_action(registry, a2_id).is_err() {
+                            continue;
+                        }
+                        let mut arr = [child];
+                        let ws = [rw_seed];
+                        rollout_to_afterstate_batched(
+                            &mut arr,
+                            &ws,
+                            registry,
+                            net,
+                            0.0,
+                            &mut self.nn_evals,
+                        );
+                        let (wp, fstats, is_ex, _) = eval_final_post(
+                            &arr[0].game,
+                            mc_per_world,
+                            splitmix64(self.seed ^ 0xF1A1_0003 ^ (rw as u64)),
+                            self.base_independent,
+                            &self.opp_pmfs,
+                        );
+                        if wp > best_wp {
+                            best_wp = wp;
+                            best_fs = Some(fstats);
+                            best_ex = is_ex;
+                            best_a2_id = Some(a2_id);
+                        }
+                    }
+
+                    if best_wp.is_finite() {
+                        wp_sum += best_wp;
+                        cand_exact &= best_ex;
+                        last_fstats = best_fs;
+                        if rw == 0 && !reveals {
+                            if let Some(a2_id) = best_a2_id {
+                                best_followup_act = decode_canonical_action(
+                                    &rl.game,
+                                    registry,
+                                    rl.raccoon_selected_pile,
+                                    a2_id,
+                                ).ok();
+                            }
+                        }
+                    }
+                }
+            }
+
+            let wp = wp_sum / (num_refill_worlds as f64);
+            self.candidates[ci].final_is_exact = cand_exact;
+            if !cand_exact {
+                all_exact = false;
+            }
+            self.candidates[ci].fast_v_sum = wp * (target_mc as f64);
+            self.candidates[ci].fast_worlds = target_mc;
+            if let Some(fs) = last_fstats {
+                self.candidates[ci].fast_flip_stats = Some(fs);
+            }
+            if let Some(a2) = best_followup_act {
+                self.candidates[ci].pv_actions = vec![root_act, a2];
             }
         }
 
@@ -1774,17 +1903,177 @@ impl SearchSessionV3 {
             }
         }
 
-        rollout_to_afterstate_batched(&mut rls, &world_seeds, registry, net, 0.0, &mut self.nn_evals);
-        let after_games: Vec<GameState> = rls.iter().map(|r| r.game).collect();
-        let vals = eval_afterstates_batched(
-            &after_games,
-            registry,
-            net,
-            hero,
-            FAST_FINAL_MC_FLIPS,
-            splitmix64(self.seed ^ 0xFA57_0001 ^ (self.fast_worlds_done as u64)),
-            &mut self.nn_evals,
-        );
+        // Advance each post-root state to next multi-choice decision or terminal.
+        let mut hero_dec_slots = Vec::new();
+        let mut direct_slots = Vec::new();
+        for (idx, rl) in rls.iter_mut().enumerate() {
+            let meta = rl.advance_to_decision_or_terminal(registry);
+            if !meta.done
+                && !matches!(rl.game.phase, Phase::Flip | Phase::FinalFlip | Phase::GameOver)
+                && rl.game.active_player == self.hero
+            {
+                hero_dec_slots.push(idx);
+            } else {
+                direct_slots.push(idx);
+            }
+        }
+
+        let mut vals = vec![0.0f64; cand_map.len()];
+        let eval_seed = splitmix64(self.seed ^ 0xFA57_0001 ^ (self.fast_worlds_done as u64));
+
+        // 1. Direct slots (hero's turn already ended): roll opponents to s_after and eval V_after.
+        if !direct_slots.is_empty() {
+            let mut dir_rls: Vec<RlState> =
+                direct_slots.iter().map(|&idx| rls[idx].clone()).collect();
+            let dir_ws: Vec<u64> = direct_slots.iter().map(|&idx| world_seeds[idx]).collect();
+            rollout_to_afterstate_batched(
+                &mut dir_rls,
+                &dir_ws,
+                registry,
+                net,
+                0.0,
+                &mut self.nn_evals,
+            );
+            let dir_games: Vec<GameState> = dir_rls.iter().map(|r| r.game).collect();
+            let dir_vals = eval_afterstates_batched(
+                &dir_games,
+                registry,
+                net,
+                hero,
+                FAST_FINAL_MC_FLIPS,
+                eval_seed,
+                &mut self.nn_evals,
+            );
+            for (di, &idx) in direct_slots.iter().enumerate() {
+                vals[idx] = dir_vals[di];
+            }
+        }
+
+        // 2. Hero still has another action in the same turn: branch top-3 follow-up actions.
+        if !hero_dec_slots.is_empty() {
+            let mut branch_rls: Vec<RlState> = Vec::with_capacity(hero_dec_slots.len() * 3);
+            let mut branch_ws: Vec<u64> = Vec::with_capacity(hero_dec_slots.len() * 3);
+            let mut slot_branches: Vec<(usize, Vec<(usize, f64)>)> =
+                Vec::with_capacity(hero_dec_slots.len());
+
+            for chunk in hero_dec_slots.chunks(MAX_NN_BATCH) {
+                let b = chunk.len();
+                let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+                let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
+                let mut batch_sm = vec![false; b * MAX_PLAYERS];
+                let mut batch_subs = Vec::with_capacity(b);
+                let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
+
+                for (bi, &idx) in chunk.iter().enumerate() {
+                    let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                    let mut xg = [0.0f32; F_GLOBAL];
+                    let mut sm = [false; MAX_PLAYERS];
+                    rls[idx].encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                    let flat_s =
+                        &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                    for s in 0..MAX_PLAYERS {
+                        flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                    }
+                    batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
+                    batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
+                    batch_subs.push(rls[idx].rl_subphase());
+                    rls[idx].fill_action_mask(registry, &mut batch_masks[bi]);
+                }
+
+                let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+                let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
+                net.forward_batch(
+                    &batch_xs,
+                    &batch_xg,
+                    &batch_sm,
+                    &batch_subs,
+                    b,
+                    &mut out_logits,
+                    &mut out_v,
+                );
+                self.nn_evals += b as u32;
+
+                for (bi, &idx) in chunk.iter().enumerate() {
+                    let mut logits = [0.0f32; NUM_ACTIONS];
+                    logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
+                    let probs = legal_softmax(&logits, &batch_masks[bi]);
+
+                    let mut top: Vec<(usize, f32)> = (0..NUM_ACTIONS)
+                        .filter(|&a| batch_masks[bi][a])
+                        .map(|a| (a, probs[a]))
+                        .collect();
+                    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    top.truncate(3);
+
+                    let mut entries = Vec::with_capacity(top.len());
+                    for (a2_id, pr) in top {
+                        let mut child = rls[idx].clone();
+                        if child.apply_single_canonical_action(registry, a2_id).is_ok() {
+                            let b_idx = branch_rls.len();
+                            branch_rls.push(child);
+                            branch_ws.push(world_seeds[idx]);
+                            entries.push((b_idx, (pr as f64).max(1e-7)));
+                        }
+                    }
+                    slot_branches.push((idx, entries));
+                }
+            }
+
+            rollout_to_afterstate_batched(
+                &mut branch_rls,
+                &branch_ws,
+                registry,
+                net,
+                0.0,
+                &mut self.nn_evals,
+            );
+            let branch_games: Vec<GameState> = branch_rls.iter().map(|r| r.game).collect();
+            let branch_vals = eval_afterstates_batched(
+                &branch_games,
+                registry,
+                net,
+                hero,
+                FAST_FINAL_MC_FLIPS,
+                eval_seed ^ 0xFA57_0002,
+                &mut self.nn_evals,
+            );
+
+            let tau_soft = self.config.tau_soft.max(1e-6);
+            for (idx, entries) in slot_branches {
+                if entries.is_empty() {
+                    continue;
+                }
+                if self.is_final_market {
+                    let mut best = f64::NEG_INFINITY;
+                    for &(b_idx, _) in &entries {
+                        if branch_vals[b_idx] > best {
+                            best = branch_vals[b_idx];
+                        }
+                    }
+                    vals[idx] = best;
+                } else {
+                    let mut max_v = f64::NEG_INFINITY;
+                    for &(b_idx, _) in &entries {
+                        if branch_vals[b_idx] > max_v {
+                            max_v = branch_vals[b_idx];
+                        }
+                    }
+                    let mut z = 0.0f64;
+                    let mut num = 0.0f64;
+                    for &(b_idx, pr) in &entries {
+                        let v = branch_vals[b_idx];
+                        let w = pr * ((v - max_v) / tau_soft).exp();
+                        z += w;
+                        num += w * v;
+                    }
+                    vals[idx] = if z > 0.0 && z.is_finite() {
+                        num / z
+                    } else {
+                        max_v
+                    };
+                }
+            }
+        }
 
         for (idx, &ci) in cand_map.iter().enumerate() {
             self.candidates[ci].fast_v_sum += vals[idx];
