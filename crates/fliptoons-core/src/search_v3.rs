@@ -43,6 +43,9 @@ pub struct SearchV3Config {
     pub max_deep_worlds: u32,
     pub early_stop_se: f64,
     pub instant_flip_rollouts: u32,
+    pub cv_fixed: bool,
+    pub deep_full_turn: bool,
+    pub deep_halving: bool,
 }
 
 impl Default for SearchV3Config {
@@ -53,11 +56,14 @@ impl Default for SearchV3Config {
             fast_worlds: 24,
             tau_phase: 0.015,
             tau_soft: 0.030,
-            m0_crn: 6.0,
+            m0_crn: 8.0,
             deep_batch_worlds: 16,
             max_deep_worlds: 512,
             early_stop_se: 0.004,
             instant_flip_rollouts: 128,
+            cv_fixed: true,
+            deep_full_turn: true,
+            deep_halving: true,
         }
     }
 }
@@ -160,6 +166,37 @@ fn argmax_legal(logits: &[f32; NUM_ACTIONS], mask: &[bool; NUM_ACTIONS]) -> usiz
         }
     }
     best
+}
+
+#[inline]
+fn is_special_subphase(subphase: SubPhase) -> bool {
+    matches!(
+        subphase,
+        SubPhase::CrowHire { .. }
+            | SubPhase::RaccoonHire { .. }
+            | SubPhase::PigPlacement { .. }
+    )
+}
+
+fn select_top_k_with_pass(
+    probs: &[f32; NUM_ACTIONS],
+    mask: &[bool; NUM_ACTIONS],
+    k: usize,
+) -> Vec<(usize, f32)> {
+    let mut top: Vec<(usize, f32)> = (0..NUM_ACTIONS)
+        .filter(|&a| mask[a])
+        .map(|a| (a, probs[a]))
+        .collect();
+    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+    top.truncate(k);
+    if k > 0 && mask[ACT_PASS] && !top.iter().any(|&(a, _)| a == ACT_PASS) {
+        if top.len() < k {
+            top.push((ACT_PASS, probs[ACT_PASS]));
+        } else {
+            top[k - 1] = (ACT_PASS, probs[ACT_PASS]);
+        }
+    }
+    top
 }
 
 #[inline]
@@ -863,6 +900,8 @@ struct RootCandV3 {
     truncated_at_reveal: bool,
     log_prior: f32,
     force_included: bool,
+    root_world_invariant: bool,
+    cached_second_top: Option<Vec<(usize, f32)>>,
 
     // Fast pass accumulators
     fast_v_sum: f64,
@@ -891,28 +930,46 @@ impl RootCandV3 {
         self.deep_search_r1.len()
     }
 
-    fn deep_cv_mean(&self, m0_crn: f64) -> f64 {
+    fn deep_cv_mean(&self, m0_crn: f64, cv_fixed: bool) -> f64 {
         let w = self.deep_search_r1.len();
         if w == 0 {
             return self.fast_mean();
         }
         let wf = w as f64;
-        let mean_s: f64 = self.deep_search_r1.iter().sum::<f64>() / wf;
-        let mean_diff: f64 = self
-            .deep_v_after
-            .iter()
-            .zip(self.deep_v_dec.iter())
-            .map(|(&va, &vd)| va - vd)
-            .sum::<f64>()
-            / wf;
-        let alpha = m0_crn / (wf + m0_crn);
-        (mean_s + alpha * mean_diff).clamp(0.0, 1.0)
+        if cv_fixed {
+            let mean_v_after: f64 = self.deep_v_after.iter().sum::<f64>() / wf;
+            let mean_surplus: f64 = self
+                .deep_search_r1
+                .iter()
+                .zip(self.deep_v_dec.iter())
+                .map(|(&s, &vd)| s - vd)
+                .sum::<f64>()
+                / wf;
+            let shrink = wf / (wf + m0_crn);
+            (mean_v_after + shrink * mean_surplus).clamp(0.0, 1.0)
+        } else {
+            let mean_s: f64 = self.deep_search_r1.iter().sum::<f64>() / wf;
+            let mean_diff: f64 = self
+                .deep_v_after
+                .iter()
+                .zip(self.deep_v_dec.iter())
+                .map(|(&va, &vd)| va - vd)
+                .sum::<f64>()
+                / wf;
+            let alpha = m0_crn / (wf + m0_crn);
+            (mean_s + alpha * mean_diff).clamp(0.0, 1.0)
+        }
     }
 
-    fn deep_world_sample(&self, idx: usize, m0_crn: f64) -> f64 {
+    fn deep_world_sample(&self, idx: usize, m0_crn: f64, cv_fixed: bool) -> f64 {
         let wf = self.deep_search_r1.len().max(1) as f64;
-        let alpha = m0_crn / (wf + m0_crn);
-        self.deep_search_r1[idx] + alpha * (self.deep_v_after[idx] - self.deep_v_dec[idx])
+        if cv_fixed {
+            let shrink = wf / (wf + m0_crn);
+            self.deep_v_after[idx] + shrink * (self.deep_search_r1[idx] - self.deep_v_dec[idx])
+        } else {
+            let alpha = m0_crn / (wf + m0_crn);
+            self.deep_search_r1[idx] + alpha * (self.deep_v_after[idx] - self.deep_v_dec[idx])
+        }
     }
 }
 
@@ -1184,6 +1241,7 @@ fn rollout_to_hero_r1_batched(
     registry: &CardRegistry,
     net: &PolicyValueNet,
     hero: u8,
+    gumbel_tau: f32,
     nn_evals: &mut u32,
 ) {
     let count = states.len();
@@ -1286,24 +1344,28 @@ fn rollout_to_hero_r1_batched(
             for (bi, &wi) in chunk.iter().enumerate() {
                 let mut logits = [0.0f32; NUM_ACTIONS];
                 logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
-                let seat = states[wi].game.active_player;
-                let dec_idx = dec_counters[wi][seat as usize];
-                dec_counters[wi][seat as usize] = dec_idx.wrapping_add(1);
-                let round_seed = splitmix64(
-                    world_seeds[wi]
-                        ^ ((states[wi].game.round as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
-                );
-                let act_id = select_gumbel_crn_action(
-                    &logits,
-                    &batch_masks[bi],
-                    round_seed,
-                    seat,
-                    dec_idx,
-                    batch_subs[bi],
-                    1.0,
-                    0.0,
-                    NUM_ACTIONS,
-                );
+                let act_id = if gumbel_tau <= 0.0 {
+                    argmax_legal(&logits, &batch_masks[bi])
+                } else {
+                    let seat = states[wi].game.active_player;
+                    let dec_idx = dec_counters[wi][seat as usize];
+                    dec_counters[wi][seat as usize] = dec_idx.wrapping_add(1);
+                    let round_seed = splitmix64(
+                        world_seeds[wi]
+                            ^ ((states[wi].game.round as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                    );
+                    select_gumbel_crn_action(
+                        &logits,
+                        &batch_masks[bi],
+                        round_seed,
+                        seat,
+                        dec_idx,
+                        batch_subs[bi],
+                        gumbel_tau,
+                        0.0,
+                        NUM_ACTIONS,
+                    )
+                };
                 if states[wi].apply_single_canonical_action(registry, act_id).is_err() {
                     stopped[wi] = true;
                 } else {
@@ -1341,6 +1403,7 @@ pub struct SearchSessionV3 {
     fast_worlds_done: u32,
     deep_worlds_done: u32,
     deep_pruned_at_32: bool,
+    deep_halving_stage: u8,
     nn_evals: u32,
     stopped_early: bool,
     done: bool,
@@ -1398,6 +1461,8 @@ impl SearchSessionV3 {
                     truncated_at_reveal: false,
                     log_prior: 0.0,
                     force_included: true,
+                    root_world_invariant: true,
+                    cached_second_top: None,
                     fast_v_sum: v_vec[hero as usize] as f64,
                     fast_worlds: 1,
                     fast_flip_stats: Some(current_flip_stats),
@@ -1430,6 +1495,7 @@ impl SearchSessionV3 {
                 fast_worlds_done: 1,
                 deep_worlds_done: 0,
                 deep_pruned_at_32: false,
+                deep_halving_stage: 0,
                 nn_evals,
                 stopped_early: false,
                 done: true,
@@ -1460,8 +1526,8 @@ impl SearchSessionV3 {
         let mut kept: Vec<(Action, f32, bool)> = Vec::with_capacity(10);
         let mut cum_mass = 0.0f32;
         for &(act, p, forced) in &scored {
-            let need_min = kept.len() < 2;
-            let in_nucleus = kept.len() < 10 && (cum_mass < 0.985 || p >= 0.005);
+            let need_min = kept.len() < 3;
+            let in_nucleus = kept.len() < 10 && (cum_mass < 0.992 || p >= 0.002);
             if need_min || in_nucleus {
                 kept.push((act, p, forced));
                 cum_mass += p;
@@ -1476,12 +1542,28 @@ impl SearchSessionV3 {
         for (act, p, forced) in kept {
             let (pv_actions, truncated_at_reveal) =
                 build_greedy_pv(&sanitized_root, act, registry, net, &mut nn_evals);
+            let root_world_invariant = {
+                let mut st_chk = sanitized_root;
+                if st_chk.apply_action(registry, act).is_ok() {
+                    let rev = step_reveals_hidden(&sanitized_root, act, &st_chk);
+                    let mut rl_chk = RlState::new(st_chk);
+                    let _ = rl_chk.advance_to_decision_or_terminal(registry);
+                    !rev
+                        && rl_chk.game.toon_deck.len() == sanitized_root.toon_deck.len()
+                        && rl_chk.game.phase == sanitized_root.phase
+                        && rl_chk.game.round == sanitized_root.round
+                } else {
+                    false
+                }
+            };
             candidates.push(RootCandV3 {
                 root_action: act,
                 pv_actions,
                 truncated_at_reveal,
                 log_prior: p.max(1e-7).ln(),
                 force_included: forced,
+                root_world_invariant,
+                cached_second_top: None,
                 fast_v_sum: 0.0,
                 fast_worlds: 0,
                 fast_flip_stats: None,
@@ -1517,6 +1599,7 @@ impl SearchSessionV3 {
             fast_worlds_done: 0,
             deep_worlds_done: 0,
             deep_pruned_at_32: false,
+            deep_halving_stage: 0,
             nn_evals,
             stopped_early: false,
             done: false,
@@ -1566,7 +1649,10 @@ impl SearchSessionV3 {
     }
 
     fn effective_tau_phase(&self) -> f64 {
-        if self.use_final_pmf_branch {
+        if self.use_final_pmf_branch
+            || is_special_subphase(self.sanitized_root.subphase)
+            || (self.phase == SearchV3Phase::Deep && self.deep_worlds_done >= 32)
+        {
             0.0
         } else {
             self.config.tau_phase
@@ -1575,7 +1661,7 @@ impl SearchSessionV3 {
 
     fn candidate_win_prob(&self, c: &RootCandV3) -> f64 {
         if self.phase == SearchV3Phase::Deep && c.deep_worlds() > 0 {
-            c.deep_cv_mean(self.config.m0_crn)
+            c.deep_cv_mean(self.config.m0_crn, self.config.cv_fixed)
         } else {
             c.fast_mean()
         }
@@ -1914,43 +2000,23 @@ impl SearchSessionV3 {
         self.all_final_exact = all_exact;
     }
 
-    fn run_fast_worlds_chunk(&mut self, registry: &CardRegistry, net: &PolicyValueNet, n_worlds: u32) {
-        let k_len = self.candidates.len();
-        if k_len == 0 || n_worlds == 0 {
-            return;
-        }
+    /// Evaluates Round `r` post-root states with full-turn hero top-3 branching (force-including
+    /// Pass when legal) and caches world-invariant 2nd-action logits once per candidate.
+    /// Returns `(after_games, v_after_vals)` where `after_games[idx]` is the best-scoring branch's
+    /// afterstate for downstream Phase B continuation.
+    fn evaluate_round_r_full_turn(
+        &mut self,
+        rls: &mut [RlState],
+        world_seeds: &[u64],
+        cand_indices: &[usize],
+        registry: &CardRegistry,
+        net: &PolicyValueNet,
+    ) -> (Vec<GameState>, Vec<f64>) {
         let hero = self.hero as usize;
-        let n = self.num_players as usize;
+        let count = rls.len();
+        let mut after_games: Vec<GameState> = rls.iter().map(|r| r.game).collect();
+        let mut vals = vec![0.0f64; count];
 
-        let mut rls = Vec::with_capacity(k_len * (n_worlds as usize));
-        let mut world_seeds = Vec::with_capacity(k_len * (n_worlds as usize));
-        let mut cand_map = Vec::with_capacity(k_len * (n_worlds as usize));
-
-        for dw in 0..n_worlds {
-            let w_idx = self.fast_worlds_done + dw;
-            let w_seed = splitmix64(self.seed ^ ((w_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
-            let mut crn_root = self.sanitized_root;
-            crn_root.toon_deck.shuffle_by_crn_key(w_seed, 0);
-            for s in 0..n {
-                let s_seed = splitmix64(w_seed ^ ((s as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)));
-                crn_root.players[s].deck.shuffle_by_crn_key(s_seed, 0);
-            }
-            crn_root.rng = SplitRng::new(
-                splitmix64(w_seed ^ 0x1111_2222_3333_4444),
-                splitmix64(w_seed ^ 0x5555_6666_7777_8888),
-            );
-
-            for ci in 0..k_len {
-                let mut st = crn_root;
-                if st.apply_action(registry, self.candidates[ci].root_action).is_ok() {
-                    rls.push(RlState::new(st));
-                    world_seeds.push(w_seed);
-                    cand_map.push(ci);
-                }
-            }
-        }
-
-        // Advance each post-root state to next multi-choice decision or terminal.
         let mut hero_dec_slots = Vec::new();
         let mut direct_slots = Vec::new();
         for (idx, rl) in rls.iter_mut().enumerate() {
@@ -1964,8 +2030,6 @@ impl SearchSessionV3 {
                 direct_slots.push(idx);
             }
         }
-
-        let mut vals = vec![0.0f64; cand_map.len()];
 
         // 1. Direct slots (hero's turn already ended): roll opponents to s_after and eval V_after.
         if !direct_slots.is_empty() {
@@ -1991,18 +2055,29 @@ impl SearchSessionV3 {
                 &mut self.nn_evals,
             );
             for (di, &idx) in direct_slots.iter().enumerate() {
+                after_games[idx] = dir_games[di];
                 vals[idx] = dir_vals[di];
             }
         }
 
         // 2. Hero still has another action in the same turn: branch top-3 follow-up actions.
         if !hero_dec_slots.is_empty() {
-            let mut branch_rls: Vec<RlState> = Vec::with_capacity(hero_dec_slots.len() * 3);
-            let mut branch_ws: Vec<u64> = Vec::with_capacity(hero_dec_slots.len() * 3);
-            let mut slot_branches: Vec<(usize, Vec<(usize, f64)>)> =
-                Vec::with_capacity(hero_dec_slots.len());
+            let mut need_eval_slots: Vec<usize> = Vec::with_capacity(hero_dec_slots.len());
+            let mut inv_scheduled = vec![false; self.candidates.len()];
+            for &idx in &hero_dec_slots {
+                let ci = cand_indices[idx];
+                if self.candidates[ci].root_world_invariant {
+                    if self.candidates[ci].cached_second_top.is_none() && !inv_scheduled[ci] {
+                        inv_scheduled[ci] = true;
+                        need_eval_slots.push(idx);
+                    }
+                } else {
+                    need_eval_slots.push(idx);
+                }
+            }
 
-            for chunk in hero_dec_slots.chunks(MAX_NN_BATCH) {
+            let mut slot_tops: Vec<Option<Vec<(usize, f32)>>> = vec![None; count];
+            for chunk in need_eval_slots.chunks(MAX_NN_BATCH) {
                 let b = chunk.len();
                 let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
                 let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
@@ -2043,26 +2118,42 @@ impl SearchSessionV3 {
                     let mut logits = [0.0f32; NUM_ACTIONS];
                     logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
                     let probs = legal_softmax(&logits, &batch_masks[bi]);
-
-                    let mut top: Vec<(usize, f32)> = (0..NUM_ACTIONS)
-                        .filter(|&a| batch_masks[bi][a])
-                        .map(|a| (a, probs[a]))
-                        .collect();
-                    top.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    top.truncate(3);
-
-                    let mut entries = Vec::with_capacity(top.len());
-                    for (a2_id, pr) in top {
-                        let mut child = rls[idx].clone();
-                        if child.apply_single_canonical_action(registry, a2_id).is_ok() {
-                            let b_idx = branch_rls.len();
-                            branch_rls.push(child);
-                            branch_ws.push(world_seeds[idx]);
-                            entries.push((b_idx, (pr as f64).max(1e-7)));
-                        }
+                    let top = select_top_k_with_pass(&probs, &batch_masks[bi], 3);
+                    let ci = cand_indices[idx];
+                    if self.candidates[ci].root_world_invariant {
+                        self.candidates[ci].cached_second_top = Some(top);
+                    } else {
+                        slot_tops[idx] = Some(top);
                     }
-                    slot_branches.push((idx, entries));
                 }
+            }
+
+            let mut branch_rls: Vec<RlState> = Vec::with_capacity(hero_dec_slots.len() * 3);
+            let mut branch_ws: Vec<u64> = Vec::with_capacity(hero_dec_slots.len() * 3);
+            let mut slot_branches: Vec<(usize, Vec<(usize, f64)>)> =
+                Vec::with_capacity(hero_dec_slots.len());
+
+            for &idx in &hero_dec_slots {
+                let ci = cand_indices[idx];
+                let top_slice: &[(usize, f32)] = if self.candidates[ci].root_world_invariant {
+                    self.candidates[ci]
+                        .cached_second_top
+                        .as_deref()
+                        .unwrap_or(&[])
+                } else {
+                    slot_tops[idx].as_deref().unwrap_or(&[])
+                };
+                let mut entries = Vec::with_capacity(top_slice.len());
+                for &(a2_id, pr) in top_slice {
+                    let mut child = rls[idx].clone();
+                    if child.apply_single_canonical_action(registry, a2_id).is_ok() {
+                        let b_idx = branch_rls.len();
+                        branch_rls.push(child);
+                        branch_ws.push(world_seeds[idx]);
+                        entries.push((b_idx, (pr as f64).max(1e-7)));
+                    }
+                }
+                slot_branches.push((idx, entries));
             }
 
             rollout_to_afterstate_batched(
@@ -2089,21 +2180,19 @@ impl SearchSessionV3 {
                 if entries.is_empty() {
                     continue;
                 }
+                let mut best_b = entries[0].0;
+                let mut max_v = branch_vals[best_b];
+                for &(b_idx, _) in entries.iter().skip(1) {
+                    if branch_vals[b_idx] > max_v {
+                        max_v = branch_vals[b_idx];
+                        best_b = b_idx;
+                    }
+                }
+                after_games[idx] = branch_games[best_b];
+
                 if self.is_final_market {
-                    let mut best = f64::NEG_INFINITY;
-                    for &(b_idx, _) in &entries {
-                        if branch_vals[b_idx] > best {
-                            best = branch_vals[b_idx];
-                        }
-                    }
-                    vals[idx] = best;
+                    vals[idx] = max_v;
                 } else {
-                    let mut max_v = f64::NEG_INFINITY;
-                    for &(b_idx, _) in &entries {
-                        if branch_vals[b_idx] > max_v {
-                            max_v = branch_vals[b_idx];
-                        }
-                    }
                     let mut z = 0.0f64;
                     let mut num = 0.0f64;
                     for &(b_idx, pr) in &entries {
@@ -2121,6 +2210,47 @@ impl SearchSessionV3 {
             }
         }
 
+        (after_games, vals)
+    }
+
+    fn run_fast_worlds_chunk(&mut self, registry: &CardRegistry, net: &PolicyValueNet, n_worlds: u32) {
+        let k_len = self.candidates.len();
+        if k_len == 0 || n_worlds == 0 {
+            return;
+        }
+        let n = self.num_players as usize;
+
+        let mut rls = Vec::with_capacity(k_len * (n_worlds as usize));
+        let mut world_seeds = Vec::with_capacity(k_len * (n_worlds as usize));
+        let mut cand_map = Vec::with_capacity(k_len * (n_worlds as usize));
+
+        for dw in 0..n_worlds {
+            let w_idx = self.fast_worlds_done + dw;
+            let w_seed = splitmix64(self.seed ^ ((w_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+            let mut crn_root = self.sanitized_root;
+            crn_root.toon_deck.shuffle_by_crn_key(w_seed, 0);
+            for s in 0..n {
+                let s_seed = splitmix64(w_seed ^ ((s as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)));
+                crn_root.players[s].deck.shuffle_by_crn_key(s_seed, 0);
+            }
+            crn_root.rng = SplitRng::new(
+                splitmix64(w_seed ^ 0x1111_2222_3333_4444),
+                splitmix64(w_seed ^ 0x5555_6666_7777_8888),
+            );
+
+            for ci in 0..k_len {
+                let mut st = crn_root;
+                if st.apply_action(registry, self.candidates[ci].root_action).is_ok() {
+                    rls.push(RlState::new(st));
+                    world_seeds.push(w_seed);
+                    cand_map.push(ci);
+                }
+            }
+        }
+
+        let (_after_games, vals) =
+            self.evaluate_round_r_full_turn(&mut rls, &world_seeds, &cand_map, registry, net);
+
         for (idx, &ci) in cand_map.iter().enumerate() {
             self.candidates[ci].fast_v_sum += vals[idx];
             self.candidates[ci].fast_worlds += 1;
@@ -2137,13 +2267,24 @@ impl SearchSessionV3 {
             .collect();
         order.sort_by(|a, b| b.1.total_cmp(&a.1));
 
+        let max_k = if self.config.deep_halving {
+            if self.config.max_deep_worlds >= 128 {
+                6
+            } else {
+                4
+            }
+        } else {
+            6
+        };
+        let min_k = 3usize.min(max_k);
+
         let best_score = order.first().map(|x| x.1).unwrap_or(0.0);
         let mut promoted = vec![false; self.candidates.len()];
         let mut count = 0usize;
 
         for &(ci, sc) in &order {
-            let need_min = count < 3;
-            let within_4pp = count < 6 && (best_score - sc) <= 0.04;
+            let need_min = count < min_k;
+            let within_4pp = count < max_k && (best_score - sc) <= 0.04;
             if need_min || within_4pp {
                 promoted[ci] = true;
                 count += 1;
@@ -2151,7 +2292,7 @@ impl SearchSessionV3 {
         }
         // Always retain force-included >=30 triggers if present.
         for (ci, c) in self.candidates.iter().enumerate() {
-            if c.force_included && !promoted[ci] && count < 6 {
+            if c.force_included && !promoted[ci] && count < max_k {
                 promoted[ci] = true;
                 count += 1;
             }
@@ -2213,17 +2354,30 @@ impl SearchSessionV3 {
             }
         }
 
-        rollout_to_afterstate_batched(&mut rls_a, &w_seeds_a, registry, net, 0.0, &mut self.nn_evals);
-        let after_games_a: Vec<GameState> = rls_a.iter().map(|r| r.game).collect();
-        let v_after_a = eval_afterstates_batched(
-            &after_games_a,
-            &w_seeds_a,
-            registry,
-            net,
-            hero,
-            FAST_FINAL_MC_FLIPS,
-            &mut self.nn_evals,
-        );
+        let (after_games_a, v_after_a) = if self.config.deep_full_turn {
+            let cand_indices_a: Vec<usize> = pair_meta.iter().map(|&(ci, _)| ci).collect();
+            self.evaluate_round_r_full_turn(&mut rls_a, &w_seeds_a, &cand_indices_a, registry, net)
+        } else {
+            rollout_to_afterstate_batched(
+                &mut rls_a,
+                &w_seeds_a,
+                registry,
+                net,
+                0.0,
+                &mut self.nn_evals,
+            );
+            let games: Vec<GameState> = rls_a.iter().map(|r| r.game).collect();
+            let vals = eval_afterstates_batched(
+                &games,
+                &w_seeds_a,
+                registry,
+                net,
+                hero,
+                FAST_FINAL_MC_FLIPS,
+                &mut self.nn_evals,
+            );
+            (games, vals)
+        };
 
         // ============================================================
         // Phase B (Round r+1 — unlocked only after s_after)
@@ -2277,13 +2431,15 @@ impl SearchSessionV3 {
                 v_dec_vals[pi] = v_dec_batch[si];
             }
 
-            // 3. Roll out pre-hero Round r+1 seats with CRN Gumbel-Max (tau = 1.0).
+            let phase_b_tau = if self.config.deep_full_turn { 0.0f32 } else { 1.0f32 };
+            // 3. Roll out pre-hero Round r+1 seats (greedy when deep_full_turn, else tau = 1.0).
             rollout_to_hero_r1_batched(
                 &mut s_prime_rls,
                 &s_prime_wseeds,
                 registry,
                 net,
                 self.hero,
+                phase_b_tau,
                 &mut self.nn_evals,
             );
 
@@ -2311,7 +2467,7 @@ impl SearchSessionV3 {
                     &rem_ws,
                     registry,
                     net,
-                    1.0,
+                    phase_b_tau,
                     &mut self.nn_evals,
                 );
                 let rem_games: Vec<GameState> = rem_rls.iter().map(|r| r.game).collect();
@@ -2403,13 +2559,13 @@ impl SearchSessionV3 {
                     }
                 }
 
-                // Roll out all hero Round r+1 branches to s_after^(r+1)(b) with CRN Gumbel-Max (tau = 1.0).
+                // Roll out all hero Round r+1 branches to s_after^(r+1)(b).
                 rollout_to_afterstate_batched(
                     &mut branch_rls,
                     &branch_ws,
                     registry,
                     net,
-                    1.0,
+                    phase_b_tau,
                     &mut self.nn_evals,
                 );
                 let branch_games: Vec<GameState> = branch_rls.iter().map(|r| r.game).collect();
@@ -2471,9 +2627,23 @@ impl SearchSessionV3 {
         }
         self.deep_worlds_done += n_worlds;
 
-        // Check pruning at W >= 32 and early-stop at batch boundaries.
+        // Check Sequential Halving (or legacy W=32 pruning) and early-stop at batch boundaries.
         let batch_sz = self.config.deep_batch_worlds.max(1);
-        if self.deep_worlds_done >= 32 && !self.deep_pruned_at_32 {
+        if self.config.deep_halving {
+            if self.config.max_deep_worlds >= 128 {
+                if self.deep_worlds_done >= 16 && self.deep_halving_stage == 0 {
+                    self.prune_deep_to_top_k(3);
+                    self.deep_halving_stage = 1;
+                }
+                if self.deep_worlds_done >= 64 && self.deep_halving_stage == 1 {
+                    self.prune_deep_to_top_k(2);
+                    self.deep_halving_stage = 2;
+                }
+            } else if self.deep_worlds_done >= 16 && self.deep_halving_stage == 0 {
+                self.prune_deep_to_top_k(2);
+                self.deep_halving_stage = 1;
+            }
+        } else if self.deep_worlds_done >= 32 && !self.deep_pruned_at_32 {
             self.prune_deep_at_32();
             self.deep_pruned_at_32 = true;
         }
@@ -2485,6 +2655,23 @@ impl SearchSessionV3 {
         }
         if self.deep_worlds_done >= self.config.max_deep_worlds {
             self.done = true;
+        }
+    }
+
+    fn prune_deep_to_top_k(&mut self, keep_k: usize) {
+        let mut active: Vec<(usize, f64)> = self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.deep_active)
+            .map(|(i, c)| (i, self.candidate_score(c)))
+            .collect();
+        if active.len() <= keep_k {
+            return;
+        }
+        active.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for &(ci, _) in active.iter().skip(keep_k) {
+            self.candidates[ci].deep_active = false;
         }
     }
 
@@ -2515,7 +2702,7 @@ impl SearchSessionV3 {
             .iter()
             .enumerate()
             .filter(|(_, c)| c.deep_active && c.deep_worlds() >= 32)
-            .map(|(i, c)| (i, self.candidate_score(c)))
+            .map(|(i, c)| (i, self.candidate_win_prob(c)))
             .collect();
         if active.len() < 2 {
             return true;
@@ -2528,15 +2715,16 @@ impl SearchSessionV3 {
             return false;
         }
         let m0 = self.config.m0_crn;
+        let cv_fixed = self.config.cv_fixed;
         let mut sum_d = 0.0f64;
         for i in 0..w {
-            let d = c1.deep_world_sample(i, m0) - c2.deep_world_sample(i, m0);
+            let d = c1.deep_world_sample(i, m0, cv_fixed) - c2.deep_world_sample(i, m0, cv_fixed);
             sum_d += d;
         }
         let mean_d = sum_d / (w as f64);
         let mut var_num = 0.0f64;
         for i in 0..w {
-            let d = c1.deep_world_sample(i, m0) - c2.deep_world_sample(i, m0);
+            let d = c1.deep_world_sample(i, m0, cv_fixed) - c2.deep_world_sample(i, m0, cv_fixed);
             let diff = d - mean_d;
             var_num += diff * diff;
         }
@@ -3370,6 +3558,145 @@ mod tests {
         let vals = eval_afterstates_batched(&states, &world_seeds, &reg, &net, 0, 128, &mut evals);
         assert_eq!(vals[0], vals[1], "identical states with identical world_seed must get identical CRN MC win_prob");
         assert_eq!(vals[1], vals[2], "identical states with identical world_seed must get identical CRN MC win_prob");
+    }
+
+    #[test]
+    fn deep_cv_mean_fixed_vs_legacy_shrinkage_behavior() {
+        let make_cand = |w: usize, v_after: f64, v_dec: f64, s_r1: f64| RootCandV3 {
+            root_action: Action::PassMarketTurn,
+            pv_actions: vec![Action::PassMarketTurn],
+            truncated_at_reveal: false,
+            log_prior: 0.0,
+            force_included: false,
+            root_world_invariant: true,
+            cached_second_top: None,
+            fast_v_sum: v_after,
+            fast_worlds: 1,
+            fast_flip_stats: None,
+            final_is_exact: false,
+            deep_active: true,
+            deep_search_r1: vec![s_r1; w],
+            deep_v_after: vec![v_after; w],
+            deep_v_dec: vec![v_dec; w],
+        };
+
+        // Scenario: analytical V_after = 0.50, lucky Flip shock V_dec = 0.65,
+        // modest Round r+1 search surplus S - V_dec = +0.02 (S = 0.67).
+        // True CV value should stay anchored at V_after = 0.50 plus shrunk surplus <= +0.02!
+        let m0 = 8.0;
+        let c1 = make_cand(1, 0.50, 0.65, 0.67);
+        let c64 = make_cand(64, 0.50, 0.65, 0.67);
+
+        let fixed_1 = c1.deep_cv_mean(m0, true);
+        let fixed_64 = c64.deep_cv_mean(m0, true);
+        let expected_1 = 0.50 + (1.0 / 9.0) * 0.02;
+        let expected_64 = 0.50 + (64.0 / 72.0) * 0.02;
+        assert!((fixed_1 - expected_1).abs() < 1e-12);
+        assert!((fixed_64 - expected_64).abs() < 1e-12);
+        // As W -> 0, surplus shrinks to 0 while V_after weight stays 1.0 (zero Flip-shock leak).
+        assert!(fixed_1 < 0.505 && fixed_64 < 0.525);
+        // Mean of per-world deep_world_sample must equal deep_cv_mean.
+        let sample_mean_64: f64 =
+            (0..64).map(|i| c64.deep_world_sample(i, m0, true)).sum::<f64>() / 64.0;
+        assert!((sample_mean_64 - fixed_64).abs() < 1e-12);
+
+        // Legacy formula leaks (1 - m0/(W+m0)) of the +0.15 Flip shock into the estimate!
+        let legacy_64 = c64.deep_cv_mean(m0, false);
+        assert!(
+            legacy_64 > 0.63,
+            "legacy CV leaks Flip shock at W=64: got {legacy_64:.4}"
+        );
+    }
+
+    #[test]
+    fn deep_full_turn_halving_and_unbiased_early_stop() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v3();
+
+        // 1. select_top_k_with_pass must force-include Pass when legal even if ranked below top-3.
+        let mut mask = [false; NUM_ACTIONS];
+        mask[0] = true;
+        mask[1] = true;
+        mask[2] = true;
+        mask[ACT_PASS] = true;
+        let mut probs = [0.0f32; NUM_ACTIONS];
+        probs[0] = 0.40;
+        probs[1] = 0.35;
+        probs[2] = 0.24;
+        probs[ACT_PASS] = 0.01;
+        let top = select_top_k_with_pass(&probs, &mask, 3);
+        assert_eq!(top.len(), 3);
+        assert!(top.iter().any(|&(a, _)| a == ACT_PASS));
+
+        // 2. Mid Sequential Halving (4 -> 2 at W=16) and effective_tau_phase == 0.0 at W >= 32.
+        let st = advance_to_market(&reg, 2, 808);
+        let cfg = SearchV3Config {
+            fast_worlds: 4,
+            max_deep_worlds: 32,
+            deep_batch_worlds: 16,
+            tau_phase: 0.015,
+            m0_crn: 8.0,
+            early_stop_se: 0.0, // disable early stop so we reach W=32 deterministically
+            instant_flip_rollouts: 32,
+            cv_fixed: true,
+            deep_full_turn: true,
+            deep_halving: true,
+            ..SearchV3Config::default()
+        };
+        let mut sess = SearchSessionV3::new(&st, &reg, &net, cfg, 999);
+        assert!(sess.candidates.len() >= 3, "widened nucleus must keep >= 3 candidates");
+
+        while sess.phase() == SearchV3Phase::Fast && !sess.is_done() {
+            sess.step_unit(&reg, &net);
+        }
+        assert_eq!(sess.phase(), SearchV3Phase::Deep);
+        let active_initial = sess.candidates.iter().filter(|c| c.deep_active).count();
+        assert!(active_initial <= 4, "Mid halving promotes at most 4 candidates, got {active_initial}");
+
+        while sess.deep_worlds_done() < 16 && !sess.is_done() {
+            sess.step_unit(&reg, &net);
+        }
+        let active_after_16 = sess.candidates.iter().filter(|c| c.deep_active).count();
+        assert!(
+            active_after_16 <= 2,
+            "Mid halving must prune to <= 2 active candidates at W=16, got {active_after_16}"
+        );
+
+        while !sess.is_done() {
+            sess.step_unit(&reg, &net);
+        }
+        assert_eq!(sess.deep_worlds_done(), 32);
+        assert_eq!(
+            sess.effective_tau_phase(),
+            0.0,
+            "Deep effective_tau_phase must be 0.0 once W >= 32"
+        );
+
+        // 3. Unbiased early-stop: equal unbiased win_probs with large prior gap must NOT early-stop.
+        let mut sess_es = SearchSessionV3::new(&st, &reg, &net, cfg, 1001);
+        sess_es.phase = SearchV3Phase::Deep;
+        sess_es.deep_worlds_done = 32;
+        sess_es.config.early_stop_se = 0.05;
+        sess_es.config.tau_phase = 0.05;
+        for c in &mut sess_es.candidates {
+            c.deep_active = false;
+        }
+        assert!(sess_es.candidates.len() >= 2);
+        for k in 0..2 {
+            let c = &mut sess_es.candidates[k];
+            c.deep_active = true;
+            c.log_prior = if k == 0 { -0.05 } else { -4.0 };
+            c.deep_v_after = vec![0.50; 32];
+            c.deep_v_dec = vec![0.50; 32];
+            // Tiny symmetric noise so se_diff > 0 and < early_stop_se, while mean win_prob is identical (0.50).
+            c.deep_search_r1 = (0..32)
+                .map(|i| if (i + k) % 2 == 0 { 0.501 } else { 0.499 })
+                .collect();
+        }
+        assert!(
+            !sess_es.check_deep_early_stop(),
+            "prior gap alone must not trigger unbiased early stop when win_probs are equal"
+        );
     }
 
 }

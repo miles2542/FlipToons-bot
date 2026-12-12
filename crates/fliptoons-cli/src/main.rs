@@ -280,7 +280,7 @@ pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Confi
                 max_budget_ms: 400.0,
                 fast_worlds: 24,
                 max_deep_worlds: 0,
-                m0_crn: 1.7,
+                m0_crn: 8.0,
                 tau_phase: 0.005,
                 ..SearchV3Config::default()
             },
@@ -292,7 +292,7 @@ pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Confi
                 max_budget_ms: 400.0,
                 fast_worlds: 16,
                 max_deep_worlds: 0,
-                m0_crn: 1.7,
+                m0_crn: 8.0,
                 tau_phase: 0.005,
                 ..SearchV3Config::default()
             },
@@ -302,9 +302,9 @@ pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Confi
             SearchV3Config {
                 fast_budget_ms: 400.0,
                 max_budget_ms: 2_500.0,
-                fast_worlds: 24,
+                fast_worlds: 16,
                 max_deep_worlds: 64,
-                m0_crn: 1.7,
+                m0_crn: 8.0,
                 tau_phase: 0.005,
                 ..SearchV3Config::default()
             },
@@ -316,7 +316,7 @@ pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Confi
                 max_budget_ms: 15_000.0,
                 fast_worlds: 24,
                 max_deep_worlds: 256,
-                m0_crn: 1.7,
+                m0_crn: 8.0,
                 tau_phase: 0.005,
                 ..SearchV3Config::default()
             },
@@ -326,9 +326,9 @@ pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Confi
             SearchV3Config {
                 fast_budget_ms: 400.0,
                 max_budget_ms: 2_500.0,
-                fast_worlds: 24,
+                fast_worlds: 16,
                 max_deep_worlds: 32,
-                m0_crn: 1.7,
+                m0_crn: 8.0,
                 tau_phase: 0.005,
                 ..SearchV3Config::default()
             },
@@ -375,16 +375,36 @@ pub(crate) fn parse_v3_config_from_args(args: &[String], role: &str) -> Result<S
         cfg.max_budget_ms = cfg.fast_budget_ms;
     }
     let m0_flag = format!("--{role}-v3-m0");
-    if let Some(s) = parse_flag(args, &m0_flag) {
+    if let Some(s) = parse_flag(args, &m0_flag).or_else(|| parse_flag(args, "--v3-m0")) {
         cfg.m0_crn = s
             .parse::<f64>()
             .map_err(|_| format!("Invalid {m0_flag} value: {s}"))?;
     }
     let tau_flag = format!("--{role}-v3-tau-phase");
-    if let Some(s) = parse_flag(args, &tau_flag) {
+    if let Some(s) = parse_flag(args, &tau_flag).or_else(|| parse_flag(args, "--v3-tau-phase")) {
         cfg.tau_phase = s
             .parse::<f64>()
             .map_err(|_| format!("Invalid {tau_flag} value: {s}"))?;
+    }
+    let cv_flag = format!("--{role}-v3-cv-mode");
+    if let Some(s) = parse_flag(args, &cv_flag).or_else(|| parse_flag(args, "--v3-cv-mode")) {
+        cfg.cv_fixed = match s.to_ascii_lowercase().as_str() {
+            "fixed" => true,
+            "legacy" => false,
+            _ => return Err(format!("Invalid {cv_flag} value: {s} (expected fixed|legacy)")),
+        };
+    }
+    let ft_flag = format!("--{role}-v3-deep-full-turn");
+    if let Some(s) = parse_flag(args, &ft_flag).or_else(|| parse_flag(args, "--v3-deep-full-turn")) {
+        cfg.deep_full_turn = s
+            .parse::<bool>()
+            .map_err(|_| format!("Invalid {ft_flag} value: {s} (expected true|false)"))?;
+    }
+    let halv_flag = format!("--{role}-v3-deep-halving");
+    if let Some(s) = parse_flag(args, &halv_flag).or_else(|| parse_flag(args, "--v3-deep-halving")) {
+        cfg.deep_halving = s
+            .parse::<bool>()
+            .map_err(|_| format!("Invalid {halv_flag} value: {s} (expected true|false)"))?;
     }
     Ok(cfg)
 }
