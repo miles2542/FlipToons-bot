@@ -18,18 +18,26 @@ use crate::search::{
     count_opponents_yet_to_act, is_final_market_turn, select_gumbel_crn_action, SearchAdvice,
     SearchCandidateAdvice, SearchMode,
 };
+use crate::search_mcts::{select_top_b_actions, MctsTree, PuctEnsemble};
 use crate::solver::{evaluate_deck_flip_ev, sanitize_search_state, FlipStats};
 use crate::state::{
     Action, GameState, Phase, SubPhase, CRITICS_CHOICE_BONUS, FINAL_FLIP_THRESHOLD,
     MAX_PLAYERS,
 };
 
-const MAX_NN_BATCH: usize = 64;
+pub(crate) const MAX_NN_BATCH: usize = 64;
 const EXACT_PERM_LIMIT: u64 = 1_024;
 const FAST_FINAL_MC_FLIPS: u32 = 256;
 const DEEP_FINAL_MC_STAGES: [u32; 2] = [1_024, 4_096];
 const FAST_WORLDS_PER_UNIT: u32 = 4;
 const DEEP_WORLDS_PER_UNIT: u32 = 2;
+const PUCT_INIT_WORLDS_PER_UNIT: u32 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeepAlgo {
+    TwoRound,
+    Puct,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SearchV3Config {
@@ -46,6 +54,11 @@ pub struct SearchV3Config {
     pub cv_fixed: bool,
     pub deep_full_turn: bool,
     pub deep_halving: bool,
+    pub deep_algo: DeepAlgo,
+    pub puct_c: f64,
+    pub puct_worlds: u32,
+    pub puct_sims: u32,
+    pub puct_fpu_penalty: f64,
 }
 
 impl Default for SearchV3Config {
@@ -64,6 +77,11 @@ impl Default for SearchV3Config {
             cv_fixed: true,
             deep_full_turn: true,
             deep_halving: true,
+            deep_algo: DeepAlgo::TwoRound,
+            puct_c: 0.65,
+            puct_worlds: 16,
+            puct_sims: 24,
+            puct_fpu_penalty: 0.03,
         }
     }
 }
@@ -81,7 +99,11 @@ impl SearchV3Config {
 
     #[inline]
     pub fn allows_deep(&self) -> bool {
-        self.max_deep_worlds > 0 && self.max_budget_ms > self.fast_budget_ms
+        let has_deep_work = match self.deep_algo {
+            DeepAlgo::TwoRound => self.max_deep_worlds > 0,
+            DeepAlgo::Puct => self.puct_worlds > 0 && self.puct_sims > 0,
+        };
+        has_deep_work && self.max_budget_ms > self.fast_budget_ms
     }
 }
 
@@ -110,7 +132,7 @@ pub struct StepOutcomeV3 {
 }
 
 #[inline]
-fn rotate_v_vec_to_absolute(
+pub(crate) fn rotate_v_vec_to_absolute(
     rel_v: &[f32; MAX_PLAYERS],
     active_player: u8,
     num_players: u8,
@@ -125,7 +147,7 @@ fn rotate_v_vec_to_absolute(
 }
 
 #[inline]
-fn legal_softmax(logits: &[f32; NUM_ACTIONS], mask: &[bool; NUM_ACTIONS]) -> [f32; NUM_ACTIONS] {
+pub(crate) fn legal_softmax(logits: &[f32; NUM_ACTIONS], mask: &[bool; NUM_ACTIONS]) -> [f32; NUM_ACTIONS] {
     let mut max_l = f32::NEG_INFINITY;
     for i in 0..NUM_ACTIONS {
         if mask[i] && logits[i] > max_l {
@@ -169,7 +191,7 @@ fn argmax_legal(logits: &[f32; NUM_ACTIONS], mask: &[bool; NUM_ACTIONS]) -> usiz
 }
 
 #[inline]
-fn is_special_subphase(subphase: SubPhase) -> bool {
+pub(crate) fn is_special_subphase(subphase: SubPhase) -> bool {
     matches!(
         subphase,
         SubPhase::CrowHire { .. }
@@ -478,16 +500,16 @@ fn compute_mc_seat_pmf(
     }
 }
 
-/// Evaluates a terminal (`FinalFlip` or `GameOver`) state via exact PMF (if `unique_perms <= 1024`)
-/// or CRN priority-key MC PMF (`mc_flips`) + exact `solve_independent_tie_dp`.
-fn evaluate_final_state_win_prob(
+/// Evaluates a terminal (`FinalFlip` or `GameOver`) state across all seats via exact PMF
+/// (if `unique_perms <= 1024`) or CRN priority-key MC PMF (`mc_flips`) + `solve_independent_tie_dp`.
+pub(crate) fn evaluate_final_state_win_probs(
     state: &GameState,
     registry: &CardRegistry,
-    hero: usize,
     mc_flips: u32,
     seed: u64,
-) -> f64 {
+) -> [f64; MAX_PLAYERS] {
     let n = state.num_players as usize;
+    let mut out = [0.0f64; MAX_PLAYERS];
     if state.phase == Phase::GameOver {
         let mut best = i16::MIN;
         for s in 0..n {
@@ -501,11 +523,13 @@ fn evaluate_final_state_win_prob(
                 ties += 1;
             }
         }
-        return if state.players[hero].fame == best {
-            1.0 / (ties.max(1) as f64)
-        } else {
-            0.0
-        };
+        let share = 1.0 / (ties.max(1) as f64);
+        for s in 0..n {
+            if state.players[s].fame == best {
+                out[s] = share;
+            }
+        }
+        return out;
     }
 
     if final_flips_are_independent(state) {
@@ -544,11 +568,14 @@ fn evaluate_final_state_win_prob(
         }
         let cc_local = state.critics_choice.map(|c| c as usize);
         let win_probs = solve_independent_tie_dp(n, &pmfs[..n], cc_local, &turn_order_rank[..n]);
-        return win_probs[hero];
+        for s in 0..n {
+            out[s] = win_probs[s];
+        }
+        return out;
     }
 
-    // Coupled Final Flip fallback: joint CRN rollouts.
-    let mut win_sum = 0.0f64;
+    // Coupled Final Flip fallback: joint CRN rollouts across all seats.
+    let mut win_sums = [0.0f64; MAX_PLAYERS];
     for w in 0..mc_flips {
         let mut sim = *state;
         sim.is_final_flip = true;
@@ -575,11 +602,28 @@ fn evaluate_final_state_win_prob(
                 ties += 1;
             }
         }
-        if sim.players[hero].fame == best {
-            win_sum += 1.0 / (ties.max(1) as f64);
+        let share = 1.0 / (ties.max(1) as f64);
+        for s in 0..n {
+            if sim.players[s].fame == best {
+                win_sums[s] += share;
+            }
         }
     }
-    win_sum / (mc_flips.max(1) as f64)
+    let inv = 1.0 / (mc_flips.max(1) as f64);
+    for s in 0..n {
+        out[s] = win_sums[s] * inv;
+    }
+    out
+}
+
+fn evaluate_final_state_win_prob(
+    state: &GameState,
+    registry: &CardRegistry,
+    hero: usize,
+    mc_flips: u32,
+    seed: u64,
+) -> f64 {
+    evaluate_final_state_win_probs(state, registry, mc_flips, seed)[hero]
 }
 
 fn step_reveals_hidden(state: &GameState, action: Action, next: &GameState) -> bool {
@@ -973,6 +1017,53 @@ impl RootCandV3 {
     }
 }
 
+/// Advances `rl` through non-decision phases and forced single-action steps, stopping at any
+/// nontrivial decision (`>= 2` legal actions) or at `Phase::Flip` / `Phase::FinalFlip` / `Phase::GameOver`.
+/// Returns `true` if stopped at Flip/FinalFlip/GameOver (or 0 legal actions), `false` at a decision.
+pub(crate) fn advance_until_decision_or_flip(rl: &mut RlState, registry: &CardRegistry) -> bool {
+    loop {
+        match rl.game.phase {
+            Phase::Flip | Phase::FinalFlip | Phase::GameOver => return true,
+            Phase::AfterMarket => rl.game.resolve_after_market(registry),
+            Phase::Cleanup => rl.game.resolve_cleanup(registry),
+            Phase::CheckFame => rl.game.resolve_check_fame(registry),
+            Phase::AfterFlip | Phase::Market => {
+                if rl.game.subphase == SubPhase::None {
+                    if rl.game.phase == Phase::AfterFlip {
+                        rl.game.phase = Phase::Market;
+                        rl.game.subphase = SubPhase::MarketAction;
+                        rl.game.active_player = rl.game.first_player;
+                        continue;
+                    }
+                    rl.game.phase = Phase::AfterMarket;
+                    continue;
+                }
+                if !matches!(rl.game.subphase, SubPhase::RaccoonHire { .. }) {
+                    rl.raccoon_selected_pile = None;
+                }
+                let mut mask = [false; NUM_ACTIONS];
+                rl.fill_action_mask(registry, &mut mask);
+                let mut legal_n = 0usize;
+                let mut sole = 0usize;
+                for (a, &ok) in mask.iter().enumerate() {
+                    if ok {
+                        legal_n += 1;
+                        sole = a;
+                    }
+                }
+                if legal_n == 0 {
+                    return true;
+                }
+                if legal_n == 1 {
+                    let _ = rl.apply_single_canonical_action(registry, sole);
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+}
+
 /// Batched rollout helper: advances all states in `states` through the current Market/AfterFlip
 /// round until every state reaches `Phase::Flip`, `Phase::FinalFlip`, or `Phase::GameOver`.
 /// If `gumbel_tau > 0.0`, uses CRN Gumbel-Max keyed by `(world_seed, round, seat, dec_idx)`.
@@ -992,53 +1083,8 @@ fn rollout_to_afterstate_batched(
     let mut dec_counters = vec![[0u8; MAX_PLAYERS]; count];
     let mut done = vec![false; count];
 
-    let advance_until_decision = |idx: usize, rl: &mut RlState| -> bool {
-        loop {
-            match rl.game.phase {
-                Phase::Flip | Phase::FinalFlip | Phase::GameOver => return true,
-                Phase::AfterMarket => rl.game.resolve_after_market(registry),
-                Phase::Cleanup => rl.game.resolve_cleanup(registry),
-                Phase::CheckFame => rl.game.resolve_check_fame(registry),
-                Phase::AfterFlip | Phase::Market => {
-                    if rl.game.subphase == SubPhase::None {
-                        if rl.game.phase == Phase::AfterFlip {
-                            rl.game.phase = Phase::Market;
-                            rl.game.subphase = SubPhase::MarketAction;
-                            rl.game.active_player = rl.game.first_player;
-                            continue;
-                        }
-                        rl.game.phase = Phase::AfterMarket;
-                        continue;
-                    }
-                    if !matches!(rl.game.subphase, SubPhase::RaccoonHire { .. }) {
-                        rl.raccoon_selected_pile = None;
-                    }
-                    let mut mask = [false; NUM_ACTIONS];
-                    rl.fill_action_mask(registry, &mut mask);
-                    let mut legal_n = 0usize;
-                    let mut sole = 0usize;
-                    for (a, &ok) in mask.iter().enumerate() {
-                        if ok {
-                            legal_n += 1;
-                            sole = a;
-                        }
-                    }
-                    if legal_n == 0 {
-                        return true;
-                    }
-                    if legal_n == 1 {
-                        let _ = rl.apply_single_canonical_action(registry, sole);
-                        let _ = idx;
-                        continue;
-                    }
-                    return false;
-                }
-            }
-        }
-    };
-
     for i in 0..count {
-        done[i] = advance_until_decision(i, &mut states[i]);
+        done[i] = advance_until_decision_or_flip(&mut states[i], registry);
     }
 
     for _iter in 0..64 {
@@ -1110,7 +1156,7 @@ fn rollout_to_afterstate_batched(
                 if states[wi].apply_single_canonical_action(registry, act_id).is_err() {
                     done[wi] = true;
                 } else {
-                    done[wi] = advance_until_decision(wi, &mut states[wi]);
+                    done[wi] = advance_until_decision_or_flip(&mut states[wi], registry);
                 }
             }
         }
@@ -1404,6 +1450,8 @@ pub struct SearchSessionV3 {
     deep_worlds_done: u32,
     deep_pruned_at_32: bool,
     deep_halving_stage: u8,
+    puct_ensemble: Option<PuctEnsemble>,
+    puct_halved: bool,
     nn_evals: u32,
     stopped_early: bool,
     done: bool,
@@ -1496,6 +1544,8 @@ impl SearchSessionV3 {
                 deep_worlds_done: 0,
                 deep_pruned_at_32: false,
                 deep_halving_stage: 0,
+                puct_ensemble: None,
+                puct_halved: false,
                 nn_evals,
                 stopped_early: false,
                 done: true,
@@ -1600,6 +1650,8 @@ impl SearchSessionV3 {
             deep_worlds_done: 0,
             deep_pruned_at_32: false,
             deep_halving_stage: 0,
+            puct_ensemble: None,
+            puct_halved: false,
             nn_evals,
             stopped_early: false,
             done: false,
@@ -1640,6 +1692,17 @@ impl SearchSessionV3 {
                 if self.use_final_pmf_branch {
                     let frac = (self.final_mc_stage_idx as f64) / (DEEP_FINAL_MC_STAGES.len() as f64);
                     (0.20 + 0.80 * frac).clamp(0.20, 0.99)
+                } else if self.config.deep_algo == DeepAlgo::Puct {
+                    let w_target = self.config.puct_worlds.max(1) as f64;
+                    let w_frac = ((self.deep_worlds_done as f64) / w_target).clamp(0.0, 1.0);
+                    let s_done = self
+                        .puct_ensemble
+                        .as_ref()
+                        .map(|e| e.sims_done())
+                        .unwrap_or(0) as f64;
+                    let s_target = self.config.puct_sims.max(1) as f64;
+                    let s_frac = (s_done / s_target).clamp(0.0, 1.0);
+                    (0.20 + 0.15 * w_frac + 0.65 * s_frac).clamp(0.20, 0.99)
                 } else {
                     let target = self.config.max_deep_worlds.max(1) as f64;
                     (0.20 + 0.80 * ((self.deep_worlds_done as f64) / target)).clamp(0.20, 0.99)
@@ -1649,11 +1712,17 @@ impl SearchSessionV3 {
     }
 
     fn effective_tau_phase(&self) -> f64 {
-        if self.use_final_pmf_branch
-            || is_special_subphase(self.sanitized_root.subphase)
-            || (self.phase == SearchV3Phase::Deep && self.deep_worlds_done >= 32)
-        {
+        if self.use_final_pmf_branch || is_special_subphase(self.sanitized_root.subphase) {
             0.0
+        } else if self.phase == SearchV3Phase::Deep
+            && (self.deep_worlds_done >= 32
+                || (self.config.deep_algo == DeepAlgo::Puct && self.puct_ensemble.is_some()))
+        {
+            if self.sanitized_root.round <= 3 {
+                self.config.tau_phase.min(0.003)
+            } else {
+                0.0
+            }
         } else {
             self.config.tau_phase
         }
@@ -2267,7 +2336,9 @@ impl SearchSessionV3 {
             .collect();
         order.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        let max_k = if self.config.deep_halving {
+        let max_k = if self.config.deep_algo == DeepAlgo::Puct {
+            4
+        } else if self.config.deep_halving {
             if self.config.max_deep_worlds >= 128 {
                 6
             } else {
@@ -2734,6 +2805,294 @@ impl SearchSessionV3 {
         se_diff < self.config.early_stop_se && gap > 3.0 * se_diff
     }
 
+
+    fn puct_stage1_sims(&self) -> u32 {
+        if !self.config.deep_halving {
+            return self.config.puct_sims;
+        }
+        if self.config.puct_sims >= 48 {
+            12
+        } else {
+            (self.config.puct_sims / 3).max(1)
+        }
+    }
+
+    fn run_puct_init_chunk(&mut self, registry: &CardRegistry, net: &PolicyValueNet, n_worlds: u32) {
+        let active_cands: Vec<usize> = self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| if c.deep_active { Some(i) } else { None })
+            .collect();
+        if active_cands.is_empty() || n_worlds == 0 {
+            self.done = true;
+            return;
+        }
+
+        if self.puct_ensemble.is_none() {
+            let mut ens = PuctEnsemble::new(
+                self.candidates.len(),
+                splitmix64(self.seed ^ 0x90C7_0001),
+                self.config.puct_c,
+                self.config.puct_fpu_penalty,
+            );
+            for &ci in &active_cands {
+                ens.set_cand_active(ci, true);
+            }
+            self.puct_ensemble = Some(ens);
+        }
+
+        let hero = self.hero as usize;
+        let n = self.num_players as usize;
+        let k_act = active_cands.len();
+        let total_pairs = k_act * (n_worlds as usize);
+
+        let mut rls_a = Vec::with_capacity(total_pairs);
+        let mut w_seeds_a = Vec::with_capacity(total_pairs);
+        let mut pair_meta: Vec<(usize, u32)> = Vec::with_capacity(total_pairs);
+
+        for dw in 0..n_worlds {
+            let w_idx = self.deep_worlds_done + dw;
+            let w_refill_seed = splitmix64(
+                self.seed ^ 0xDEE9_A000 ^ ((w_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            );
+            let mut crn_root = self.sanitized_root;
+            crn_root.toon_deck.shuffle_by_crn_key(w_refill_seed, 0);
+            for s in 0..n {
+                let s_seed =
+                    splitmix64(w_refill_seed ^ ((s as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)));
+                crn_root.players[s].deck.shuffle_by_crn_key(s_seed, 0);
+            }
+            crn_root.rng = SplitRng::new(
+                splitmix64(w_refill_seed ^ 0x1111_2222_3333_4444),
+                splitmix64(w_refill_seed ^ 0x5555_6666_7777_8888),
+            );
+
+            for &ci in &active_cands {
+                let mut st = crn_root;
+                if st.apply_action(registry, self.candidates[ci].root_action).is_ok() {
+                    rls_a.push(RlState::new(st));
+                    w_seeds_a.push(w_refill_seed);
+                    pair_meta.push((ci, w_idx));
+                }
+            }
+        }
+
+        let (after_games_a, v_after_a) = if self.config.deep_full_turn {
+            let cand_indices_a: Vec<usize> = pair_meta.iter().map(|&(ci, _)| ci).collect();
+            self.evaluate_round_r_full_turn(&mut rls_a, &w_seeds_a, &cand_indices_a, registry, net)
+        } else {
+            rollout_to_afterstate_batched(
+                &mut rls_a,
+                &w_seeds_a,
+                registry,
+                net,
+                0.0,
+                &mut self.nn_evals,
+            );
+            let games: Vec<GameState> = rls_a.iter().map(|r| r.game).collect();
+            let vals = eval_afterstates_batched(
+                &games,
+                &w_seeds_a,
+                registry,
+                net,
+                hero,
+                FAST_FINAL_MC_FLIPS,
+                &mut self.nn_evals,
+            );
+            (games, vals)
+        };
+
+        let mut v_dec_hero_vals = vec![0.0f64; pair_meta.len()];
+        let mut s_prime_indices: Vec<usize> = Vec::new();
+        let mut s_prime_rls: Vec<RlState> = Vec::new();
+        let mut new_trees: Vec<Option<MctsTree>> = vec![None; pair_meta.len()];
+
+        for (pi, &(ci, w_idx)) in pair_meta.iter().enumerate() {
+            let s_after = after_games_a[pi];
+            if matches!(s_after.phase, Phase::FinalFlip | Phase::GameOver) {
+                let mut v_vec = [0.0f64; MAX_PLAYERS];
+                v_vec[hero] = v_after_a[pi];
+                v_dec_hero_vals[pi] = v_after_a[pi];
+                new_trees[pi] = Some(MctsTree::new_terminal(
+                    ci,
+                    w_idx,
+                    n,
+                    RlState::new(s_after),
+                    v_vec,
+                ));
+                continue;
+            }
+            let mut st = s_after;
+            run_flip_phase_priority_key(&mut st, registry, self.seed ^ 0xF119_B000, w_idx);
+            st.resolve_check_fame(registry);
+
+            let mut rl_prime = RlState::new(st);
+            let stopped = advance_until_decision_or_flip(&mut rl_prime, registry);
+            if stopped || matches!(rl_prime.game.phase, Phase::Flip | Phase::FinalFlip | Phase::GameOver) {
+                let term_v = if matches!(rl_prime.game.phase, Phase::FinalFlip | Phase::GameOver) {
+                    evaluate_final_state_win_probs(
+                        &rl_prime.game,
+                        registry,
+                        FAST_FINAL_MC_FLIPS,
+                        splitmix64(self.seed ^ 0xDEE9_B001 ^ (w_idx as u64)),
+                    )
+                } else {
+                    let mut v_vec = [0.0f64; MAX_PLAYERS];
+                    v_vec[hero] = v_after_a[pi];
+                    v_vec
+                };
+                v_dec_hero_vals[pi] = term_v[hero];
+                new_trees[pi] = Some(MctsTree::new_terminal(ci, w_idx, n, rl_prime, term_v));
+            } else {
+                s_prime_indices.push(pi);
+                s_prime_rls.push(rl_prime);
+            }
+        }
+
+        // Batch-evaluate V_dec(s') AND root policy priors in one forward_batch pass.
+        for (chunk_start, chunk) in s_prime_rls.chunks(MAX_NN_BATCH).enumerate() {
+            let base = chunk_start * MAX_NN_BATCH;
+            let b = chunk.len();
+            let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+            let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
+            let mut batch_sm = vec![false; b * MAX_PLAYERS];
+            let mut batch_subs = Vec::with_capacity(b);
+            let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
+
+            for (bi, rl) in chunk.iter().enumerate() {
+                let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                let mut xg = [0.0f32; F_GLOBAL];
+                let mut sm = [false; MAX_PLAYERS];
+                rl.encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                let flat_s =
+                    &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                for s in 0..MAX_PLAYERS {
+                    flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                }
+                batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
+                batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
+                batch_subs.push(rl.rl_subphase());
+                rl.fill_action_mask(registry, &mut batch_masks[bi]);
+            }
+
+            let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+            let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
+            net.forward_batch(
+                &batch_xs,
+                &batch_xg,
+                &batch_sm,
+                &batch_subs,
+                b,
+                &mut out_logits,
+                &mut out_v,
+            );
+            self.nn_evals += b as u32;
+
+            for (bi, rl) in chunk.iter().enumerate() {
+                let pi = s_prime_indices[base + bi];
+                let (ci, w_idx) = pair_meta[pi];
+                let mut logits = [0.0f32; NUM_ACTIONS];
+                logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
+                let mut rel_v = [0.0f32; MAX_PLAYERS];
+                rel_v.copy_from_slice(&out_v[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS]);
+                let abs_v_f32 =
+                    rotate_v_vec_to_absolute(&rel_v, rl.game.active_player, rl.game.num_players);
+                let mut abs_v = [0.0f64; MAX_PLAYERS];
+                for s in 0..n {
+                    abs_v[s] = abs_v_f32[s] as f64;
+                }
+                v_dec_hero_vals[pi] = abs_v[hero];
+                let probs = legal_softmax(&logits, &batch_masks[bi]);
+                let top = select_top_b_actions(rl, &probs, &batch_masks[bi]);
+                new_trees[pi] = Some(MctsTree::new_decision_root(
+                    ci,
+                    w_idx,
+                    n,
+                    rl.clone(),
+                    abs_v,
+                    &top,
+                ));
+            }
+        }
+
+        let ens = self.puct_ensemble.as_mut().expect("puct_ensemble initialized");
+        for (pi, &(ci, _)) in pair_meta.iter().enumerate() {
+            if let Some(tree) = new_trees[pi].take() {
+                let q0 = tree.root_q_hero(hero);
+                ens.push_tree(tree);
+                self.candidates[ci].deep_v_after.push(v_after_a[pi]);
+                self.candidates[ci].deep_v_dec.push(v_dec_hero_vals[pi]);
+                self.candidates[ci].deep_search_r1.push(q0);
+            }
+        }
+        self.deep_worlds_done += n_worlds;
+
+        if self.deep_worlds_done >= self.config.puct_worlds
+            && self.puct_ensemble.as_ref().map(|e| e.active_tree_count()).unwrap_or(0) == 0
+        {
+            self.done = true;
+        }
+    }
+
+    fn run_puct_sims_chunk(&mut self, registry: &CardRegistry, net: &PolicyValueNet) {
+        let hero = self.hero as usize;
+        let stage1_sims = self.puct_stage1_sims();
+        let target_sims = self.config.puct_sims;
+
+        let (sims_done, active_trees) = match self.puct_ensemble.as_ref() {
+            Some(ens) => (ens.sims_done(), ens.active_tree_count()),
+            None => {
+                self.done = true;
+                return;
+            }
+        };
+        if active_trees == 0 || sims_done >= target_sims {
+            self.done = true;
+            return;
+        }
+
+        // Run 1 sim/unit when > 48 active trees, 2 sims/unit when <= 48 active trees
+        // so each step_unit stays <= ~64 NN evals (~50 ms WASM) for clean 40ms yielding.
+        let mut take_sims = if active_trees > 48 { 1u32 } else { 2u32 };
+        if self.config.deep_halving && !self.puct_halved && sims_done < stage1_sims {
+            take_sims = take_sims.min(stage1_sims - sims_done);
+        } else {
+            take_sims = take_sims.min(target_sims - sims_done);
+        }
+
+        if let Some(ens) = self.puct_ensemble.as_mut() {
+            ens.run_lockstep_sims(take_sims, registry, net, &mut self.nn_evals);
+            for tree in ens.trees() {
+                let ci = tree.cand_idx;
+                let wi = tree.world_idx as usize;
+                if self.candidates[ci].deep_active && wi < self.candidates[ci].deep_search_r1.len() {
+                    self.candidates[ci].deep_search_r1[wi] = tree.root_q_hero(hero);
+                }
+            }
+        }
+
+        let new_sims_done = self
+            .puct_ensemble
+            .as_ref()
+            .map(|e| e.sims_done())
+            .unwrap_or(target_sims);
+
+        if self.config.deep_halving && !self.puct_halved && new_sims_done >= stage1_sims {
+            self.prune_deep_to_top_k(2);
+            self.puct_halved = true;
+            if let Some(ens) = self.puct_ensemble.as_mut() {
+                for (ci, c) in self.candidates.iter().enumerate() {
+                    ens.set_cand_active(ci, c.deep_active);
+                }
+            }
+        }
+
+        if new_sims_done >= target_sims {
+            self.done = true;
+        }
+    }
+
     /// Advances the search by one small deterministic unit of work.
     pub fn step_unit(&mut self, registry: &CardRegistry, net: &PolicyValueNet) -> StepOutcomeV3 {
         if self.done {
@@ -2783,6 +3142,14 @@ impl SearchSessionV3 {
                     }
                     if self.final_mc_stage_idx >= DEEP_FINAL_MC_STAGES.len() || self.all_final_exact {
                         self.done = true;
+                    }
+                } else if self.config.deep_algo == DeepAlgo::Puct {
+                    if self.deep_worlds_done < self.config.puct_worlds {
+                        let rem = self.config.puct_worlds.saturating_sub(self.deep_worlds_done);
+                        let take = rem.min(PUCT_INIT_WORLDS_PER_UNIT).max(1);
+                        self.run_puct_init_chunk(registry, net, take);
+                    } else {
+                        self.run_puct_sims_chunk(registry, net);
                     }
                 } else {
                     let rem = self.config.max_deep_worlds.saturating_sub(self.deep_worlds_done);
@@ -3666,10 +4033,17 @@ mod tests {
             sess.step_unit(&reg, &net);
         }
         assert_eq!(sess.deep_worlds_done(), 32);
+        // Round 1..=3 retains small prior floor (<= 0.003); Round >= 4 drops to 0.0.
+        assert_eq!(
+            sess.effective_tau_phase(),
+            0.003,
+            "Deep effective_tau_phase must keep 0.003 floor in R1-R3"
+        );
+        sess.sanitized_root.round = 4;
         assert_eq!(
             sess.effective_tau_phase(),
             0.0,
-            "Deep effective_tau_phase must be 0.0 once W >= 32"
+            "Deep effective_tau_phase must be 0.0 in R4+ once W >= 32"
         );
 
         // 3. Unbiased early-stop: equal unbiased win_probs with large prior gap must NOT early-stop.
@@ -3697,6 +4071,91 @@ mod tests {
             !sess_es.check_deep_early_stop(),
             "prior gap alone must not trigger unbiased early stop when win_probs are equal"
         );
+    }
+
+    #[test]
+    fn puct_determinism_1t_vs_2t_and_chunked_wasm_cancel() {
+        let reg = Arc::new(CardRegistry::new());
+        let net = Arc::new(make_dummy_net_v3());
+        let st = advance_to_market(&reg, 3, 1234);
+        let cfg = SearchV3Config {
+            fast_budget_ms: 400.0,
+            max_budget_ms: 2_500.0,
+            fast_worlds: 4,
+            deep_algo: DeepAlgo::Puct,
+            puct_worlds: 8,
+            puct_sims: 9,
+            puct_c: 0.65,
+            puct_fpu_penalty: 0.03,
+            m0_crn: 8.0,
+            tau_phase: 0.005,
+            instant_flip_rollouts: 32,
+            ..SearchV3Config::default()
+        };
+
+        // 1. 1T vs 2T determinism check.
+        let adv_1t = advise_search_v3(&st, &reg, &net, &cfg, 202612);
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let reg_c = Arc::clone(&reg);
+                let net_c = Arc::clone(&net);
+                std::thread::spawn(move || advise_search_v3(&st, &reg_c, &net_c, &cfg, 202612))
+            })
+            .collect();
+        for h in handles {
+            let adv_t = h.join().expect("thread join");
+            assert_eq!(adv_1t.nn_evals, adv_t.nn_evals);
+            assert_eq!(adv_1t.candidates.len(), adv_t.candidates.len());
+            for (a, b) in adv_1t.candidates.iter().zip(adv_t.candidates.iter()) {
+                assert_eq!(a.actions, b.actions);
+                assert_eq!(a.win_prob.to_bits(), b.win_prob.to_bits());
+                assert_eq!(a.score.to_bits(), b.score.to_bits());
+            }
+        }
+
+        // 2. Chunked WASM-style search_start -> search_step(40ms) -> snapshot -> search_cancel (drop).
+        let mut sess = SearchSessionV3::new(&st, &reg, &net, cfg, 202612);
+        let clock = std::cell::Cell::new(0.0f64);
+        let mut steps = 0u32;
+        let mut saw_fast_done = false;
+        let mut saw_deep_mid = false;
+        while !sess.is_done() && steps < 100 {
+            let outcome = sess.step_with_budget(
+                &reg,
+                &net,
+                || {
+                    let next = clock.get() + 25.0;
+                    clock.set(next);
+                    next
+                },
+                40.0,
+                0.0,
+            );
+            steps += 1;
+            if outcome.fast_just_finished {
+                saw_fast_done = true;
+            }
+            if outcome.phase == SearchV3Phase::Deep && !outcome.done {
+                saw_deep_mid = true;
+                let snap = sess.snapshot();
+                assert!(!snap.candidates.is_empty());
+                assert!(snap.candidates[0].win_prob.is_finite());
+            }
+        }
+        assert!(saw_fast_done, "must cleanly signal fast_just_finished");
+        assert!(saw_deep_mid, "must yield mid-Deep across 40ms slices");
+        assert!(sess.is_done(), "must complete within step budget");
+        assert_eq!(sess.deep_worlds_done(), 8);
+        assert_eq!(sess.puct_ensemble.as_ref().unwrap().sims_done(), 9);
+        assert!(sess.puct_halved, "Sequential Halving must trigger at Stage 1");
+
+        // Mid-search cancel (dropping an in-progress PUCT session) must be clean.
+        let mut sess_cancel = SearchSessionV3::new(&st, &reg, &net, cfg, 202612);
+        let _ = sess_cancel.step_unit(&reg, &net);
+        let _ = sess_cancel.step_unit(&reg, &net);
+        let snap_cancel = sess_cancel.snapshot();
+        assert!(!snap_cancel.candidates.is_empty());
+        drop(sess_cancel);
     }
 
 }

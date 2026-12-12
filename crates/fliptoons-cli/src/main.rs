@@ -23,7 +23,7 @@ use fliptoons_core::state::MAX_PLAYERS;
 use fliptoons_core::rl::encode_afterstate_observation;
 use fliptoons_core::search::{advise_search, SearchConfig};
 use fliptoons_core::search_v3::{
-    advise_search_v3, run_flip_phase_priority_key, SearchV3Config,
+    advise_search_v3, run_flip_phase_priority_key, DeepAlgo, SearchV3Config,
 };
 use fliptoons_core::solver::{
     enumerate_market_turn_candidates, evaluate_final_flip_candidates,
@@ -333,9 +333,41 @@ pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Confi
                 ..SearchV3Config::default()
             },
         )),
+        "mid-puct" => Ok((
+            "mid-puct",
+            SearchV3Config {
+                fast_budget_ms: 400.0,
+                max_budget_ms: 2_500.0,
+                fast_worlds: 16,
+                deep_algo: DeepAlgo::Puct,
+                puct_worlds: 16,
+                puct_sims: 24,
+                puct_c: 0.65,
+                puct_fpu_penalty: 0.03,
+                m0_crn: 8.0,
+                tau_phase: 0.005,
+                ..SearchV3Config::default()
+            },
+        )),
+        "deep-puct" => Ok((
+            "deep-puct",
+            SearchV3Config {
+                fast_budget_ms: 400.0,
+                max_budget_ms: 15_000.0,
+                fast_worlds: 24,
+                deep_algo: DeepAlgo::Puct,
+                puct_worlds: 32,
+                puct_sims: 80,
+                puct_c: 0.65,
+                puct_fpu_penalty: 0.03,
+                m0_crn: 8.0,
+                tau_phase: 0.005,
+                ..SearchV3Config::default()
+            },
+        )),
         "default" => Ok(("default", SearchV3Config::default())),
         other => Err(format!(
-            "unknown v3 preset '{other}' (expected fast, fast16, mid, deep, deep32, or default)"
+            "unknown v3 preset '{other}' (expected fast, fast16, mid, deep, deep32, mid-puct, deep-puct, or default)"
         )),
     }
 }
@@ -405,6 +437,51 @@ pub(crate) fn parse_v3_config_from_args(args: &[String], role: &str) -> Result<S
         cfg.deep_halving = s
             .parse::<bool>()
             .map_err(|_| format!("Invalid {halv_flag} value: {s} (expected true|false)"))?;
+    }
+    let algo_flag = format!("--{role}-v3-deep-algo");
+    if let Some(s) = parse_flag(args, &algo_flag).or_else(|| parse_flag(args, "--v3-deep-algo")) {
+        cfg.deep_algo = match s.to_ascii_lowercase().as_str() {
+            "2round" => DeepAlgo::TwoRound,
+            "puct" => {
+                if cfg.max_budget_ms <= cfg.fast_budget_ms {
+                    cfg.max_budget_ms = 2_500.0;
+                }
+                DeepAlgo::Puct
+            }
+            _ => {
+                return Err(format!(
+                    "Invalid {algo_flag} value: {s} (expected 2round|puct)"
+                ))
+            }
+        };
+    }
+    let puct_c_flag = format!("--{role}-v3-puct-c");
+    if let Some(s) = parse_flag(args, &puct_c_flag).or_else(|| parse_flag(args, "--v3-puct-c")) {
+        cfg.puct_c = s
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid {puct_c_flag} value: {s}"))?;
+    }
+    let puct_w_flag = format!("--{role}-v3-puct-worlds");
+    if let Some(s) =
+        parse_flag(args, &puct_w_flag).or_else(|| parse_flag(args, "--v3-puct-worlds"))
+    {
+        cfg.puct_worlds = s
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid {puct_w_flag} value: {s}"))?;
+    }
+    let puct_s_flag = format!("--{role}-v3-puct-sims");
+    if let Some(s) = parse_flag(args, &puct_s_flag).or_else(|| parse_flag(args, "--v3-puct-sims")) {
+        cfg.puct_sims = s
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid {puct_s_flag} value: {s}"))?;
+    }
+    let puct_fpu_flag = format!("--{role}-v3-puct-fpu-penalty");
+    if let Some(s) =
+        parse_flag(args, &puct_fpu_flag).or_else(|| parse_flag(args, "--v3-puct-fpu-penalty"))
+    {
+        cfg.puct_fpu_penalty = s
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid {puct_fpu_flag} value: {s}"))?;
     }
     Ok(cfg)
 }
@@ -2454,6 +2531,19 @@ mod tests {
         let (_, mid) = parse_v3_preset("mid").unwrap();
         assert!(mid.allows_deep());
         assert_eq!(mid.max_deep_worlds, 64);
+        assert_eq!(mid.deep_algo, DeepAlgo::TwoRound);
+
+        let (_, mid_puct) = parse_v3_preset("mid-puct").unwrap();
+        assert!(mid_puct.allows_deep());
+        assert_eq!(mid_puct.deep_algo, DeepAlgo::Puct);
+        assert_eq!(mid_puct.puct_worlds, 16);
+        assert_eq!(mid_puct.puct_sims, 24);
+
+        let (_, deep_puct) = parse_v3_preset("deep-puct").unwrap();
+        assert!(deep_puct.allows_deep());
+        assert_eq!(deep_puct.deep_algo, DeepAlgo::Puct);
+        assert_eq!(deep_puct.puct_worlds, 32);
+        assert_eq!(deep_puct.puct_sims, 80);
 
         let (_, deep) = parse_v3_preset("deep").unwrap();
         assert!(deep.allows_deep());
