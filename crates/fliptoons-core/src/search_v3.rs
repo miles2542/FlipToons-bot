@@ -80,7 +80,7 @@ impl Default for SearchV3Config {
             deep_algo: DeepAlgo::TwoRound,
             puct_c: 0.65,
             puct_worlds: 16,
-            puct_sims: 24,
+            puct_sims: 48,
             puct_fpu_penalty: 0.03,
         }
     }
@@ -1675,6 +1675,36 @@ impl SearchSessionV3 {
         self.deep_worlds_done
     }
 
+    #[inline]
+    fn use_puct_deep(&self) -> bool {
+        self.config.deep_algo == DeepAlgo::Puct
+            && !(self.is_final_market && self.opps_yet_to_act > 0)
+    }
+
+    #[inline]
+    fn effective_two_round_worlds(&self) -> u32 {
+        if self.config.deep_algo == DeepAlgo::Puct
+            && self.is_final_market
+            && self.opps_yet_to_act > 0
+        {
+            let target = if self.config.puct_worlds <= 16 {
+                64
+            } else {
+                self.config.max_deep_worlds.max(64)
+            };
+            if self.config.max_deep_worlds > 0 {
+                self.config
+                    .max_deep_worlds
+                    .min(target)
+                    .max(self.config.puct_worlds)
+            } else {
+                target.max(self.config.puct_worlds)
+            }
+        } else {
+            self.config.max_deep_worlds
+        }
+    }
+
     pub fn progress(&self) -> f64 {
         if self.done {
             return 1.0;
@@ -1692,7 +1722,7 @@ impl SearchSessionV3 {
                 if self.use_final_pmf_branch {
                     let frac = (self.final_mc_stage_idx as f64) / (DEEP_FINAL_MC_STAGES.len() as f64);
                     (0.20 + 0.80 * frac).clamp(0.20, 0.99)
-                } else if self.config.deep_algo == DeepAlgo::Puct {
+                } else if self.use_puct_deep() {
                     let w_target = self.config.puct_worlds.max(1) as f64;
                     let w_frac = ((self.deep_worlds_done as f64) / w_target).clamp(0.0, 1.0);
                     let s_done = self
@@ -1704,7 +1734,7 @@ impl SearchSessionV3 {
                     let s_frac = (s_done / s_target).clamp(0.0, 1.0);
                     (0.20 + 0.15 * w_frac + 0.65 * s_frac).clamp(0.20, 0.99)
                 } else {
-                    let target = self.config.max_deep_worlds.max(1) as f64;
+                    let target = self.effective_two_round_worlds().max(1) as f64;
                     (0.20 + 0.80 * ((self.deep_worlds_done as f64) / target)).clamp(0.20, 0.99)
                 }
             }
@@ -1716,7 +1746,7 @@ impl SearchSessionV3 {
             0.0
         } else if self.phase == SearchV3Phase::Deep
             && (self.deep_worlds_done >= 32
-                || (self.config.deep_algo == DeepAlgo::Puct && self.puct_ensemble.is_some()))
+                || (self.use_puct_deep() && self.puct_ensemble.is_some()))
         {
             if self.sanitized_root.round <= 3 {
                 self.config.tau_phase.min(0.003)
@@ -2336,10 +2366,10 @@ impl SearchSessionV3 {
             .collect();
         order.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        let max_k = if self.config.deep_algo == DeepAlgo::Puct {
+        let max_k = if self.use_puct_deep() {
             4
         } else if self.config.deep_halving {
-            if self.config.max_deep_worlds >= 128 {
+            if self.effective_two_round_worlds() >= 128 {
                 6
             } else {
                 4
@@ -2699,9 +2729,10 @@ impl SearchSessionV3 {
         self.deep_worlds_done += n_worlds;
 
         // Check Sequential Halving (or legacy W=32 pruning) and early-stop at batch boundaries.
+        let target_worlds = self.effective_two_round_worlds();
         let batch_sz = self.config.deep_batch_worlds.max(1);
         if self.config.deep_halving {
-            if self.config.max_deep_worlds >= 128 {
+            if target_worlds >= 128 {
                 if self.deep_worlds_done >= 16 && self.deep_halving_stage == 0 {
                     self.prune_deep_to_top_k(3);
                     self.deep_halving_stage = 1;
@@ -2724,7 +2755,7 @@ impl SearchSessionV3 {
                 self.done = true;
             }
         }
-        if self.deep_worlds_done >= self.config.max_deep_worlds {
+        if self.deep_worlds_done >= target_worlds {
             self.done = true;
         }
     }
@@ -2810,11 +2841,7 @@ impl SearchSessionV3 {
         if !self.config.deep_halving {
             return self.config.puct_sims;
         }
-        if self.config.puct_sims >= 48 {
-            12
-        } else {
-            (self.config.puct_sims / 3).max(1)
-        }
+        (self.config.puct_sims / 3).max(8).min(self.config.puct_sims)
     }
 
     fn run_puct_init_chunk(&mut self, registry: &CardRegistry, net: &PolicyValueNet, n_worlds: u32) {
@@ -3143,7 +3170,7 @@ impl SearchSessionV3 {
                     if self.final_mc_stage_idx >= DEEP_FINAL_MC_STAGES.len() || self.all_final_exact {
                         self.done = true;
                     }
-                } else if self.config.deep_algo == DeepAlgo::Puct {
+                } else if self.use_puct_deep() {
                     if self.deep_worlds_done < self.config.puct_worlds {
                         let rem = self.config.puct_worlds.saturating_sub(self.deep_worlds_done);
                         let take = rem.min(PUCT_INIT_WORLDS_PER_UNIT).max(1);
@@ -3152,7 +3179,8 @@ impl SearchSessionV3 {
                         self.run_puct_sims_chunk(registry, net);
                     }
                 } else {
-                    let rem = self.config.max_deep_worlds.saturating_sub(self.deep_worlds_done);
+                    let target_worlds = self.effective_two_round_worlds();
+                    let rem = target_worlds.saturating_sub(self.deep_worlds_done);
                     let take = rem.min(DEEP_WORLDS_PER_UNIT).max(1);
                     self.run_deep_worlds_chunk(registry, net, take);
                 }
@@ -4156,6 +4184,85 @@ mod tests {
         let snap_cancel = sess_cancel.snapshot();
         assert!(!snap_cancel.candidates.is_empty());
         drop(sess_cancel);
+    }
+
+    #[test]
+    fn puct_final_market_opps_yet_to_act_routes_to_64_worlds_and_stage1_schedule() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v3();
+
+        // 1. Verify puct_stage1_sims schedule: 16 at 48 (mid-puct), 26 at 80 (deep-puct).
+        let st_normal = advance_to_market(&reg, 4, 2026);
+        let cfg_mid_puct = SearchV3Config {
+            fast_budget_ms: 400.0,
+            max_budget_ms: 2_500.0,
+            fast_worlds: 4,
+            max_deep_worlds: 64,
+            deep_algo: DeepAlgo::Puct,
+            puct_worlds: 16,
+            puct_sims: 48,
+            ..SearchV3Config::default()
+        };
+        let sess_mid = SearchSessionV3::new(&st_normal, &reg, &net, cfg_mid_puct, 101);
+        assert_eq!(sess_mid.puct_stage1_sims(), 16);
+        assert!(sess_mid.use_puct_deep());
+
+        let cfg_deep_puct = SearchV3Config {
+            max_deep_worlds: 256,
+            puct_worlds: 32,
+            puct_sims: 80,
+            ..cfg_mid_puct
+        };
+        let sess_deep = SearchSessionV3::new(&st_normal, &reg, &net, cfg_deep_puct, 102);
+        assert_eq!(sess_deep.puct_stage1_sims(), 26);
+
+        // 2. Verify Final Market with opps_yet_to_act > 0 routes DeepAlgo::Puct to W=64 Phase A worlds.
+        let mut st_final = advance_to_market(&reg, 3, 4040);
+        st_final.final_flip_triggered = true;
+        for s in 0..3 {
+            st_final.players[s].acted_this_market = false;
+        }
+        let cfg_final = SearchV3Config {
+            fast_budget_ms: 400.0,
+            max_budget_ms: 2_500.0,
+            fast_worlds: 4,
+            max_deep_worlds: 512,
+            deep_algo: DeepAlgo::Puct,
+            puct_worlds: 16,
+            puct_sims: 48,
+            early_stop_se: 0.0,
+            instant_flip_rollouts: 32,
+            ..SearchV3Config::default()
+        };
+        let mut sess_final = SearchSessionV3::new(&st_final, &reg, &net, cfg_final, 202612);
+        assert!(sess_final.is_final_market);
+        assert!(sess_final.opps_yet_to_act > 0);
+        assert!(!sess_final.use_puct_deep());
+        assert_eq!(sess_final.effective_two_round_worlds(), 64);
+
+        let mut steps = 0u32;
+        while !sess_final.is_done() && steps < 64 {
+            sess_final.step_unit(&reg, &net);
+            steps += 1;
+        }
+        assert!(sess_final.is_done());
+        assert!(
+            sess_final.puct_ensemble.is_none(),
+            "Final Market with opponents yet to act must bypass PUCT trees"
+        );
+        assert!(
+            sess_final.deep_worlds_done() >= 64,
+            "Final Market with opponents yet to act must run W>=64 worlds, got {}",
+            sess_final.deep_worlds_done()
+        );
+        assert!(
+            sess_final.deep_halving_stage >= 1,
+            "Sequential Halving 4->2 at W=16 must trigger"
+        );
+        let snap = sess_final.snapshot();
+        assert_eq!(snap.mode, SearchMode::FinalMarketOpponentRollout);
+        assert!(!snap.candidates.is_empty());
+        assert!(snap.candidates[0].win_prob.is_finite());
     }
 
 }

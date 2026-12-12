@@ -339,9 +339,10 @@ pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Confi
                 fast_budget_ms: 400.0,
                 max_budget_ms: 2_500.0,
                 fast_worlds: 16,
+                max_deep_worlds: 64,
                 deep_algo: DeepAlgo::Puct,
                 puct_worlds: 16,
-                puct_sims: 24,
+                puct_sims: 48,
                 puct_c: 0.65,
                 puct_fpu_penalty: 0.03,
                 m0_crn: 8.0,
@@ -355,6 +356,7 @@ pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Confi
                 fast_budget_ms: 400.0,
                 max_budget_ms: 15_000.0,
                 fast_worlds: 24,
+                max_deep_worlds: 256,
                 deep_algo: DeepAlgo::Puct,
                 puct_worlds: 32,
                 puct_sims: 80,
@@ -883,7 +885,20 @@ impl BotSpec {
             let net = PolicyValueNet::from_f16_bytes(&bytes)
                 .map_err(|e| format!("failed to parse FTN2/FTN3 weights '{path}': {e}"))?;
             let mode_tag = if v3_cfg.allows_deep() {
-                format!("w={},m0={:.1},tp={:.3}", v3_cfg.max_deep_worlds, v3_cfg.m0_crn, v3_cfg.tau_phase)
+                match v3_cfg.deep_algo {
+                    DeepAlgo::Puct => format!(
+                        "puct(w={},s={}),fw={},m0={:.1},tp={:.3}",
+                        v3_cfg.puct_worlds,
+                        v3_cfg.puct_sims,
+                        v3_cfg.fast_worlds,
+                        v3_cfg.m0_crn,
+                        v3_cfg.tau_phase
+                    ),
+                    DeepAlgo::TwoRound => format!(
+                        "w={},m0={:.1},tp={:.3}",
+                        v3_cfg.max_deep_worlds, v3_cfg.m0_crn, v3_cfg.tau_phase
+                    ),
+                }
             } else {
                 format!("fast={},tp={:.3}", v3_cfg.fast_worlds, v3_cfg.tau_phase)
             };
@@ -2536,8 +2551,9 @@ mod tests {
         let (_, mid_puct) = parse_v3_preset("mid-puct").unwrap();
         assert!(mid_puct.allows_deep());
         assert_eq!(mid_puct.deep_algo, DeepAlgo::Puct);
+        assert_eq!(mid_puct.max_deep_worlds, 64);
         assert_eq!(mid_puct.puct_worlds, 16);
-        assert_eq!(mid_puct.puct_sims, 24);
+        assert_eq!(mid_puct.puct_sims, 48);
 
         let (_, deep_puct) = parse_v3_preset("deep-puct").unwrap();
         assert!(deep_puct.allows_deep());
