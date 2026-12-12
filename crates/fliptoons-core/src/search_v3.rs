@@ -8,9 +8,9 @@ use crate::flip::{execute_player_flip, score_player_grid, ScoreContext};
 use crate::grid::PlayerGrid;
 use crate::nn::PolicyValueNet;
 use crate::rl::{
-    decode_canonical_action, encode_afterstate_observation, encode_observation_with_raccoon,
-    fill_action_mask_with_raccoon, final_flips_are_independent, rl_subphase_of,
-    solve_independent_tie_dp, RlState, ACT_PASS, ACT_RACCOON_PILE_START, FAME_BINS,
+    decode_canonical_action, effective_raccoon_pile, encode_afterstate_observation,
+    encode_observation_with_raccoon, fill_action_mask_with_raccoon, final_flips_are_independent,
+    rl_subphase_of, solve_independent_tie_dp, RlState, ACT_PASS, ACT_RACCOON_PILE_START, FAME_BINS,
     FAME_MIN, F_GLOBAL, F_SEAT, NUM_ACTIONS,
 };
 use crate::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
@@ -551,7 +551,7 @@ fn step_reveals_hidden(state: &GameState, action: Action, next: &GameState) -> b
     }
     if matches!(
         action,
-        Action::HireMarketSlot(_) | Action::CrowChoose(Some(_)) | Action::HorseDiscardSlot(true)
+        Action::HireMarketSlot(_) | Action::CrowChoose(Some(_)) | Action::HorseDiscardSlot(_)
     ) && next.toon_deck.len() < state.toon_deck.len()
     {
         return true;
@@ -569,7 +569,22 @@ fn canonical_action_prob(
     nn_evals: &mut u32,
 ) -> f32 {
     if let Action::RaccoonChoose(Some((owner, idx))) = action {
-        let p_pile = probs[ACT_RACCOON_PILE_START + owner as usize].max(1e-7);
+        let card_id = state.players[owner as usize]
+            .dismissed
+            .as_slice()
+            .get(idx)
+            .map(|c| c.card);
+        if effective_raccoon_pile(state, None) == Some(owner) {
+            return card_id
+                .map(|cid| crate::rl::local_card_idx(state.season, cid))
+                .map(|li| probs[crate::rl::ACT_RACCOON_CARD_START + li])
+                .unwrap_or(1e-4f32)
+                .max(1e-7f32);
+        }
+        let hero = state.active_player as usize;
+        let n = state.num_players as usize;
+        let rel = (owner as usize + n - hero) % n;
+        let p_pile = probs[ACT_RACCOON_PILE_START + rel].max(1e-7);
         let card_probs = raccoon_cache[owner as usize].get_or_insert_with(|| {
             let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
             let mut xg = [0.0f32; F_GLOBAL];
@@ -584,11 +599,6 @@ fn canonical_action_prob(
             fill_action_mask_with_raccoon(state, registry, Some(owner), &mut mask);
             legal_softmax(&logits, &mask)
         });
-        let card_id = state.players[owner as usize]
-            .dismissed
-            .as_slice()
-            .get(idx)
-            .map(|c| c.card);
         let p_card: f32 = card_id
             .map(|cid| crate::rl::local_card_idx(state.season, cid))
             .map(|li| card_probs[crate::rl::ACT_RACCOON_CARD_START + li])
@@ -790,7 +800,8 @@ fn build_greedy_pv(
             && chosen_id >= ACT_RACCOON_PILE_START
             && chosen_id < ACT_RACCOON_PILE_START + MAX_PLAYERS
         {
-            let owner = (chosen_id - ACT_RACCOON_PILE_START) as u8;
+            let rel = chosen_id - ACT_RACCOON_PILE_START;
+            let owner = ((cur.active_player as usize + rel) % (cur.num_players as usize)) as u8;
             let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
             let mut xg = [0.0f32; F_GLOBAL];
             let mut sm = [false; MAX_PLAYERS];
@@ -1053,11 +1064,11 @@ fn rollout_to_afterstate_batched(
 /// for `Phase::FinalFlip` / `Phase::GameOver` states.
 fn eval_afterstates_batched(
     states: &[GameState],
+    world_seeds: &[u64],
     registry: &CardRegistry,
     net: &PolicyValueNet,
     hero: usize,
     mc_flips: u32,
-    seed: u64,
     nn_evals: &mut u32,
 ) -> Vec<f64> {
     let n_total = states.len();
@@ -1071,7 +1082,7 @@ fn eval_afterstates_batched(
                 registry,
                 hero,
                 mc_flips,
-                splitmix64(seed ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))),
+                splitmix64(world_seeds[i] ^ 0xF1A1_E001),
             );
         } else {
             nn_indices.push(i);
@@ -1676,13 +1687,49 @@ impl SearchSessionV3 {
 
                 let mut pmfs = [[0.0f64; FAME_BINS]; MAX_PLAYERS];
                 let mut turn_order_rank = [0u8; MAX_PLAYERS];
+                let mut all_seats_exact = is_exact;
                 let fp = post.first_player as usize;
                 for s in 0..n {
                     turn_order_rank[s] = ((s + n - fp) % n) as u8;
                     if s == hero {
                         pmfs[s] = hero_spmf.pmf;
-                    } else if let Some(ref op) = opp_pmfs[s] {
-                        pmfs[s] = op.pmf;
+                    } else {
+                        let opp_modified = post.players[s].deck.len()
+                            != self.sanitized_root.players[s].deck.len()
+                            || post.players[s].dismissed.len()
+                                != self.sanitized_root.players[s].dismissed.len();
+                        if opp_modified {
+                            let opp_deck = build_owned_deck(post, s);
+                            let opp_cc = post.critics_choice == Some(s as u8);
+                            let opp_spmf = if count_unique_deck_perms_bounded(&opp_deck).is_some() {
+                                compute_exact_seat_pmf(
+                                    registry,
+                                    &opp_deck,
+                                    &post.players[s].dismissed,
+                                    &post.market,
+                                    opp_cc,
+                                )
+                            } else {
+                                all_seats_exact = false;
+                                let mut counts = [0u64; FAME_BINS];
+                                compute_mc_seat_pmf(
+                                    registry,
+                                    &opp_deck,
+                                    &post.players[s].dismissed,
+                                    &post.market,
+                                    opp_cc,
+                                    0,
+                                    mc_flips,
+                                    eval_seed,
+                                    s,
+                                    &mut counts,
+                                );
+                                SeatPmf::from_counts(&counts, mc_flips as u64, false)
+                            };
+                            pmfs[s] = opp_spmf.pmf;
+                        } else if let Some(ref op) = opp_pmfs[s] {
+                            pmfs[s] = op.pmf;
+                        }
                     }
                 }
                 let cc_local = post.critics_choice.map(|c| c as usize);
@@ -1691,7 +1738,7 @@ impl SearchSessionV3 {
                 (
                     win_probs[hero],
                     hero_spmf.flip_stats(),
-                    is_exact,
+                    all_seats_exact,
                     hero_spmf.samples.max(1),
                 )
             } else {
@@ -1919,7 +1966,6 @@ impl SearchSessionV3 {
         }
 
         let mut vals = vec![0.0f64; cand_map.len()];
-        let eval_seed = splitmix64(self.seed ^ 0xFA57_0001 ^ (self.fast_worlds_done as u64));
 
         // 1. Direct slots (hero's turn already ended): roll opponents to s_after and eval V_after.
         if !direct_slots.is_empty() {
@@ -1937,11 +1983,11 @@ impl SearchSessionV3 {
             let dir_games: Vec<GameState> = dir_rls.iter().map(|r| r.game).collect();
             let dir_vals = eval_afterstates_batched(
                 &dir_games,
+                &dir_ws,
                 registry,
                 net,
                 hero,
                 FAST_FINAL_MC_FLIPS,
-                eval_seed,
                 &mut self.nn_evals,
             );
             for (di, &idx) in direct_slots.iter().enumerate() {
@@ -2030,11 +2076,11 @@ impl SearchSessionV3 {
             let branch_games: Vec<GameState> = branch_rls.iter().map(|r| r.game).collect();
             let branch_vals = eval_afterstates_batched(
                 &branch_games,
+                &branch_ws,
                 registry,
                 net,
                 hero,
                 FAST_FINAL_MC_FLIPS,
-                eval_seed ^ 0xFA57_0002,
                 &mut self.nn_evals,
             );
 
@@ -2171,11 +2217,11 @@ impl SearchSessionV3 {
         let after_games_a: Vec<GameState> = rls_a.iter().map(|r| r.game).collect();
         let v_after_a = eval_afterstates_batched(
             &after_games_a,
+            &w_seeds_a,
             registry,
             net,
             hero,
             FAST_FINAL_MC_FLIPS,
-            splitmix64(self.seed ^ 0xDEE9_A001 ^ (self.deep_worlds_done as u64)),
             &mut self.nn_evals,
         );
 
@@ -2271,11 +2317,11 @@ impl SearchSessionV3 {
                 let rem_games: Vec<GameState> = rem_rls.iter().map(|r| r.game).collect();
                 let rem_vals = eval_afterstates_batched(
                     &rem_games,
+                    &rem_ws,
                     registry,
                     net,
                     hero,
                     FAST_FINAL_MC_FLIPS,
-                    splitmix64(self.seed ^ 0xDEE9_B003 ^ (self.deep_worlds_done as u64)),
                     &mut self.nn_evals,
                 );
                 for (ri, &si) in non_hero_slots.iter().enumerate() {
@@ -2369,11 +2415,11 @@ impl SearchSessionV3 {
                 let branch_games: Vec<GameState> = branch_rls.iter().map(|r| r.game).collect();
                 let branch_vals = eval_afterstates_batched(
                     &branch_games,
+                    &branch_ws,
                     registry,
                     net,
                     hero,
                     FAST_FINAL_MC_FLIPS,
-                    splitmix64(self.seed ^ 0xDEE9_B004 ^ (self.deep_worlds_done as u64)),
                     &mut self.nn_evals,
                 );
 
@@ -3126,4 +3172,204 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn raccoon_prior_and_pv_handle_single_pile_and_nonzero_hero_seat() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v3();
+
+        // 1. Single non-empty dismissed pile: canonical_action_prob must read direct Step-2 card prob,
+        //    NOT masked-out ACT_RACCOON_PILE_START (which would clamp to 1e-7).
+        let mut st_single = advance_to_market(&reg, 3, 501);
+        st_single.active_player = 2;
+        st_single.subphase = SubPhase::RaccoonHire { seat: 2 };
+        for s in 0..3 {
+            st_single.players[s].dismissed.clear();
+        }
+        st_single.players[0]
+            .dismissed
+            .push(crate::deck::CardInstance::new(CardId::CRAB, 9001));
+
+        let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+        let mut xg = [0.0f32; F_GLOBAL];
+        let mut sm = [false; MAX_PLAYERS];
+        encode_observation_with_raccoon(&st_single, &reg, None, &mut xs, &mut xg, &mut sm);
+        let mut logits = [0.0f32; NUM_ACTIONS];
+        let mut vv = [0.0f32; MAX_PLAYERS];
+        net.forward_one(&xs, &xg, &sm, rl_subphase_of(&st_single, None), &mut logits, &mut vv);
+        let mut mask = [false; NUM_ACTIONS];
+        fill_action_mask_with_raccoon(&st_single, &reg, None, &mut mask);
+        let probs = legal_softmax(&logits, &mask);
+
+        let expected_card_p = probs[crate::rl::ACT_RACCOON_CARD_START
+            + crate::rl::local_card_idx(st_single.season, CardId::CRAB)]
+            .max(1e-7);
+        assert!(
+            expected_card_p > 1e-4,
+            "single-pile Raccoon card prob should be non-trivial, got {expected_card_p}"
+        );
+        let mut cache: [Option<[f32; NUM_ACTIONS]>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+        let mut evals = 0u32;
+        let got_single = canonical_action_prob(
+            &st_single,
+            Action::RaccoonChoose(Some((0, 0))),
+            &probs,
+            &reg,
+            &net,
+            &mut cache,
+            &mut evals,
+        );
+        assert!(
+            (got_single - expected_card_p).abs() < 1e-6,
+            "single-pile Raccoon prob mismatch: got {got_single}, expected {expected_card_p}"
+        );
+        assert_eq!(evals, 0, "single-pile Raccoon should not need a 2nd NN eval");
+
+        // 2. Multi-pile Raccoon with hero != 0: canonical_action_prob must use relative seat index.
+        let mut st_multi = st_single;
+        st_multi.active_player = 2; // hero = 2 in 3P; owner = 0 -> rel = 1, owner = 1 -> rel = 2
+        st_multi.subphase = SubPhase::RaccoonHire { seat: 2 };
+        st_multi.players[1]
+            .dismissed
+            .push(crate::deck::CardInstance::new(CardId::ZEBRA, 9002));
+        // Seat 2 (rel = 0) has empty dismissed pile, so probs[ACT_RACCOON_PILE_START + 0] == 0.0!
+        let mut mask_m = [false; NUM_ACTIONS];
+        fill_action_mask_with_raccoon(&st_multi, &reg, None, &mut mask_m);
+        assert!(!mask_m[ACT_RACCOON_PILE_START + 0]);
+        assert!(mask_m[ACT_RACCOON_PILE_START + 1]);
+        assert!(mask_m[ACT_RACCOON_PILE_START + 2]);
+
+        let mut probs_m = [0.0f32; NUM_ACTIONS];
+        probs_m[ACT_RACCOON_PILE_START + 1] = 0.70; // owner 0 (rel 1)
+        probs_m[ACT_RACCOON_PILE_START + 2] = 0.25; // owner 1 (rel 2)
+        probs_m[ACT_PASS] = 0.05;
+
+        let mut cache_m: [Option<[f32; NUM_ACTIONS]>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+        let mut evals_m = 0u32;
+        let p_owner0 = canonical_action_prob(
+            &st_multi,
+            Action::RaccoonChoose(Some((0, 0))),
+            &probs_m,
+            &reg,
+            &net,
+            &mut cache_m,
+            &mut evals_m,
+        );
+        // Previously owner=0 indexed ACT_RACCOON_PILE_START + 0 (0.0 -> 1e-7)!
+        assert!(
+            p_owner0 > 1e-4,
+            "multi-pile Raccoon for hero=2, owner=0 must read rel=1 (0.70), got {p_owner0}"
+        );
+
+        // 3. build_greedy_pv when hero != 0 hires Raccoon into multi-pile RaccoonHire must produce a legal PV.
+        let mut st_hire = advance_to_market(&reg, 3, 502);
+        st_hire.phase = Phase::Market;
+        st_hire.subphase = SubPhase::MarketAction;
+        st_hire.active_player = 2;
+        st_hire.players[2].spendable_fame = 20;
+        st_hire.players[2].actions_performed = 0;
+        st_hire.players[2].total_actions = 2;
+        st_hire.players[2].actions_remaining = 2;
+        st_hire.market[0] = Some(crate::deck::CardInstance::new(CardId::RACCOON, 9010));
+        st_hire.players[0].dismissed.clear();
+        st_hire.players[1].dismissed.clear();
+        st_hire.players[2].dismissed.clear();
+        st_hire.players[0]
+            .dismissed
+            .push(crate::deck::CardInstance::new(CardId::CRAB, 9011));
+        st_hire.players[1]
+            .dismissed
+            .push(crate::deck::CardInstance::new(CardId::ZEBRA, 9012));
+
+        let mut pv_evals = 0u32;
+        let (pv, _) = build_greedy_pv(&st_hire, Action::HireMarketSlot(0), &reg, &net, &mut pv_evals);
+        assert!(pv.len() >= 2, "PV after hiring Raccoon must include RaccoonChoose follow-up");
+        let mut cur = st_hire;
+        for &act in &pv {
+            assert!(cur.is_action_legal(&reg, act).is_ok(), "PV action {act:?} must be legal");
+            cur.apply_action(&reg, act).unwrap();
+        }
+    }
+
+    #[test]
+    fn final_market_pmf_recomputes_modified_opponent_deck_for_pig() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v3();
+        let mut st = advance_to_market(&reg, 2, 601);
+        st.final_flip_triggered = true;
+        st.first_player = 0;
+        st.active_player = 1;
+        st.players[0].acted_this_market = true;
+        st.players[1].acted_this_market = false;
+        st.players[1].actions_performed = st.players[1].total_actions;
+        st.players[1].actions_remaining = 0;
+        st.critics_choice = None;
+        st.subphase = SubPhase::PigPlacement { seat: 1, card: crate::deck::CardInstance::new(CardId::PIG, 9999) };
+
+        // Opponent has 6 Grasshoppers (12 Fame deterministic); hero has 5 Grasshoppers + 1 Mosquito (11 Fame).
+        // Without Pig in opp's deck, hero loses 100% (11 < 12). With Pig (-2 Fame) in opp's deck,
+        // opp draws Pig in 6/7 flips (scoring 8 < 11), so hero's win prob jumps from 0.0 to ~6/7!
+        for s in 0..2 {
+            st.players[s].deck.clear();
+            st.players[s].grid.clear();
+            st.players[s].dismissed.clear();
+            for i in 0..6 {
+                let cid = if s == 1 && i == 5 {
+                    CardId::MOSQUITO
+                } else {
+                    CardId::GRASSHOPPER
+                };
+                st.players[s]
+                    .deck
+                    .push_bottom(crate::deck::CardInstance::new(cid, (s * 10 + i) as u16 + 1));
+            }
+        }
+
+        let cfg = SearchV3Config::fast_only(24);
+        let adv = advise_search_v3(&st, &reg, &net, &cfg, 777);
+        assert_eq!(adv.mode, SearchMode::FinalMarketExactPmf);
+
+        let wp_opp = adv
+            .candidates
+            .iter()
+            .find(|c| c.actions.first() == Some(&Action::PigPlaceInDeck(Some(0))))
+            .expect("PigPlaceInDeck(Some(0)) must be evaluated")
+            .win_prob;
+        let wp_toon = adv
+            .candidates
+            .iter()
+            .find(|c| c.actions.first() == Some(&Action::PigPlaceInDeck(None)))
+            .expect("PigPlaceInDeck(None) must be evaluated")
+            .win_prob;
+        assert!(
+            wp_opp > wp_toon + 0.15,
+            "Placing Pig in opponent's deck must strictly beat toon deck in Final Market PMF DP: opp={wp_opp:.4}, toon={wp_toon:.4}"
+        );
+    }
+
+    #[test]
+    fn final_market_opponent_rollout_uses_crn_coupled_mc_seeds() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v3();
+        let mut st = advance_to_market(&reg, 2, 701);
+        st.phase = Phase::FinalFlip;
+        st.is_final_flip = true;
+        for s in 0..2 {
+            st.players[s].in_tiebreaker = true;
+            // Ensure > EXACT_PERM_LIMIT so MC flips are used.
+            st.players[s].deck.push_bottom(crate::deck::CardInstance::new(CardId::CRAB, 8001));
+            st.players[s].deck.push_bottom(crate::deck::CardInstance::new(CardId::ZEBRA, 8002));
+            st.players[s].deck.push_bottom(crate::deck::CardInstance::new(CardId::RHINOCEROS, 8003));
+            st.players[s].deck.push_bottom(crate::deck::CardInstance::new(CardId::SHARK, 8004));
+            st.players[s].deck.push_bottom(crate::deck::CardInstance::new(CardId::CRAB, 8005));
+            st.players[s].deck.push_bottom(crate::deck::CardInstance::new(CardId::SLOTH, 8006));
+        }
+
+        let states = [st, st, st];
+        let world_seeds = [0xCAFE_BABEu64, 0xCAFE_BABEu64, 0xCAFE_BABEu64];
+        let mut evals = 0u32;
+        let vals = eval_afterstates_batched(&states, &world_seeds, &reg, &net, 0, 128, &mut evals);
+        assert_eq!(vals[0], vals[1], "identical states with identical world_seed must get identical CRN MC win_prob");
+        assert_eq!(vals[1], vals[2], "identical states with identical world_seed must get identical CRN MC win_prob");
+    }
+
 }
