@@ -1,3 +1,4 @@
+mod diag_disagree;
 mod parity;
 
 use std::env;
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
         "fuzz" => run_fuzz(&args[1..]),
         "diag-b2" => run_diag_b2(&args[1..]),
         "diag-b5" => run_diag_b5(&args[1..]),
+        "diag-disagree" => diag_disagree::run_diag_disagree(&args[1..]),
         other => {
             eprintln!("Unknown subcommand: {other}");
             print_usage();
@@ -55,7 +57,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--opp random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--search-preset fast|default|wide2x|wide4x|wide8x] [--hero-search-preset <preset>] [--opp-search-preset <preset>] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver] [--hero-c-prior <f64>] [--opp-c-prior <f64>] [--hero-opp-tau <f32>] [--opp-opp-tau <f32>]\n  fliptoons-cli diag-b2 [--weights <path.bin>] [--states 500] [--flips 256] [--players 2] [--seed 202602]\n  fliptoons-cli diag-b5 [--weights <path.bin>] [--states 200] [--rollouts 64] [--seat0-games-t1 2000] [--seat0-games-t0 1000] [--seed 202605] [--threads 2] [--part all|1|2]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
+        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--opp random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--search-preset fast|default|wide2x|wide4x|wide8x] [--hero-search-preset <preset>] [--opp-search-preset <preset>] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver] [--hero-c-prior <f64>] [--opp-c-prior <f64>] [--hero-opp-tau <f32>] [--opp-opp-tau <f32>]\n  fliptoons-cli diag-b2 [--weights <path.bin>] [--states 500] [--flips 256] [--players 2] [--seed 202602]\n  fliptoons-cli diag-disagree --hero <bot> --opp <bot> [--players 2|3|4|all] [--games 24] [--seed 202612] [--threads 2] [--cf-rollouts 8] [--v3-preset fast|mid|deep] [--hero-v3-preset <preset>] [--opp-v3-preset <preset>] [--json-out <path>]\n  fliptoons-cli diag-b5 [--weights <path.bin>] [--states 200] [--rollouts 64] [--seat0-games-t1 2000] [--seat0-games-t0 1000] [--seed 202605] [--threads 2] [--part all|1|2]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
     );
 }
 
@@ -196,7 +198,7 @@ fn run_bench_flip(args: &[String]) -> ExitCode {
     }
 }
 
-fn parse_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+pub(crate) fn parse_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     for i in 0..args.len() {
         if args[i] == flag && i + 1 < args.len() {
             return Some(args[i + 1].as_str());
@@ -205,7 +207,7 @@ fn parse_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
-fn parse_season(s: &str) -> (Season, bool) {
+pub(crate) fn parse_season(s: &str) -> (Season, bool) {
     match s.to_ascii_lowercase().as_str() {
         "s1" | "season1" => (Season::Season1, true),
         "combined" | "all" => (Season::Combined, false),
@@ -213,7 +215,7 @@ fn parse_season(s: &str) -> (Season, bool) {
     }
 }
 
-fn parse_search_preset(name: &str) -> Result<(&'static str, SearchConfig), String> {
+pub(crate) fn parse_search_preset(name: &str) -> Result<(&'static str, SearchConfig), String> {
     match name.to_ascii_lowercase().as_str() {
         "fast" | "fast_bench" => Ok(("fast", SearchConfig::fast_bench())),
         "default" | "full" => Ok(("default", SearchConfig::default())),
@@ -265,38 +267,175 @@ fn parse_search_preset(name: &str) -> Result<(&'static str, SearchConfig), Strin
     }
 }
 
+pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Config), String> {
+    match name.to_ascii_lowercase().as_str() {
+        // Production WASM-equivalent budgets (~2.5-3.0x native-to-WASM SIMD128 factor):
+        //   fast:   ~0.4s WASM (~130-160 ms native)
+        //   mid:    ~2.5s WASM (~800-1000 ms native)
+        //   deep:   ~10-15s WASM (~3.5-5.5 s native)
+        "fast" => Ok((
+            "fast",
+            SearchV3Config {
+                fast_budget_ms: 400.0,
+                max_budget_ms: 400.0,
+                fast_worlds: 24,
+                max_deep_worlds: 0,
+                m0_crn: 1.7,
+                tau_phase: 0.005,
+                ..SearchV3Config::default()
+            },
+        )),
+        "fast16" => Ok((
+            "fast16",
+            SearchV3Config {
+                fast_budget_ms: 400.0,
+                max_budget_ms: 400.0,
+                fast_worlds: 16,
+                max_deep_worlds: 0,
+                m0_crn: 1.7,
+                tau_phase: 0.005,
+                ..SearchV3Config::default()
+            },
+        )),
+        "mid" => Ok((
+            "mid",
+            SearchV3Config {
+                fast_budget_ms: 400.0,
+                max_budget_ms: 2_500.0,
+                fast_worlds: 24,
+                max_deep_worlds: 64,
+                m0_crn: 1.7,
+                tau_phase: 0.005,
+                ..SearchV3Config::default()
+            },
+        )),
+        "deep" => Ok((
+            "deep",
+            SearchV3Config {
+                fast_budget_ms: 400.0,
+                max_budget_ms: 15_000.0,
+                fast_worlds: 24,
+                max_deep_worlds: 256,
+                m0_crn: 1.7,
+                tau_phase: 0.005,
+                ..SearchV3Config::default()
+            },
+        )),
+        "deep32" => Ok((
+            "deep32",
+            SearchV3Config {
+                fast_budget_ms: 400.0,
+                max_budget_ms: 2_500.0,
+                fast_worlds: 24,
+                max_deep_worlds: 32,
+                m0_crn: 1.7,
+                tau_phase: 0.005,
+                ..SearchV3Config::default()
+            },
+        )),
+        "default" => Ok(("default", SearchV3Config::default())),
+        other => Err(format!(
+            "unknown v3 preset '{other}' (expected fast, fast16, mid, deep, deep32, or default)"
+        )),
+    }
+}
+
+pub(crate) fn parse_v3_config_from_args(args: &[String], role: &str) -> Result<SearchV3Config, String> {
+    let base_preset = parse_flag(args, "--v3-preset");
+    let role_preset_flag = format!("--{role}-v3-preset");
+    let preset_opt = parse_flag(args, &role_preset_flag).or(base_preset);
+    let mut cfg = if let Some(p) = preset_opt {
+        parse_v3_preset(p)?.1
+    } else {
+        SearchV3Config::default()
+    };
+
+    let worlds_flag = format!("--{role}-v3-worlds");
+    if let Some(s) = parse_flag(args, &worlds_flag) {
+        let w = s
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid {worlds_flag} value: {s}"))?;
+        cfg.max_deep_worlds = w;
+        if w == 0 {
+            cfg.max_budget_ms = cfg.fast_budget_ms;
+        } else if cfg.max_budget_ms <= cfg.fast_budget_ms {
+            cfg.max_budget_ms = 15_000.0;
+        }
+    }
+    let fast_worlds_flag = format!("--{role}-v3-fast-worlds");
+    if let Some(s) = parse_flag(args, &fast_worlds_flag) {
+        let w = s
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid {fast_worlds_flag} value: {s}"))?;
+        cfg.fast_worlds = w.max(1);
+    }
+    let fast_only_flag = format!("--{role}-v3-fast-only");
+    if has_flag(args, &fast_only_flag) {
+        cfg.max_deep_worlds = 0;
+        cfg.max_budget_ms = cfg.fast_budget_ms;
+    }
+    let m0_flag = format!("--{role}-v3-m0");
+    if let Some(s) = parse_flag(args, &m0_flag) {
+        cfg.m0_crn = s
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid {m0_flag} value: {s}"))?;
+    }
+    let tau_flag = format!("--{role}-v3-tau-phase");
+    if let Some(s) = parse_flag(args, &tau_flag) {
+        cfg.tau_phase = s
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid {tau_flag} value: {s}"))?;
+    }
+    Ok(cfg)
+}
+
+
 #[derive(Default)]
-struct SearchTelemetry {
-    durations_ms: Vec<f64>,
-    nn_evals: Vec<u32>,
-    rollouts: Vec<u32>,
-    cached_steps: u64,
+pub(crate) struct SearchTelemetry {
+    pub(crate) durations_ms: Vec<f64>,
+    pub(crate) nn_evals: Vec<u32>,
+    pub(crate) rollouts: Vec<u32>,
+    pub(crate) cache_hits: u64,
 }
 
 impl SearchTelemetry {
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.durations_ms.clear();
         self.nn_evals.clear();
         self.rollouts.clear();
-        self.cached_steps = 0;
+        self.cache_hits = 0;
     }
 
-    fn summary_line(&self, role: &str, label: &str) -> Option<String> {
+    pub(crate) fn search_calls(&self) -> usize {
+        self.durations_ms.len()
+    }
+
+    pub(crate) fn summary_line(&self, role: &str, label: &str) -> Option<String> {
         if self.durations_ms.is_empty() {
             return None;
         }
         let mut sorted = self.durations_ms.clone();
         sorted.sort_by(|a, b| a.total_cmp(b));
-        let n = sorted.len();
+        let n = self.search_calls();
+        let total_decs = (n as u64) + self.cache_hits;
+        let hit_pct = if total_decs > 0 {
+            (self.cache_hits as f64) * 100.0 / (total_decs as f64)
+        } else {
+            0.0
+        };
         let mean_ms = sorted.iter().sum::<f64>() / (n as f64);
         let p50_ms = sorted[(n - 1) / 2];
         let p95_ms = sorted[((n - 1) as f64 * 0.95).floor() as usize];
         let max_ms = sorted[n - 1];
+        // ~2.5-3.0x native-to-WASM SIMD128 factor (2.75x midpoint).
+        const WASM_FACTOR: f64 = 2.75;
+        let wasm_mean = mean_ms * WASM_FACTOR;
+        let wasm_p95 = p95_ms * WASM_FACTOR;
         let mean_nn = self.nn_evals.iter().map(|&x| x as f64).sum::<f64>() / (n as f64);
         let mean_ro = self.rollouts.iter().map(|&x| x as f64).sum::<f64>() / (n as f64);
         Some(format!(
-            "  telemetry [{role} {label}]: calls={n} cached_steps={} native_ms(mean={mean_ms:.2}, p50={p50_ms:.2}, p95={p95_ms:.2}, max={max_ms:.2}) mean_nn_evals={mean_nn:.1} mean_rollouts={mean_ro:.1}",
-            self.cached_steps
+            "  telemetry [{role} {label}]: search_calls={n} cache_hits={} ({hit_pct:.1}%) native_ms(mean={mean_ms:.2}, p50={p50_ms:.2}, p95={p95_ms:.2}, max={max_ms:.2}) est_wasm_ms_2.75x(mean={wasm_mean:.1}, p95={wasm_p95:.1}) mean_nn_evals={mean_nn:.1} mean_rollouts={mean_ro:.1}",
+            self.cache_hits
         ))
     }
 }
@@ -370,7 +509,7 @@ impl Bot for TelemetryExpectimaxBot {
             if state.is_action_legal(registry, next_act).is_ok() {
                 self.plan_cursor += 1;
                 if let Ok(mut t) = self.telemetry.lock() {
-                    t.cached_steps += 1;
+                    t.cache_hits += 1;
                 }
                 let mut probe = *state;
                 probe.toon_deck.clear();
@@ -423,15 +562,50 @@ impl Bot for TelemetryExpectimaxBot {
     }
 }
 
-struct TelemetryV3Bot {
+/// Probes whether applying `action` to `state` is non-revealing and stays within the same
+/// `(round, active_player, phase)` turn. Returns `Some(next_state)` if caching subsequent planned
+/// actions is valid, or `None` if the action reveals hidden `toon_deck` state, shuffles `toon_deck`,
+/// ends the turn/phase, or is illegal.
+pub(crate) fn probe_non_revealing_same_turn(
+    state: &GameState,
+    action: Action,
+    registry: &CardRegistry,
+) -> Option<GameState> {
+    if matches!(action, Action::PigPlaceInDeck(None) | Action::UndoLast) {
+        return None;
+    }
+    let mut probe = *state;
+    let pre_toon = probe.toon_deck.len();
+    if probe.apply_action(registry, action).is_err() {
+        return None;
+    }
+    if probe.toon_deck.len() != pre_toon {
+        return None;
+    }
+    if probe.round != state.round
+        || probe.active_player != state.active_player
+        || probe.phase != state.phase
+    {
+        return None;
+    }
+    Some(probe)
+}
+
+pub(crate) struct TelemetryV3Bot {
     net: Arc<PolicyValueNet>,
     config: SearchV3Config,
     label: String,
     telemetry: Arc<Mutex<SearchTelemetry>>,
+    cached_plan: Vec<Action>,
+    plan_cursor: usize,
+    plan_round: u32,
+    plan_seat: u8,
+    plan_phase: Option<Phase>,
+    expected_market: [Option<CardId>; MARKET_SLOTS],
 }
 
 impl TelemetryV3Bot {
-    fn new(
+    pub(crate) fn new(
         net: Arc<PolicyValueNet>,
         config: SearchV3Config,
         label: String,
@@ -442,7 +616,30 @@ impl TelemetryV3Bot {
             config,
             label,
             telemetry,
+            cached_plan: Vec::new(),
+            plan_cursor: 0,
+            plan_round: 0,
+            plan_seat: 255,
+            plan_phase: None,
+            expected_market: [None; MARKET_SLOTS],
         }
+    }
+
+    fn market_ids(state: &GameState) -> [Option<CardId>; MARKET_SLOTS] {
+        let mut out = [None; MARKET_SLOTS];
+        for i in 0..MARKET_SLOTS {
+            out[i] = state.market[i].map(|c| c.card);
+        }
+        out
+    }
+
+    fn clear_cache(&mut self) {
+        self.cached_plan.clear();
+        self.plan_cursor = 0;
+        self.plan_round = 0;
+        self.plan_seat = 255;
+        self.plan_phase = None;
+        self.expected_market = [None; MARKET_SLOTS];
     }
 }
 
@@ -451,12 +648,39 @@ impl Bot for TelemetryV3Bot {
         &self.label
     }
 
+    fn reset_for_game(&mut self) {
+        self.clear_cache();
+    }
+
     fn choose_action(
         &mut self,
         state: &GameState,
         registry: &CardRegistry,
         rng: &mut Xoshiro256PlusPlus,
     ) -> Action {
+        if self.plan_cursor < self.cached_plan.len()
+            && self.plan_round == state.round
+            && self.plan_seat == state.active_player
+            && self.plan_phase == Some(state.phase)
+            && Self::market_ids(state) == self.expected_market
+        {
+            let next_act = self.cached_plan[self.plan_cursor];
+            if state.is_action_legal(registry, next_act).is_ok() {
+                self.plan_cursor += 1;
+                if let Ok(mut t) = self.telemetry.lock() {
+                    t.cache_hits += 1;
+                }
+                if let Some(probe) = probe_non_revealing_same_turn(state, next_act, registry) {
+                    self.expected_market = Self::market_ids(&probe);
+                } else {
+                    self.clear_cache();
+                }
+                return next_act;
+            }
+        }
+
+        self.clear_cache();
+
         let search_seed = splitmix64(
             rng.next_u64() ^ ((state.round as u64) << 16) ^ (state.active_player as u64),
         );
@@ -471,6 +695,16 @@ impl Bot for TelemetryV3Bot {
         if let Some(best) = advice.candidates.first() {
             if let Some(&first) = best.actions.first() {
                 if state.is_action_legal(registry, first).is_ok() {
+                    if best.actions.len() > 1 {
+                        if let Some(probe) = probe_non_revealing_same_turn(state, first, registry) {
+                            self.cached_plan = best.actions.clone();
+                            self.plan_cursor = 1;
+                            self.plan_round = state.round;
+                            self.plan_seat = state.active_player;
+                            self.plan_phase = Some(state.phase);
+                            self.expected_market = Self::market_ids(&probe);
+                        }
+                    }
                     return first;
                 }
             }
@@ -479,7 +713,7 @@ impl Bot for TelemetryV3Bot {
     }
 }
 
-enum BotSpec {
+pub(crate) enum BotSpec {
     Random,
     McEv(McEvBotConfig),
     Nn {
@@ -502,7 +736,7 @@ enum BotSpec {
 }
 
 impl BotSpec {
-    fn parse(
+    pub(crate) fn parse(
         spec: &str,
         mcev_cfg: McEvBotConfig,
         nn_cfg: NnBotConfig,
@@ -567,7 +801,7 @@ impl BotSpec {
         }
     }
 
-    fn label(&self) -> &str {
+    pub(crate) fn label(&self) -> &str {
         match self {
             Self::Random => "random",
             Self::McEv(_) => "mc-ev",
@@ -575,7 +809,7 @@ impl BotSpec {
         }
     }
 
-    fn clear_telemetry(&self) {
+    pub(crate) fn clear_telemetry(&self) {
         match self {
             Self::Expectimax { telemetry, .. } | Self::V3Search { telemetry, .. } => {
                 if let Ok(mut t) = telemetry.lock() {
@@ -586,7 +820,7 @@ impl BotSpec {
         }
     }
 
-    fn telemetry_summary(&self, role: &str) -> Option<String> {
+    pub(crate) fn telemetry_summary(&self, role: &str) -> Option<String> {
         match self {
             Self::Expectimax { label, telemetry, .. } | Self::V3Search { label, telemetry, .. } => {
                 telemetry.lock().ok().and_then(|t| t.summary_line(role, label))
@@ -595,7 +829,7 @@ impl BotSpec {
         }
     }
 
-    fn make_bot(&self) -> Box<dyn Bot> {
+    pub(crate) fn make_bot(&self) -> Box<dyn Bot> {
         match self {
             Self::Random => Box::new(RandomBot::new()),
             Self::McEv(cfg) => Box::new(McEvBot::with_config(*cfg)),
@@ -614,9 +848,18 @@ impl BotSpec {
             )),
         }
     }
+
+    pub(crate) fn policy_net(&self) -> Option<Arc<PolicyValueNet>> {
+        match self {
+            Self::Nn { net, .. } | Self::Expectimax { net, .. } | Self::V3Search { net, .. } => {
+                Some(Arc::clone(net))
+            }
+            _ => None,
+        }
+    }
 }
 
-fn has_flag(args: &[String], flag: &str) -> bool {
+pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
@@ -726,74 +969,20 @@ fn run_bench(args: &[String]) -> ExitCode {
         final_flip_rollouts: final_rollouts,
     };
 
-    let mut hero_v3_cfg = SearchV3Config::default();
-    let mut opp_v3_cfg = SearchV3Config::default();
-    if let Some(s) = parse_flag(args, "--hero-v3-worlds") {
-        match s.parse::<u32>() {
-            Ok(w) => {
-                hero_v3_cfg.max_deep_worlds = w;
-                if w == 0 {
-                    hero_v3_cfg.max_budget_ms = hero_v3_cfg.fast_budget_ms;
-                }
-            }
-            Err(_) => {
-                eprintln!("Invalid --hero-v3-worlds value: {s}");
-                return ExitCode::FAILURE;
-            }
+    let hero_v3_cfg = match parse_v3_config_from_args(args, "hero") {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
         }
-    }
-    if let Some(s) = parse_flag(args, "--opp-v3-worlds") {
-        match s.parse::<u32>() {
-            Ok(w) => {
-                opp_v3_cfg.max_deep_worlds = w;
-                if w == 0 {
-                    opp_v3_cfg.max_budget_ms = opp_v3_cfg.fast_budget_ms;
-                }
-            }
-            Err(_) => {
-                eprintln!("Invalid --opp-v3-worlds value: {s}");
-                return ExitCode::FAILURE;
-            }
+    };
+    let opp_v3_cfg = match parse_v3_config_from_args(args, "opp") {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
         }
-    }
-    if let Some(s) = parse_flag(args, "--hero-v3-fast-worlds") {
-        if let Ok(w) = s.parse::<u32>() {
-            hero_v3_cfg.fast_worlds = w.max(1);
-        }
-    }
-    if let Some(s) = parse_flag(args, "--opp-v3-fast-worlds") {
-        if let Ok(w) = s.parse::<u32>() {
-            opp_v3_cfg.fast_worlds = w.max(1);
-        }
-    }
-    if has_flag(args, "--hero-v3-fast-only") {
-        hero_v3_cfg.max_deep_worlds = 0;
-        hero_v3_cfg.max_budget_ms = hero_v3_cfg.fast_budget_ms;
-    }
-    if has_flag(args, "--opp-v3-fast-only") {
-        opp_v3_cfg.max_deep_worlds = 0;
-        opp_v3_cfg.max_budget_ms = opp_v3_cfg.fast_budget_ms;
-    }
-    if let Some(s) = parse_flag(args, "--hero-v3-m0") {
-        if let Ok(v) = s.parse::<f64>() {
-            hero_v3_cfg.m0_crn = v;
-        }
-    }
-    if let Some(s) = parse_flag(args, "--opp-v3-m0") {
-        if let Ok(v) = s.parse::<f64>() {
-            opp_v3_cfg.m0_crn = v;
-        }
-    }
-    if let Some(s) = parse_flag(args, "--hero-v3-tau-phase") {
-        if let Ok(v) = s.parse::<f64>() {
-            hero_v3_cfg.tau_phase = v;
-        }
-    }
-    if let Some(s) = parse_flag(args, "--opp-v3-tau-phase") {
-        if let Ok(v) = s.parse::<f64>() {
-            opp_v3_cfg.tau_phase = v;
-        }
-    }
+    };
 
     let hero_spec = match BotSpec::parse(
         hero_arg,
@@ -1155,7 +1344,7 @@ fn cross_entropy_nats(p: &[f64], q: &[f64], n: usize) -> f64 {
     ce
 }
 
-fn mean_and_ci95(xs: &[f64]) -> (f64, f64) {
+pub(crate) fn mean_and_ci95(xs: &[f64]) -> (f64, f64) {
     let m = xs.len();
     if m == 0 {
         return (0.0, 0.0);
@@ -2017,4 +2206,272 @@ fn run_diag_b2(args: &[String]) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diag_disagree::{
+        actions_canonically_equal, classify_action, classify_round_bucket, transition_pair_label,
+        ActionClass, RoundBucket,
+    };
+
+    #[test]
+    fn telemetry_v3_bot_caches_non_revealing_steps_and_invalidates_on_reveal_and_reset() {
+        let registry = CardRegistry::default();
+        let net = Arc::new(PolicyValueNet::new_v3_deterministic(42));
+        let tel = Arc::new(Mutex::new(SearchTelemetry::default()));
+        let cfg = SearchV3Config::fast_only(4);
+        let mut bot = TelemetryV3Bot::new(net, cfg, "test-v3".to_string(), Arc::clone(&tel));
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(12345);
+
+        // Build a 2-action MarketAction state with a non-revealing first action.
+        let mut state = GameState::new(&registry, Season::Season2, 2, 101, 202);
+        state.advance_until_decision(&registry);
+        assert_eq!(state.phase, Phase::Market);
+        assert_eq!(state.subphase, SubPhase::MarketAction);
+        state.players[state.active_player as usize].spendable_fame = 20;
+        state.players[state.active_player as usize].actions_remaining = 2;
+
+        // First call populates the plan cache if best.actions has >= 2 steps.
+        let a1 = bot.choose_action(&state, &registry, &mut rng);
+        assert!(state.is_action_legal(&registry, a1).is_ok());
+        let calls_after_1 = tel.lock().unwrap().search_calls();
+        assert_eq!(calls_after_1, 1);
+
+        // Inject a known deterministic 2-step non-revealing plan to verify exact hit behavior.
+        let non_rev_act = Action::HireMarketSlot(0);
+        let next_state = probe_non_revealing_same_turn(&state, non_rev_act, &registry)
+            .expect("normal market hire must be non-revealing");
+        bot.cached_plan = vec![non_rev_act, Action::PassMarketTurn];
+        bot.plan_cursor = 1;
+        bot.plan_round = next_state.round;
+        bot.plan_seat = next_state.active_player;
+        bot.plan_phase = Some(next_state.phase);
+        bot.expected_market = TelemetryV3Bot::market_ids(&next_state);
+
+        let a2 = bot.choose_action(&next_state, &registry, &mut rng);
+        assert_eq!(a2, Action::PassMarketTurn);
+        assert_eq!(tel.lock().unwrap().search_calls(), 1);
+        assert_eq!(tel.lock().unwrap().cache_hits, 1);
+        // PassMarketTurn ends the turn, so cache must be cleared afterwards.
+        assert!(bot.cached_plan.is_empty());
+
+        // Revealing action: CrowChoose(Some(0)) with non-empty toon_deck must invalidate.
+        let mut crow_state = state;
+        crow_state.subphase = SubPhase::CrowHire {
+            seat: crow_state.active_player,
+            during_after_flip: false,
+        };
+        assert!(!crow_state.toon_deck.is_empty());
+        assert!(
+            probe_non_revealing_same_turn(&crow_state, Action::CrowChoose(Some(0)), &registry)
+                .is_none(),
+            "CrowChoose(Some) refills from toon_deck and must be revealing"
+        );
+        assert!(
+            probe_non_revealing_same_turn(&crow_state, Action::CrowChoose(None), &registry)
+                .is_some(),
+            "CrowChoose(None) does not draw from toon_deck"
+        );
+
+        // Revealing action: HorseDiscardSlot on slot 4 (last slot) refills empty market slot.
+        let mut horse_state = state;
+        horse_state.market[0] = None;
+        horse_state.subphase = SubPhase::HorseMarketCycle {
+            seat: horse_state.active_player,
+            market_slot: 0,
+        };
+        assert!(
+            probe_non_revealing_same_turn(&horse_state, Action::HorseDiscardSlot(false), &registry)
+                .is_some(),
+            "Horse slot 0 is non-revealing"
+        );
+        horse_state.subphase = SubPhase::HorseMarketCycle {
+            seat: horse_state.active_player,
+            market_slot: (MARKET_SLOTS - 1) as u8,
+        };
+        assert!(
+            probe_non_revealing_same_turn(&horse_state, Action::HorseDiscardSlot(false), &registry)
+                .is_none(),
+            "Horse final slot triggers market refill and must be revealing"
+        );
+
+        // Revealing action: PigPlaceInDeck(None) shuffles toon_deck; PigPlaceInDeck(Some(0)) does not.
+        let mut pig_state = state;
+        pig_state.subphase = SubPhase::PigPlacement {
+            seat: pig_state.active_player,
+            card: CardInstance::new(CardId::PIG, 999),
+        };
+        assert!(
+            probe_non_revealing_same_turn(&pig_state, Action::PigPlaceInDeck(None), &registry)
+                .is_none(),
+            "PigPlaceInDeck(None) shuffles toon_deck and must invalidate"
+        );
+        assert!(
+            probe_non_revealing_same_turn(&pig_state, Action::PigPlaceInDeck(Some(0)), &registry)
+                .is_some(),
+            "PigPlaceInDeck(Some(seat)) is non-revealing"
+        );
+
+        // Cache invalidates on reset_for_game and on round change.
+        bot.cached_plan = vec![Action::PassMarketTurn, Action::PassMarketTurn];
+        bot.plan_cursor = 1;
+        bot.plan_round = state.round;
+        bot.plan_seat = state.active_player;
+        bot.plan_phase = Some(state.phase);
+        bot.expected_market = TelemetryV3Bot::market_ids(&state);
+        bot.reset_for_game();
+        assert!(bot.cached_plan.is_empty());
+    }
+
+    #[test]
+    fn round_bucket_and_action_class_classification() {
+        let registry = CardRegistry::default();
+        let mut state = GameState::new(&registry, Season::Season2, 2, 11, 22);
+        state.advance_until_decision(&registry);
+
+        state.round = 1;
+        state.final_flip_triggered = false;
+        assert_eq!(classify_round_bucket(&state), RoundBucket::R1To3);
+
+        state.round = 3;
+        assert_eq!(classify_round_bucket(&state), RoundBucket::R1To3);
+
+        state.round = 4;
+        assert_eq!(classify_round_bucket(&state), RoundBucket::R4To6);
+
+        state.round = 6;
+        assert_eq!(classify_round_bucket(&state), RoundBucket::R4To6);
+
+        state.round = 3;
+        state.final_flip_triggered = true;
+        assert_eq!(classify_round_bucket(&state), RoundBucket::FinalMarket);
+
+        assert_eq!(classify_action(Action::HireMarketSlot(2)), ActionClass::Hire);
+        assert_eq!(
+            classify_action(Action::DismissGridCard {
+                slot_idx: 1,
+                depth: 0
+            }),
+            ActionClass::Dismiss
+        );
+        assert_eq!(
+            classify_action(Action::TargetGridCard(Some((1, 0)))),
+            ActionClass::Dismiss
+        );
+        assert_eq!(classify_action(Action::PassMarketTurn), ActionClass::Pass);
+        assert_eq!(classify_action(Action::CrowChoose(None)), ActionClass::Pass);
+        assert_eq!(
+            classify_action(Action::CrowChoose(Some(1))),
+            ActionClass::Special
+        );
+        assert_eq!(
+            classify_action(Action::RaccoonChoose(Some((0, 0)))),
+            ActionClass::Special
+        );
+        assert_eq!(
+            classify_action(Action::PigPlaceInDeck(Some(1))),
+            ActionClass::Special
+        );
+        assert_eq!(
+            classify_action(Action::HorseDiscardSlot(true)),
+            ActionClass::Special
+        );
+
+        assert_eq!(
+            transition_pair_label(Action::HireMarketSlot(0), Action::HireMarketSlot(3)),
+            "Hire(A)->Hire(B)"
+        );
+        assert_eq!(
+            transition_pair_label(
+                Action::HireMarketSlot(0),
+                Action::DismissGridCard {
+                    slot_idx: 1,
+                    depth: 0
+                }
+            ),
+            "Hire->Dismiss"
+        );
+        assert_eq!(
+            transition_pair_label(Action::PassMarketTurn, Action::HireMarketSlot(1)),
+            "Pass->Hire"
+        );
+
+        // Duplicate identical grid cards are canonically equal; distinct slots/prices are not.
+        let hero = state.active_player as usize;
+        state.players[hero].grid.clear();
+        state.players[hero].grid.stacks[MAIN_SLOT_START]
+            .push(GridCard::new(CardId::MOSQUITO, 801));
+        state.players[hero].grid.stacks[MAIN_SLOT_START + 1]
+            .push(GridCard::new(CardId::MOSQUITO, 802));
+        assert!(actions_canonically_equal(
+            &state,
+            &registry,
+            Action::DismissGridCard {
+                slot_idx: MAIN_SLOT_START,
+                depth: 0
+            },
+            Action::DismissGridCard {
+                slot_idx: MAIN_SLOT_START + 1,
+                depth: 0
+            }
+        ));
+        assert!(!actions_canonically_equal(
+            &state,
+            &registry,
+            Action::HireMarketSlot(0),
+            Action::HireMarketSlot(4)
+        ));
+    }
+
+    #[test]
+    fn v3_presets_match_wasm_budget_tiers() {
+        let (_, fast) = parse_v3_preset("fast").unwrap();
+        assert!(!fast.allows_deep());
+        assert_eq!(fast.fast_worlds, 24);
+
+        let (_, mid) = parse_v3_preset("mid").unwrap();
+        assert!(mid.allows_deep());
+        assert_eq!(mid.max_deep_worlds, 64);
+
+        let (_, deep) = parse_v3_preset("deep").unwrap();
+        assert!(deep.allows_deep());
+        assert_eq!(deep.max_deep_worlds, 256);
+
+        assert!(parse_v3_preset("nonexistent").is_err());
+    }
+
+    #[test]
+    fn telemetry_v3_bot_real_game_achieves_cache_hits_and_legal_play() {
+        let registry = CardRegistry::default();
+        let net = Arc::new(PolicyValueNet::new_v3_deterministic(7));
+        let tel = Arc::new(Mutex::new(SearchTelemetry::default()));
+        let cfg = SearchV3Config::fast_only(4);
+        let mut bot0 = TelemetryV3Bot::new(Arc::clone(&net), cfg, "v3-0".to_string(), Arc::clone(&tel));
+        let mut bot1 = NnBot::new(
+            net,
+            NnBotConfig {
+                temperature: 0.0,
+                final_flip_solver: false,
+                final_flip_rollouts: 0,
+            },
+            "nn-1".to_string(),
+        );
+        let mut state = GameState::new(&registry, Season::Season2, 2, 701, 702);
+        let mut rngs = [
+            Xoshiro256PlusPlus::seed_from_u64(11),
+            Xoshiro256PlusPlus::seed_from_u64(22),
+        ];
+        let mut bots: [&mut dyn Bot; 2] = [&mut bot0, &mut bot1];
+        let outcome = fliptoons_core::eval::play_game(&mut state, &registry, &mut bots, &mut rngs);
+        assert!(outcome.winner < 2);
+        let t = tel.lock().unwrap();
+        assert!(t.search_calls() > 0, "expected search calls during game");
+        assert!(
+            t.cache_hits > 0,
+            "expected non-revealing turn-plan cache hits during multi-action turns (search_calls={})",
+            t.search_calls()
+        );
+    }
 }
