@@ -1,3 +1,4 @@
+mod analyze_replays;
 mod diag_disagree;
 mod parity;
 
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
         "diag-b2" => run_diag_b2(&args[1..]),
         "diag-b5" => run_diag_b5(&args[1..]),
         "diag-disagree" => diag_disagree::run_diag_disagree(&args[1..]),
+        "analyze-replays" => analyze_replays::run_analyze_replays(&args[1..]),
         other => {
             eprintln!("Unknown subcommand: {other}");
             print_usage();
@@ -57,7 +59,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--opp random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--search-preset fast|default|wide2x|wide4x|wide8x] [--hero-search-preset <preset>] [--opp-search-preset <preset>] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver] [--hero-c-prior <f64>] [--opp-c-prior <f64>] [--hero-opp-tau <f32>] [--opp-opp-tau <f32>]\n  fliptoons-cli diag-b2 [--weights <path.bin>] [--states 500] [--flips 256] [--players 2] [--seed 202602]\n  fliptoons-cli diag-disagree --hero <bot> --opp <bot> [--players 2|3|4|all] [--games 24] [--seed 202612] [--threads 2] [--cf-rollouts 8] [--v3-preset fast|mid|deep] [--hero-v3-preset <preset>] [--opp-v3-preset <preset>] [--json-out <path>]\n  fliptoons-cli diag-b5 [--weights <path.bin>] [--states 200] [--rollouts 64] [--seat0-games-t1 2000] [--seat0-games-t0 1000] [--seed 202605] [--threads 2] [--part all|1|2]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]"
+        "Usage:\n  fliptoons-cli parity [fixture.json ...]\n  fliptoons-cli bench-flip [iterations]\n  fliptoons-cli bench [--hero random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--opp random|mc-ev|nn:<path.bin>|expectimax:<path.bin>] [--players 2|3|4|all] [--games 1000] [--seed 42] [--season s2|s1|combined] [--search-preset fast|default|wide2x|wide4x|wide8x] [--hero-search-preset <preset>] [--opp-search-preset <preset>] [--mid-rollouts 64] [--final-rollouts 500] [--nn-temp 0.0] [--nn-final-solver] [--hero-c-prior <f64>] [--opp-c-prior <f64>] [--hero-opp-tau <f32>] [--opp-opp-tau <f32>]\n  fliptoons-cli diag-b2 [--weights <path.bin>] [--states 500] [--flips 256] [--players 2] [--seed 202602]\n  fliptoons-cli diag-disagree --hero <bot> --opp <bot> [--players 2|3|4|all] [--games 24] [--seed 202612] [--threads 2] [--cf-rollouts 8] [--v3-preset fast|mid|deep] [--hero-v3-preset <preset>] [--opp-v3-preset <preset>] [--json-out <path>]\n  fliptoons-cli diag-b5 [--weights <path.bin>] [--states 200] [--rollouts 64] [--seat0-games-t1 2000] [--seat0-games-t0 1000] [--seed 202605] [--threads 2] [--part all|1|2]\n  fliptoons-cli solve [--rollouts 5000] [--target-candidates 40] [--players 2|3|4] [--seed 42]\n  fliptoons-cli fuzz [--games 6000] [--seed 42]\n  fliptoons-cli analyze-replays <dir> [--min-elo <u32>] [--players 2|3|4|all] [--mode s2|combined|all] [--bots <specs>] [--top-blindspots <N>] [--seed <u64>] [--json-out <path>]"
     );
 }
 
