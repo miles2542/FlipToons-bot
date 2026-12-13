@@ -1,8 +1,10 @@
 use crate::card::{
     AfterCheckFameKind, AfterMarketKind, CardId, CardRegistry, OnDismissKind, OnHireKind, Season,
 };
+pub use crate::card::StarterMode;
 use crate::deck::{CardInstance, DeckBuf, DismissedPile, ToonDeck};
 use crate::flip::{execute_player_flip, score_player_grid, ScoreContext};
+pub use crate::flip::PendingAfterFlip;
 use crate::grid::{
     is_lower_row, slot_col, GridCard, PlayerGrid, MAIN_SLOT_START, NUM_GRID_SLOTS,
 };
@@ -11,9 +13,41 @@ use crate::rng::SplitRng;
 pub const MAX_PLAYERS: usize = 8;
 pub const MARKET_SLOTS: usize = 5;
 pub const MARKET_PRICES: [i16; MARKET_SLOTS] = [3, 4, 7, 10, 15];
+pub const SINGLE_SEASON_MARKET_SLOTS: usize = 5;
+pub const COMBINED_MARKET_SLOTS: usize = 7;
+pub const MAX_MARKET_SLOTS: usize = 7;
+pub const MARKET_PRICES_5: [i16; SINGLE_SEASON_MARKET_SLOTS] = [3, 4, 7, 10, 15];
+pub const MARKET_PRICES_7: [i16; COMBINED_MARKET_SLOTS] = [3, 3, 4, 7, 10, 15, 15];
 pub const FINAL_FLIP_THRESHOLD: i16 = 30;
 pub const CRITICS_CHOICE_BONUS: i16 = 3;
 pub const MIN_DECK_SIZE_FOR_MANUAL_DISMISS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameConfig {
+    pub season: Season,
+    pub num_players: u8,
+    pub starter_mode: StarterMode,
+    pub include_pig: bool,
+    pub verified_only: bool,
+}
+
+impl GameConfig {
+    pub const fn new(season: Season, num_players: u8) -> Self {
+        Self {
+            season,
+            num_players,
+            starter_mode: StarterMode::Default,
+            include_pig: false,
+            verified_only: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingAfterMarket {
+    VultureDismiss { seat: u8 },
+    AlligatorDismiss { seat: u8, target_slot: u8 },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -191,8 +225,10 @@ impl PlayerState {
 pub struct GameState {
     pub season: Season,
     pub num_players: u8,
+    pub starter_mode: StarterMode,
+    pub include_pig: bool,
     pub players: [PlayerState; MAX_PLAYERS],
-    pub market: [Option<CardInstance>; MARKET_SLOTS],
+    pub market: [Option<CardInstance>; MAX_MARKET_SLOTS],
     pub toon_deck: ToonDeck,
     pub market_discard_count: u16,
     pub first_player: u8,
@@ -207,8 +243,12 @@ pub struct GameState {
     pub winner: Option<u8>,
     pub rng: SplitRng,
     pub horse_discard_mask: u8,
-    pub pending_after_flip_crows: [u8; MAX_PLAYERS],
+    pub pending_after_flip: [[Option<PendingAfterFlip>; 8]; MAX_PLAYERS],
+    pub pending_after_flip_len: [u8; MAX_PLAYERS],
     pub pending_skunk_seat: Option<u8>,
+    pub pending_after_market: [Option<PendingAfterMarket>; 16],
+    pub pending_after_market_len: u8,
+    pub after_market_scanned: bool,
     pub tiebreaker_rounds: u8,
     pub stale_rounds: u8,
     pub any_market_action_this_round: bool,
@@ -222,7 +262,12 @@ impl GameState {
         market_seed: u64,
         flip_seed: u64,
     ) -> Self {
-        Self::new_with_options(registry, season, num_players, market_seed, flip_seed, false)
+        Self::new_with_config(
+            registry,
+            GameConfig::new(season, num_players),
+            market_seed,
+            flip_seed,
+        )
     }
 
     pub fn new_with_options(
@@ -233,6 +278,19 @@ impl GameState {
         flip_seed: u64,
         verified_only: bool,
     ) -> Self {
+        let mut cfg = GameConfig::new(season, num_players);
+        cfg.verified_only = verified_only;
+        Self::new_with_config(registry, cfg, market_seed, flip_seed)
+    }
+
+    pub fn new_with_config(
+        registry: &CardRegistry,
+        config: GameConfig,
+        market_seed: u64,
+        flip_seed: u64,
+    ) -> Self {
+        let num_players = config.num_players;
+        let season = config.season;
         assert!(
             (2..=MAX_PLAYERS as u8).contains(&num_players),
             "num_players must be in 2..=8"
@@ -241,8 +299,20 @@ impl GameState {
         let mut players = [PlayerState::new(); MAX_PLAYERS];
         let mut next_inst_id: u16 = 1;
 
-        let starters = registry.starter_deck(season);
         for p in 0..num_players as usize {
+            let starter_season = match config.starter_mode {
+                StarterMode::Default => season,
+                StarterMode::Season1 => Season::Season1,
+                StarterMode::Season2 => Season::Season2,
+                StarterMode::RandomPerPlayer => {
+                    if (rng.market_rng.next_u64() & 1) == 0 {
+                        Season::Season1
+                    } else {
+                        Season::Season2
+                    }
+                }
+            };
+            let starters = registry.starter_deck(starter_season);
             for &cid in &starters {
                 players[p].deck.push_bottom(CardInstance::new(cid, next_inst_id));
                 next_inst_id += 1;
@@ -254,7 +324,10 @@ impl GameState {
             if def.is_starter {
                 continue;
             }
-            if verified_only && !def.verified {
+            if config.verified_only && !def.verified {
+                continue;
+            }
+            if def.id == CardId::PIG && !config.include_pig {
                 continue;
             }
             let include = match season {
@@ -276,8 +349,10 @@ impl GameState {
         let mut state = Self {
             season,
             num_players,
+            starter_mode: config.starter_mode,
+            include_pig: config.include_pig,
             players,
-            market: [None; MARKET_SLOTS],
+            market: [None; MAX_MARKET_SLOTS],
             toon_deck,
             market_discard_count: 0,
             first_player: 0,
@@ -292,8 +367,12 @@ impl GameState {
             winner: None,
             rng,
             horse_discard_mask: 0,
-            pending_after_flip_crows: [0; MAX_PLAYERS],
+            pending_after_flip: [[None; 8]; MAX_PLAYERS],
+            pending_after_flip_len: [0; MAX_PLAYERS],
             pending_skunk_seat: None,
+            pending_after_market: [None; 16],
+            pending_after_market_len: 0,
+            after_market_scanned: false,
             tiebreaker_rounds: 0,
             stale_rounds: 0,
             any_market_action_this_round: false,
@@ -303,23 +382,139 @@ impl GameState {
     }
 
     #[inline]
+    pub const fn market_slot_count(&self) -> usize {
+        match self.season {
+            Season::Combined => COMBINED_MARKET_SLOTS,
+            Season::Season1 | Season::Season2 => SINGLE_SEASON_MARKET_SLOTS,
+        }
+    }
+
+    #[inline]
+    pub fn market_price(&self, slot: usize) -> i16 {
+        match self.season {
+            Season::Combined => MARKET_PRICES_7[slot],
+            Season::Season1 | Season::Season2 => MARKET_PRICES_5[slot],
+        }
+    }
+
+    #[inline]
+    pub fn active_market(&self) -> &[Option<CardInstance>] {
+        &self.market[..self.market_slot_count()]
+    }
+
+    #[inline]
     pub fn market_count(&self) -> usize {
-        self.market.iter().filter(|s| s.is_some()).count()
+        self.active_market().iter().filter(|s| s.is_some()).count()
+    }
+
+    #[inline]
+    pub fn clear_pending_after_flip(&mut self) {
+        self.pending_after_flip = [[None; 8]; MAX_PLAYERS];
+        self.pending_after_flip_len = [0; MAX_PLAYERS];
+    }
+
+    #[inline]
+    pub fn push_pending_after_flip(&mut self, seat: usize, item: PendingAfterFlip) {
+        let len = self.pending_after_flip_len[seat] as usize;
+        if len < 8 {
+            self.pending_after_flip[seat][len] = Some(item);
+            self.pending_after_flip_len[seat] += 1;
+        }
+    }
+
+    #[inline]
+    pub fn pop_pending_after_flip(&mut self, seat: usize) -> Option<PendingAfterFlip> {
+        let len = self.pending_after_flip_len[seat] as usize;
+        if len == 0 {
+            return None;
+        }
+        let item = self.pending_after_flip[seat][0].take();
+        for i in 1..len {
+            self.pending_after_flip[seat][i - 1] = self.pending_after_flip[seat][i];
+        }
+        self.pending_after_flip[seat][len - 1] = None;
+        self.pending_after_flip_len[seat] -= 1;
+        item
+    }
+
+    #[inline]
+    pub fn push_pending_after_market(&mut self, item: PendingAfterMarket) {
+        let len = self.pending_after_market_len as usize;
+        if len < 16 {
+            self.pending_after_market[len] = Some(item);
+            self.pending_after_market_len += 1;
+        }
+    }
+
+    #[inline]
+    pub fn pop_pending_after_market(&mut self) -> Option<PendingAfterMarket> {
+        let len = self.pending_after_market_len as usize;
+        if len == 0 {
+            return None;
+        }
+        let item = self.pending_after_market[0].take();
+        for i in 1..len {
+            self.pending_after_market[i - 1] = self.pending_after_market[i];
+        }
+        self.pending_after_market[len - 1] = None;
+        self.pending_after_market_len -= 1;
+        item
+    }
+
+    fn grid_contains_instance(&self, seat: usize, instance_id: u16) -> bool {
+        for s_idx in 0..NUM_GRID_SLOTS {
+            for c in self.players[seat].grid.stacks[s_idx].as_slice() {
+                if c.instance_id == instance_id {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn remove_card_from_grid_by_id(&mut self, seat: usize, instance_id: u16) -> Option<GridCard> {
+        for s_idx in 0..NUM_GRID_SLOTS {
+            let len = self.players[seat].grid.stacks[s_idx].len();
+            for d in 0..len {
+                if let Some(c) = self.players[seat].grid.stacks[s_idx].get(d) {
+                    if c.instance_id == instance_id {
+                        return self.players[seat].grid.stacks[s_idx].remove_at(d);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn flush_final_flip_pending_after_flip(&mut self) {
+        let n = self.num_players as usize;
+        for seat in 0..n {
+            let len = self.pending_after_flip_len[seat] as usize;
+            for i in 0..len {
+                if let Some(PendingAfterFlip::PigPlacement(card)) = self.pending_after_flip[seat][i] {
+                    if !self.grid_contains_instance(seat, card.instance_id) {
+                        self.players[seat].dismissed.push(card);
+                    }
+                }
+            }
+        }
+        self.clear_pending_after_flip();
     }
 
     /// Refills empty market slots from `toon_deck` and sorts ascending by Rank.
-    /// Depletion invariant: if fewer than 5 cards exist, slides them under the
-    /// rightmost (highest-price) slots in ascending Rank order.
+    /// Depletion invariant: if fewer than `m` cards exist, slides them under the
+    /// rightmost (highest-price) active slots in ascending Rank order.
     pub fn refill_and_sort_market(&mut self, registry: &CardRegistry) {
-        let mut cards = [CardInstance::EMPTY; MARKET_SLOTS];
+        let m = self.market_slot_count();
+        let mut cards = [CardInstance::EMPTY; MAX_MARKET_SLOTS];
         let mut count = 0usize;
-        for slot in &self.market {
+        for slot in &self.market[..m] {
             if let Some(c) = *slot {
                 cards[count] = c;
                 count += 1;
             }
         }
-        while count < MARKET_SLOTS {
+        while count < m {
             let Some(drawn) = self.toon_deck.pop_top() else {
                 break;
             };
@@ -327,8 +522,8 @@ impl GameState {
             count += 1;
         }
         self.sort_market_slice(registry, &mut cards[..count]);
-        self.market = [None; MARKET_SLOTS];
-        let start = MARKET_SLOTS - count;
+        self.market = [None; MAX_MARKET_SLOTS];
+        let start = m - count;
         for i in 0..count {
             self.market[start + i] = Some(cards[i]);
         }
@@ -336,24 +531,25 @@ impl GameState {
 
     /// Re-sorts currently present market cards without drawing from `toon_deck`.
     pub fn sort_existing_market(&mut self, registry: &CardRegistry) {
-        let mut cards = [CardInstance::EMPTY; MARKET_SLOTS];
+        let m = self.market_slot_count();
+        let mut cards = [CardInstance::EMPTY; MAX_MARKET_SLOTS];
         let mut count = 0usize;
-        for slot in &self.market {
+        for slot in &self.market[..m] {
             if let Some(c) = *slot {
                 cards[count] = c;
                 count += 1;
             }
         }
         self.sort_market_slice(registry, &mut cards[..count]);
-        self.market = [None; MARKET_SLOTS];
-        let start = MARKET_SLOTS - count;
+        self.market = [None; MAX_MARKET_SLOTS];
+        let start = m - count;
         for i in 0..count {
             self.market[start + i] = Some(cards[i]);
         }
     }
 
     fn sort_market_slice(&self, registry: &CardRegistry, slice: &mut [CardInstance]) {
-        // Insertion sort on <= 5 items: stable and zero allocations.
+        // Insertion sort on <= 7 items: stable and zero allocations.
         for i in 1..slice.len() {
             let key = slice[i];
             let key_rank = registry.get(key.card).rank;
@@ -369,7 +565,7 @@ impl GameState {
     /// Runs simultaneous Flip for all active players (or tied players in Final Flip tiebreaker).
     pub fn run_flip_phase(&mut self, registry: &CardRegistry) {
         let n = self.num_players as usize;
-        self.pending_after_flip_crows = [0; MAX_PLAYERS];
+        self.clear_pending_after_flip();
         self.pending_skunk_seat = None;
 
         for offset in 0..n {
@@ -387,9 +583,9 @@ impl GameState {
                 &mut self.players[seat].dismissed,
                 Some(&mut self.toon_deck),
             );
-            for i in 0..outcome.deferred_dismiss_count as usize {
-                if outcome.deferred_dismiss_cards[i] == CardId::CROW {
-                    self.pending_after_flip_crows[seat] += 1;
+            for i in 0..outcome.deferred_after_flip_count as usize {
+                if let Some(item) = outcome.deferred_after_flip[i] {
+                    self.push_pending_after_flip(seat, item);
                 }
             }
             self.players[seat].total_actions = 2 + outcome.bonus_actions_from_snake_peacock;
@@ -397,9 +593,9 @@ impl GameState {
         }
 
         if self.is_final_flip {
-            self.pending_after_flip_crows = [0; MAX_PLAYERS];
+            self.flush_final_flip_pending_after_flip();
         }
-        // BGA executes Check Fame before After-Flip triggers (Crow hire / Skunk dismiss).
+        // BGA executes Check Fame before After-Flip triggers (Snake on_hire / Crow hire / Skunk dismiss).
         self.phase = Phase::CheckFame;
         self.subphase = SubPhase::None;
     }
@@ -413,7 +609,7 @@ impl GameState {
         reshuffle_epoch: u32,
     ) {
         let n = self.num_players as usize;
-        self.pending_after_flip_crows = [0; MAX_PLAYERS];
+        self.clear_pending_after_flip();
         self.pending_skunk_seat = None;
 
         for offset in 0..n {
@@ -431,9 +627,9 @@ impl GameState {
                 &mut self.players[seat].dismissed,
                 Some(&mut self.toon_deck),
             );
-            for i in 0..outcome.deferred_dismiss_count as usize {
-                if outcome.deferred_dismiss_cards[i] == CardId::CROW {
-                    self.pending_after_flip_crows[seat] += 1;
+            for i in 0..outcome.deferred_after_flip_count as usize {
+                if let Some(item) = outcome.deferred_after_flip[i] {
+                    self.push_pending_after_flip(seat, item);
                 }
             }
             self.players[seat].total_actions = 2 + outcome.bonus_actions_from_snake_peacock;
@@ -441,21 +637,10 @@ impl GameState {
         }
 
         if self.is_final_flip {
-            self.pending_after_flip_crows = [0; MAX_PLAYERS];
+            self.flush_final_flip_pending_after_flip();
         }
         self.phase = Phase::CheckFame;
         self.subphase = SubPhase::None;
-    }
-
-    fn next_after_flip_crow_seat(&self) -> Option<u8> {
-        let n = self.num_players as usize;
-        for offset in 0..n {
-            let seat = ((self.first_player as usize) + offset) % n;
-            if self.pending_after_flip_crows[seat] > 0 && self.market_count() > 0 {
-                return Some(seat as u8);
-            }
-        }
-        None
     }
 
     /// Evaluates Check Fame for all players, handles Critic's Choice and Final Flip trigger,
@@ -477,7 +662,7 @@ impl GameState {
                 }
             }
             let ctx = ScoreContext {
-                market: &self.market,
+                market: self.active_market(),
                 other_grids: &others_buf[..other_len],
                 own_deck_remaining: self.players[seat].deck.len(),
                 own_dismissed: &self.players[seat].dismissed,
@@ -623,14 +808,69 @@ impl GameState {
     }
 
     fn advance_after_flip_or_start_market(&mut self, registry: &CardRegistry) {
-        if let Some(seat) = self.next_after_flip_crow_seat() {
-            self.phase = Phase::AfterFlip;
-            self.active_player = seat;
-            self.subphase = SubPhase::CrowHire {
-                seat,
-                during_after_flip: true,
-            };
-            return;
+        let n = self.num_players as usize;
+        for offset in 0..n {
+            let seat = ((self.first_player as usize) + offset) % n;
+            while let Some(item) = self.pop_pending_after_flip(seat) {
+                match item {
+                    PendingAfterFlip::CrowHire => {
+                        if self.market_count() > 0 {
+                            self.phase = Phase::AfterFlip;
+                            self.active_player = seat as u8;
+                            self.subphase = SubPhase::CrowHire {
+                                seat: seat as u8,
+                                during_after_flip: true,
+                            };
+                            return;
+                        }
+                    }
+                    PendingAfterFlip::HorseMarketCycle => {
+                        self.phase = Phase::AfterFlip;
+                        self.active_player = seat as u8;
+                        self.horse_discard_mask = 0;
+                        self.subphase = SubPhase::HorseMarketCycle {
+                            seat: seat as u8,
+                            market_slot: 0,
+                        };
+                        return;
+                    }
+                    PendingAfterFlip::ButterflyDismiss => {
+                        if self.has_face_up_caterpillar(seat) {
+                            self.phase = Phase::AfterFlip;
+                            self.active_player = seat as u8;
+                            self.subphase = SubPhase::ButterflyDismiss { seat: seat as u8 };
+                            return;
+                        }
+                    }
+                    PendingAfterFlip::PantherDismiss => {
+                        if self.has_any_dismissible_in_grid(registry, seat) {
+                            self.phase = Phase::AfterFlip;
+                            self.active_player = seat as u8;
+                            self.subphase = SubPhase::PantherDismiss { seat: seat as u8 };
+                            return;
+                        }
+                    }
+                    PendingAfterFlip::RaccoonHire => {
+                        if self.any_player_has_dismissed() {
+                            self.phase = Phase::AfterFlip;
+                            self.active_player = seat as u8;
+                            self.subphase = SubPhase::RaccoonHire { seat: seat as u8 };
+                            return;
+                        }
+                    }
+                    PendingAfterFlip::PigPlacement(card) => {
+                        // If Pig is currently on the player's grid (stacked by Snake), remove it first.
+                        let _ = self.remove_card_from_grid_by_id(seat, card.instance_id);
+                        self.phase = Phase::AfterFlip;
+                        self.active_player = seat as u8;
+                        self.subphase = SubPhase::PigPlacement {
+                            seat: seat as u8,
+                            card,
+                        };
+                        return;
+                    }
+                }
+            }
         }
         if let Some(ss) = self.pending_skunk_seat.take() {
             if self.has_any_dismissible_in_grid(registry, ss as usize) {
@@ -645,10 +885,15 @@ impl GameState {
     }
 
     fn return_from_subphase(&mut self, registry: &CardRegistry) {
-        if self.phase == Phase::AfterFlip {
-            self.advance_after_flip_or_start_market(registry);
-        } else {
-            self.subphase = SubPhase::MarketAction;
+        match self.phase {
+            Phase::AfterFlip => self.advance_after_flip_or_start_market(registry),
+            Phase::AfterMarket => {
+                self.subphase = SubPhase::None;
+                self.resolve_after_market(registry);
+            }
+            _ => {
+                self.subphase = SubPhase::MarketAction;
+            }
         }
     }
 
@@ -796,7 +1041,7 @@ impl GameState {
                 if self.phase != Phase::Market {
                     return Err(IllegalActionReason::WrongPhase);
                 }
-                if slot >= MARKET_SLOTS {
+                if slot >= self.market_slot_count() {
                     return Err(IllegalActionReason::InvalidSlot);
                 }
                 if self.market[slot].is_none() {
@@ -806,7 +1051,7 @@ impl GameState {
                 if p.actions_remaining == 0 {
                     return Err(IllegalActionReason::NoActionsRemaining);
                 }
-                if p.spendable_fame < MARKET_PRICES[slot] {
+                if p.spendable_fame < self.market_price(slot) {
                     return Err(IllegalActionReason::InsufficientFame);
                 }
                 Ok(())
@@ -860,7 +1105,7 @@ impl GameState {
             }
             (SubPhase::CrowHire { .. }, Action::CrowChoose(opt_slot)) => {
                 if let Some(slot) = opt_slot {
-                    if slot >= MARKET_SLOTS {
+                    if slot >= self.market_slot_count() {
                         return Err(IllegalActionReason::InvalidSlot);
                     }
                     if self.market[slot].is_none() {
@@ -974,11 +1219,12 @@ impl GameState {
             (SubPhase::MarketAction, Action::HireMarketSlot(slot)) => {
                 let seat = self.active_player;
                 let card = self.market[slot].take().unwrap();
+                let price = self.market_price(slot);
                 let p = &mut self.players[seat as usize];
                 let prev_fame = p.spendable_fame;
                 let prev_rem = p.actions_remaining;
                 let prev_perf = p.actions_performed;
-                p.spendable_fame -= MARKET_PRICES[slot];
+                p.spendable_fame -= price;
                 p.actions_remaining -= 1;
                 p.actions_performed += 1;
                 self.any_market_action_this_round = true;
@@ -1086,14 +1332,10 @@ impl GameState {
             (
                 SubPhase::CrowHire {
                     seat,
-                    during_after_flip,
+                    during_after_flip: _,
                 },
                 Action::CrowChoose(opt_slot),
             ) => {
-                if during_after_flip {
-                    self.pending_after_flip_crows[seat as usize] =
-                        self.pending_after_flip_crows[seat as usize].saturating_sub(1);
-                }
                 if let Some(slot) = opt_slot {
                     let card = self.market[slot].take().unwrap();
                     self.refill_and_sort_market(registry);
@@ -1132,16 +1374,17 @@ impl GameState {
                 }
             }
             (SubPhase::HorseMarketCycle { seat, market_slot }, Action::HorseDiscardSlot(discard)) => {
+                let m = self.market_slot_count();
                 if discard && self.market[market_slot as usize].is_some() {
                     self.horse_discard_mask |= 1 << market_slot;
                 }
-                if market_slot + 1 < MARKET_SLOTS as u8 {
+                if (market_slot as usize) + 1 < m {
                     self.subphase = SubPhase::HorseMarketCycle {
                         seat,
                         market_slot: market_slot + 1,
                     };
                 } else {
-                    for s in 0..MARKET_SLOTS {
+                    for s in 0..m {
                         if (self.horse_discard_mask & (1 << s)) != 0 && self.market[s].take().is_some() {
                             self.market_discard_count += 1;
                         }
@@ -1161,11 +1404,7 @@ impl GameState {
                 self.return_from_subphase(registry);
             }
             (SubPhase::AlligatorDismiss { seat, .. }, Action::TargetGridCard(Some((slot_idx, depth)))) => {
-                let gc = self.players[seat as usize].grid.stacks[slot_idx]
-                    .remove_at(depth)
-                    .unwrap();
-                self.players[seat as usize].dismissed.push(gc.to_instance());
-                self.subphase = SubPhase::None;
+                self.resolve_free_dismiss(registry, seat, slot_idx, depth);
             }
             _ => return Err(IllegalActionReason::WrongPhase),
         }
@@ -1187,96 +1426,182 @@ impl GameState {
         } else {
             self.phase = Phase::AfterMarket;
             self.subphase = SubPhase::None;
+            self.after_market_scanned = false;
+            self.pending_after_market_len = 0;
         }
     }
 
     /// Resolves mandatory `after_market` abilities (Groundhog, Donkey, Vulture, Alligator).
+    /// May pause in `Phase::AfterMarket` with `SubPhase::AlligatorDismiss`, `SubPhase::CrowHire`,
+    /// or `SubPhase::PigPlacement` when player choice is required, resuming cleanly on completion.
     pub fn resolve_after_market(&mut self, registry: &CardRegistry) {
-        let n = self.num_players as usize;
-        for offset in 0..n {
-            let seat = ((self.first_player as usize) + offset) % n;
+        if !self.after_market_scanned {
+            self.after_market_scanned = true;
+            self.pending_after_market = [None; 16];
+            self.pending_after_market_len = 0;
 
-            // Collect triggers first so mutations don't shift indices while scanning.
-            let mut dismiss_groundhog_donkey: [(usize, usize); 12] = [(0, 0); 12];
-            let mut gd_len = 0usize;
-            let mut vulture_count = 0usize;
-            let mut alligator_targets: [usize; 6] = [0; 6];
-            let mut alli_len = 0usize;
+            let n = self.num_players as usize;
+            for offset in 0..n {
+                let seat = ((self.first_player as usize) + offset) % n;
 
-            for s_idx in 0..NUM_GRID_SLOTS {
-                for (d_idx, gc) in self.players[seat].grid.stacks[s_idx].as_slice().iter().enumerate() {
-                    if gc.face_down {
-                        continue;
-                    }
-                    match registry.get(gc.card).after_market {
-                        AfterMarketKind::DismissSelfIfFirstOrLastSlot => {
-                            // Groundhog checks only the 6 main slots (slot 0 = idx 6, slot 5 = idx 11).
-                            if s_idx == MAIN_SLOT_START || s_idx == NUM_GRID_SLOTS - 1 {
-                                if gd_len < dismiss_groundhog_donkey.len() {
+                // Collect triggers first so mutations don't shift indices while scanning.
+                let mut dismiss_groundhog_donkey: [(usize, usize); 12] = [(0, 0); 12];
+                let mut gd_len = 0usize;
+                let mut vulture_count = 0usize;
+                let mut alligator_targets: [usize; 6] = [0; 6];
+                let mut alli_len = 0usize;
+
+                for s_idx in 0..NUM_GRID_SLOTS {
+                    for (d_idx, gc) in self.players[seat].grid.stacks[s_idx].as_slice().iter().enumerate() {
+                        if gc.face_down {
+                            continue;
+                        }
+                        match registry.get(gc.card).after_market {
+                            AfterMarketKind::DismissSelfIfFirstOrLastSlot => {
+                                // Groundhog checks only the 6 main slots (slot 0 = idx 6, slot 5 = idx 11).
+                                if s_idx == MAIN_SLOT_START || s_idx == NUM_GRID_SLOTS - 1 {
+                                    if gd_len < dismiss_groundhog_donkey.len() {
+                                        dismiss_groundhog_donkey[gd_len] = (s_idx, d_idx);
+                                        gd_len += 1;
+                                    }
+                                }
+                            }
+                            AfterMarketKind::DismissSelfIfLowerRow => {
+                                if is_lower_row(s_idx) && gd_len < dismiss_groundhog_donkey.len() {
                                     dismiss_groundhog_donkey[gd_len] = (s_idx, d_idx);
                                     gd_len += 1;
                                 }
                             }
-                        }
-                        AfterMarketKind::DismissSelfIfLowerRow => {
-                            if is_lower_row(s_idx) && gd_len < dismiss_groundhog_donkey.len() {
-                                dismiss_groundhog_donkey[gd_len] = (s_idx, d_idx);
-                                gd_len += 1;
+                            AfterMarketKind::DismissLowestRankInGrid => {
+                                vulture_count += 1;
                             }
-                        }
-                        AfterMarketKind::DismissLowestRankInGrid => {
-                            vulture_count += 1;
-                        }
-                        AfterMarketKind::DismissAdjacentRight => {
-                            if slot_col(s_idx) < 2 && alli_len < alligator_targets.len() {
-                                alligator_targets[alli_len] = s_idx + 1;
-                                alli_len += 1;
+                            AfterMarketKind::DismissAdjacentRight => {
+                                if slot_col(s_idx) < 2 && alli_len < alligator_targets.len() {
+                                    alligator_targets[alli_len] = s_idx + 1;
+                                    alli_len += 1;
+                                }
                             }
+                            AfterMarketKind::None => {}
                         }
-                        AfterMarketKind::None => {}
                     }
                 }
-            }
 
-            // Dismiss Groundhog / Donkey in reverse depth order so indices stay valid.
-            for i in (0..gd_len).rev() {
-                let (s_idx, d_idx) = dismiss_groundhog_donkey[i];
-                if let Some(gc) = self.players[seat].grid.stacks[s_idx].remove_at(d_idx) {
-                    self.players[seat].dismissed.push(gc.to_instance());
-                }
-            }
-
-            // Vulture: dismiss lowest-rank face-up dismissible card in grid.
-            for _ in 0..vulture_count {
-                if let Some((low_s, low_d)) = self.players[seat]
-                    .grid
-                    .find_lowest_rank_face_up(registry, None, true)
-                {
-                    if let Some(gc) = self.players[seat].grid.stacks[low_s].remove_at(low_d) {
+                // Dismiss Groundhog / Donkey in reverse depth order so indices stay valid.
+                for i in (0..gd_len).rev() {
+                    let (s_idx, d_idx) = dismiss_groundhog_donkey[i];
+                    if let Some(gc) = self.players[seat].grid.stacks[s_idx].remove_at(d_idx) {
                         self.players[seat].dismissed.push(gc.to_instance());
                     }
                 }
-            }
 
-            // Alligator: dismiss a card adjacent to the right (top dismissible card if stack).
-            for i in 0..alli_len {
-                let target_slot = alligator_targets[i];
-                let stack_len = self.players[seat].grid.stacks[target_slot].len();
-                for d in (0..stack_len).rev() {
-                    let can_dismiss = self.players[seat].grid.stacks[target_slot]
-                        .get(d)
-                        .map(|c| !c.face_down && !registry.get(c.card).cannot_be_dismissed())
-                        .unwrap_or(false);
-                    if can_dismiss {
-                        if let Some(gc) = self.players[seat].grid.stacks[target_slot].remove_at(d) {
-                            self.players[seat].dismissed.push(gc.to_instance());
+                for _ in 0..vulture_count {
+                    self.push_pending_after_market(PendingAfterMarket::VultureDismiss {
+                        seat: seat as u8,
+                    });
+                }
+                for i in 0..alli_len {
+                    self.push_pending_after_market(PendingAfterMarket::AlligatorDismiss {
+                        seat: seat as u8,
+                        target_slot: alligator_targets[i] as u8,
+                    });
+                }
+            }
+        }
+
+        while let Some(item) = self.pop_pending_after_market() {
+            match item {
+                PendingAfterMarket::VultureDismiss { seat } => {
+                    if let Some((low_s, low_d)) = self.players[seat as usize]
+                        .grid
+                        .find_lowest_rank_face_up(registry, None, true)
+                    {
+                        let gc = self.players[seat as usize].grid.stacks[low_s]
+                            .remove_at(low_d)
+                            .unwrap();
+                        match registry.get(gc.card).on_dismiss {
+                            OnDismissKind::HireFromMarketAndRefillFree => {
+                                self.players[seat as usize].dismissed.push(gc.to_instance());
+                                if self.market_count() > 0 {
+                                    self.active_player = seat;
+                                    self.subphase = SubPhase::CrowHire {
+                                        seat,
+                                        during_after_flip: false,
+                                    };
+                                    return;
+                                }
+                            }
+                            OnDismissKind::PlaceInAnyDeck => {
+                                self.active_player = seat;
+                                self.subphase = SubPhase::PigPlacement {
+                                    seat,
+                                    card: gc.to_instance(),
+                                };
+                                return;
+                            }
+                            OnDismissKind::None => {
+                                self.players[seat as usize].dismissed.push(gc.to_instance());
+                            }
                         }
-                        break;
+                    }
+                }
+                PendingAfterMarket::AlligatorDismiss { seat, target_slot } => {
+                    let ts = target_slot as usize;
+                    let stack = self.players[seat as usize].grid.stacks[ts].as_slice();
+                    let mut first_card: Option<CardId> = None;
+                    let mut has_distinct = false;
+                    let mut top_dismissible: Option<usize> = None;
+                    for (d, c) in stack.iter().enumerate() {
+                        if !c.face_down && !registry.get(c.card).cannot_be_dismissed() {
+                            top_dismissible = Some(d);
+                            if let Some(fc) = first_card {
+                                if fc != c.card {
+                                    has_distinct = true;
+                                }
+                            } else {
+                                first_card = Some(c.card);
+                            }
+                        }
+                    }
+                    if has_distinct {
+                        self.active_player = seat;
+                        self.subphase = SubPhase::AlligatorDismiss { seat, target_slot };
+                        return;
+                    } else if let Some(d) = top_dismissible {
+                        let gc = self.players[seat as usize].grid.stacks[ts]
+                            .remove_at(d)
+                            .unwrap();
+                        match registry.get(gc.card).on_dismiss {
+                            OnDismissKind::HireFromMarketAndRefillFree => {
+                                self.players[seat as usize].dismissed.push(gc.to_instance());
+                                if self.market_count() > 0 {
+                                    self.active_player = seat;
+                                    self.subphase = SubPhase::CrowHire {
+                                        seat,
+                                        during_after_flip: false,
+                                    };
+                                    return;
+                                }
+                            }
+                            OnDismissKind::PlaceInAnyDeck => {
+                                self.active_player = seat;
+                                self.subphase = SubPhase::PigPlacement {
+                                    seat,
+                                    card: gc.to_instance(),
+                                };
+                                return;
+                            }
+                            OnDismissKind::None => {
+                                self.players[seat as usize].dismissed.push(gc.to_instance());
+                            }
+                        }
                     }
                 }
             }
         }
+
+        self.after_market_scanned = false;
         self.phase = Phase::Cleanup;
+        self.subphase = SubPhase::None;
     }
 
     fn collect_player_grid(&mut self, seat: usize) {
@@ -1303,8 +1628,9 @@ impl GameState {
 
         // 2-Player special rule: discard leftmost and rightmost occupied market cards, then refill & re-sort.
         if self.num_players == 2 {
-            let first_occ = self.market.iter().position(|s| s.is_some());
-            let last_occ = self.market.iter().rposition(|s| s.is_some());
+            let m = self.market_slot_count();
+            let first_occ = self.market[..m].iter().position(|s| s.is_some());
+            let last_occ = self.market[..m].iter().rposition(|s| s.is_some());
             if let Some(l) = first_occ {
                 self.market[l] = None;
                 self.market_discard_count += 1;
@@ -1353,6 +1679,16 @@ impl GameState {
         if matches!(self.subphase, SubPhase::PigPlacement { .. }) {
             total += 1;
         }
+        for seat in 0..self.num_players as usize {
+            let len = self.pending_after_flip_len[seat] as usize;
+            for i in 0..len {
+                if let Some(PendingAfterFlip::PigPlacement(card)) = self.pending_after_flip[seat][i] {
+                    if !self.grid_contains_instance(seat, card.instance_id) {
+                        total += 1;
+                    }
+                }
+            }
+        }
         total
     }
 
@@ -1367,8 +1703,8 @@ impl GameState {
                 }
                 let p = &self.players[self.active_player as usize];
                 if p.actions_remaining > 0 {
-                    for slot in 0..MARKET_SLOTS {
-                        if self.market[slot].is_some() && p.spendable_fame >= MARKET_PRICES[slot] {
+                    for slot in 0..self.market_slot_count() {
+                        if self.market[slot].is_some() && p.spendable_fame >= self.market_price(slot) {
                             out.push(Action::HireMarketSlot(slot));
                         }
                     }
@@ -1391,7 +1727,7 @@ impl GameState {
                 out.push(Action::PassMarketTurn);
             }
             SubPhase::CrowHire { .. } => {
-                for slot in 0..MARKET_SLOTS {
+                for slot in 0..self.market_slot_count() {
                     if self.market[slot].is_some() {
                         out.push(Action::CrowChoose(Some(slot)));
                     }
@@ -1477,6 +1813,9 @@ impl GameState {
                     self.resolve_check_fame(registry);
                 }
                 Phase::AfterMarket => {
+                    if self.subphase != SubPhase::None {
+                        return;
+                    }
                     self.resolve_after_market(registry);
                 }
                 Phase::Cleanup => {

@@ -19,7 +19,7 @@ use fliptoons_core::search::{advise_search, is_final_market_turn, SearchConfig};
 use fliptoons_core::search_v3::{advise_search_v3, DeepAlgo, SearchV3Config};
 use fliptoons_core::solver::{enumerate_market_turn_candidates, solve_final_flip};
 use fliptoons_core::state::{
-    Action, GameState, Phase, SubPhase, MARKET_PRICES, MARKET_SLOTS, MAX_PLAYERS,
+    Action, GameState, PendingAfterFlip, Phase, SubPhase, MAX_MARKET_SLOTS, MAX_PLAYERS,
 };
 use serde_json::{json, Value};
 
@@ -33,6 +33,7 @@ const SEARCH_POLICY_TAU: f64 = 0.030;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModeFilter {
+    Season1,
     Season2,
     Combined,
     All,
@@ -41,17 +42,19 @@ pub enum ModeFilter {
 impl ModeFilter {
     fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
+            "s1" | "season1" => Ok(Self::Season1),
             "s2" | "season2" => Ok(Self::Season2),
             "combined" | "s1+s2" => Ok(Self::Combined),
             "all" => Ok(Self::All),
             other => Err(format!(
-                "invalid --mode '{other}' (expected s2, combined, or all)"
+                "invalid --mode '{other}' (expected s1, s2, combined, or all)"
             )),
         }
     }
 
     fn matches(self, season: Season) -> bool {
         match self {
+            Self::Season1 => season == Season::Season1,
             Self::Season2 => season == Season::Season2,
             Self::Combined => season == Season::Combined,
             Self::All => true,
@@ -60,6 +63,7 @@ impl ModeFilter {
 
     fn as_str(self) -> &'static str {
         match self {
+            Self::Season1 => "s1",
             Self::Season2 => "s2",
             Self::Combined => "combined",
             Self::All => "all",
@@ -1095,7 +1099,7 @@ pub(crate) fn reconstruct_decisions(
     }
 
     let mut state = GameState::new(registry, season, num_players, 1, 2);
-    state.market = [None; MARKET_SLOTS];
+    state.market = [None; MAX_MARKET_SLOTS];
     for p in 0..num_players as usize {
         state.players[p].grid.clear();
         state.players[p].dismissed.clear();
@@ -1109,7 +1113,7 @@ pub(crate) fn reconstruct_decisions(
         for c in display {
             if let Some((inst_id, cid)) = resolve_card_id(c, &mut id_cache) {
                 let slot = c.get("locationArg").and_then(val_usize).unwrap_or(0);
-                if slot < MARKET_SLOTS {
+                if slot < state.market_slot_count() {
                     state.market[slot] = Some(CardInstance::new(cid, inst_id));
                     remove_from_toon_deck(&mut state, inst_id, cid);
                 }
@@ -1345,11 +1349,21 @@ pub(crate) fn reconstruct_decisions(
     let finish_optional_subphase = |st: &mut GameState,
                                     turn_buf: &mut Vec<ReconstructedDecision>,
                                     fid: &mut ReconstructionFidelity| {
+        if let SubPhase::HorseMarketCycle { market_slot, .. } = st.subphase {
+            let m = st.market_slot_count();
+            for _ in (market_slot as usize)..m {
+                if !matches!(st.subphase, SubPhase::HorseMarketCycle { .. }) {
+                    break;
+                }
+                let _ = apply_action_preserving_toon_deck(st, registry, Action::HorseDiscardSlot(false));
+            }
+            return;
+        }
         let skip_act = match st.subphase {
             SubPhase::CrowHire { .. } => Some(Action::CrowChoose(None)),
-            SubPhase::PantherDismiss { .. } | SubPhase::ButterflyDismiss { .. } => {
-                Some(Action::TargetGridCard(None))
-            }
+            SubPhase::PantherDismiss { .. }
+            | SubPhase::ButterflyDismiss { .. }
+            | SubPhase::SkunkDismiss { .. } => Some(Action::TargetGridCard(None)),
             SubPhase::RaccoonHire { .. } => Some(Action::RaccoonChoose(None)),
             _ => None,
         };
@@ -1375,6 +1389,15 @@ pub(crate) fn reconstruct_decisions(
                                        turn_buf: &mut Vec<ReconstructedDecision>,
                                        committed: &mut Vec<ReconstructedDecision>,
                                        fid: &mut ReconstructionFidelity| {
+        let mut af_guard = 0usize;
+        while st.phase == Phase::AfterFlip && af_guard < 32 {
+            af_guard += 1;
+            let prev = st.subphase;
+            finish_optional_subphase(st, turn_buf, fid);
+            if st.phase == Phase::AfterFlip && st.subphase == prev {
+                break;
+            }
+        }
         if st.phase != Phase::Market {
             return;
         }
@@ -1414,6 +1437,10 @@ pub(crate) fn reconstruct_decisions(
 
     let mut round_fame_count: usize = 0;
     let mut bga_checked_fame: [Option<i16>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+    let mut snake_pending_stack_slot: [Option<usize>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+    let mut snake_pending_dismiss_trig: [Option<PendingAfterFlip>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+    let mut snake_peacock_fame: [i16; MAX_PLAYERS] = [0; MAX_PLAYERS];
+    let mut snake_peacock_actions: [u8; MAX_PLAYERS] = [0; MAX_PLAYERS];
     let mut undo_snapshots: Vec<(GameState, [usize; MAX_PLAYERS])> = Vec::new();
     let mut in_after_flip = false;
     let mut seen_any_flip_card_this_round = false;
@@ -1441,9 +1468,13 @@ pub(crate) fn reconstruct_decisions(
                         in_after_flip = false;
                         round_fame_count = 0;
                         bga_checked_fame = [None; MAX_PLAYERS];
+                        snake_pending_stack_slot = [None; MAX_PLAYERS];
+                        snake_pending_dismiss_trig = [None; MAX_PLAYERS];
+                        snake_peacock_fame = [0; MAX_PLAYERS];
+                        snake_peacock_actions = [0; MAX_PLAYERS];
                         undo_snapshots.clear();
                         market_turn_seat = None;
-                        state.pending_after_flip_crows = [0; MAX_PLAYERS];
+                        state.clear_pending_after_flip();
                         if round_started {
                             state.round += 1;
                         }
@@ -1575,9 +1606,13 @@ pub(crate) fn reconstruct_decisions(
                             seen_any_flip_card_this_round = true;
                             round_fame_count = 0;
                             bga_checked_fame = [None; MAX_PLAYERS];
+                            snake_pending_stack_slot = [None; MAX_PLAYERS];
+                            snake_pending_dismiss_trig = [None; MAX_PLAYERS];
+                            snake_peacock_fame = [0; MAX_PLAYERS];
+                            snake_peacock_actions = [0; MAX_PLAYERS];
                             undo_snapshots.clear();
                             market_turn_seat = None;
-                            state.pending_after_flip_crows = [0; MAX_PLAYERS];
+                            state.clear_pending_after_flip();
                             state.phase = if state.final_flip_triggered {
                                 state.is_final_flip = true;
                                 Phase::FinalFlip
@@ -1603,17 +1638,64 @@ pub(crate) fn reconstruct_decisions(
                                             if let Some(slot_idx) = bga_slot_to_idx(bga_slot) {
                                                 let mut gc = GridCard::new(cid, inst_id);
                                                 gc.face_down = parse_bool(card_v.get("flipped"));
-                                                state.players[seat].grid.stacks[slot_idx].push(gc);
-                                                let _ = remove_from_deck_by_card(
-                                                    &mut state, seat, inst_id, cid,
-                                                );
-                                                deck_counts[seat] =
-                                                    deck_counts[seat].saturating_sub(1);
-                                                sync_deck_len_preserving_cards(
-                                                    &mut state,
-                                                    seat,
-                                                    deck_counts[seat],
-                                                );
+                                                let is_snake_stack = snake_pending_stack_slot[seat] == Some(slot_idx);
+                                                if is_snake_stack {
+                                                    snake_pending_stack_slot[seat] = None;
+                                                    state.players[seat].grid.stacks[slot_idx].push(gc);
+                                                    remove_from_toon_deck(&mut state, inst_id, cid);
+                                                    if !state.is_final_flip && !gc.face_down {
+                                                        match registry.get(cid).on_hire {
+                                                            fliptoons_core::card::OnHireKind::GainFameAndBonusAction { bonus_fame, bonus_actions } => {
+                                                                snake_peacock_fame[seat] += bonus_fame.unwrap_or(0) as i16;
+                                                                snake_peacock_actions[seat] += bonus_actions;
+                                                            }
+                                                            fliptoons_core::card::OnHireKind::DiscardAnyMarketAndRefill => {
+                                                                state.push_pending_after_flip(seat, PendingAfterFlip::HorseMarketCycle);
+                                                            }
+                                                            fliptoons_core::card::OnHireKind::DismissCaterpillarInGrid => {
+                                                                state.push_pending_after_flip(seat, PendingAfterFlip::ButterflyDismiss);
+                                                            }
+                                                            fliptoons_core::card::OnHireKind::DismissFaceUpInGridFree => {
+                                                                state.push_pending_after_flip(seat, PendingAfterFlip::PantherDismiss);
+                                                            }
+                                                            fliptoons_core::card::OnHireKind::HireAnyDismissedFree => {
+                                                                state.push_pending_after_flip(seat, PendingAfterFlip::RaccoonHire);
+                                                            }
+                                                            fliptoons_core::card::OnHireKind::PlaceInAnyDeck => {
+                                                                state.push_pending_after_flip(seat, PendingAfterFlip::PigPlacement(CardInstance::new(cid, inst_id)));
+                                                            }
+                                                            fliptoons_core::card::OnHireKind::None => {}
+                                                        }
+                                                        if let Some(trig) = snake_pending_dismiss_trig[seat].take() {
+                                                            state.push_pending_after_flip(seat, trig);
+                                                        }
+                                                    }
+                                                    if cid == CardId::SNAKE && !gc.face_down {
+                                                        snake_pending_stack_slot[seat] = Some(slot_idx);
+                                                    }
+                                                } else {
+                                                    if let Some(trig) = snake_pending_dismiss_trig[seat].take() {
+                                                        if !state.is_final_flip {
+                                                            state.push_pending_after_flip(seat, trig);
+                                                        }
+                                                    }
+                                                    snake_pending_stack_slot[seat] = if cid == CardId::SNAKE && !gc.face_down {
+                                                        Some(slot_idx)
+                                                    } else {
+                                                        None
+                                                    };
+                                                    state.players[seat].grid.stacks[slot_idx].push(gc);
+                                                    let _ = remove_from_deck_by_card(
+                                                        &mut state, seat, inst_id, cid,
+                                                    );
+                                                    deck_counts[seat] =
+                                                        deck_counts[seat].saturating_sub(1);
+                                                    sync_deck_len_preserving_cards(
+                                                        &mut state,
+                                                        seat,
+                                                        deck_counts[seat],
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -1835,7 +1917,13 @@ pub(crate) fn reconstruct_decisions(
                                 if round_fame_count == num_players as usize && !state.is_final_flip
                                 {
                                     for s in 0..num_players as usize {
-                                        state.players[s].spendable_fame = 0;
+                                        if let Some(trig) = snake_pending_dismiss_trig[s].take() {
+                                            if !state.is_final_flip {
+                                                state.push_pending_after_flip(s, trig);
+                                            }
+                                        }
+                                        state.players[s].spendable_fame = snake_peacock_fame[s];
+                                        state.players[s].total_actions = 2 + snake_peacock_actions[s];
                                     }
                                     state.resolve_check_fame(registry);
                                     let n = num_players as usize;
@@ -1856,7 +1944,7 @@ pub(crate) fn reconstruct_decisions(
                                                 state.players[s].fame = bf;
                                             }
                                             let f = state.players[s].fame;
-                                            state.players[s].spendable_fame = f;
+                                            state.players[s].spendable_fame = f + snake_peacock_fame[s];
                                             if f < min_fame {
                                                 min_fame = f;
                                                 min_count = 1;
@@ -1887,6 +1975,9 @@ pub(crate) fn reconstruct_decisions(
                                             } else {
                                                 None
                                             };
+                                        } else {
+                                            state.final_flip_triggered = false;
+                                            state.critics_choice = None;
                                         }
                                     }
                                     if state.phase == Phase::Market {
@@ -2047,13 +2138,15 @@ pub(crate) fn reconstruct_decisions(
                                             ..
                                         } = state.subphase
                                         {
-                                            state.pending_after_flip_crows[seat] =
-                                                state.pending_after_flip_crows[seat]
-                                                    .saturating_sub(1);
+                                            let _ = state.pop_pending_after_flip(seat);
                                             state.phase = Phase::Market;
                                             state.subphase = SubPhase::MarketAction;
-                                            state.active_player = state.first_player;
-                                            market_turn_seat = Some(state.first_player as usize);
+                                            let fp = state.first_player;
+                                            state.active_player = fp;
+                                            let fp_p = &mut state.players[fp as usize];
+                                            fp_p.actions_remaining = fp_p.total_actions;
+                                            fp_p.actions_performed = 0;
+                                            market_turn_seat = Some(fp as usize);
                                         } else {
                                             state.subphase = SubPhase::MarketAction;
                                         }
@@ -2065,9 +2158,10 @@ pub(crate) fn reconstruct_decisions(
                                 }
                             } else {
                                 // Standard MarketAction hire.
-                                if state.phase == Phase::Market
-                                    && (state.active_player as usize != seat
-                                        || state.subphase != SubPhase::MarketAction)
+                                if state.phase == Phase::AfterFlip
+                                    || (state.phase == Phase::Market
+                                        && (state.active_player as usize != seat
+                                            || state.subphase != SubPhase::MarketAction))
                                 {
                                     advance_market_passes_until(
                                         &mut state,
@@ -2175,20 +2269,55 @@ pub(crate) fn reconstruct_decisions(
                                 continue;
                             }
 
-                            if source == "MONGOOSE" {
+                            if source == "MONGOOSE" || source == "SNAKE" {
                                 let _ = remove_from_deck_by_card(&mut state, seat, inst_id, cid);
                                 deck_counts[seat] = deck_counts[seat].saturating_sub(1);
                                 sync_deck_len_preserving_cards(&mut state, seat, deck_counts[seat]);
-                                state.players[seat]
-                                    .dismissed
-                                    .push(CardInstance::new(cid, inst_id));
-                                if cid == CardId::CROW && !state.is_final_flip {
-                                    state.pending_after_flip_crows[seat] += 1;
+                                if cid == CardId::PIG && !state.is_final_flip {
+                                    let trig = PendingAfterFlip::PigPlacement(CardInstance::new(cid, inst_id));
+                                    if source == "SNAKE" && snake_pending_stack_slot[seat].is_some() {
+                                        snake_pending_dismiss_trig[seat] = Some(trig);
+                                    } else {
+                                        state.push_pending_after_flip(seat, trig);
+                                    }
+                                } else {
+                                    state.players[seat]
+                                        .dismissed
+                                        .push(CardInstance::new(cid, inst_id));
+                                    if cid == CardId::CROW && !state.is_final_flip {
+                                        if source == "SNAKE" && snake_pending_stack_slot[seat].is_some() {
+                                            snake_pending_dismiss_trig[seat] = Some(PendingAfterFlip::CrowHire);
+                                        } else {
+                                            state.push_pending_after_flip(seat, PendingAfterFlip::CrowHire);
+                                        }
+                                    }
                                 }
                             } else if matches!(
                                 source,
-                                "PANTHER" | "BUTTERFLY" | "SKUNK" | "ALLIGATOR"
+                                "PANTHER" | "BUTTERFLY" | "SKUNK"
                             ) {
+                                if source == "SKUNK" && !matches!(state.subphase, SubPhase::SkunkDismiss { seat: s } if s as usize == seat) {
+                                    if state.phase == Phase::AfterFlip
+                                        || (state.phase == Phase::Market
+                                            && (state.active_player as usize != seat
+                                                || state.subphase != SubPhase::MarketAction))
+                                    {
+                                        advance_market_passes_until(
+                                            &mut state,
+                                            Some(seat),
+                                            &mut turn_decisions,
+                                            &mut committed_decisions,
+                                            &mut fidelity,
+                                        );
+                                    }
+                                    if state.phase == Phase::Market
+                                        && state.active_player as usize == seat
+                                        && state.subphase == SubPhase::MarketAction
+                                    {
+                                        state.subphase = SubPhase::SkunkDismiss { seat: seat as u8 };
+                                        market_turn_seat = Some(seat);
+                                    }
+                                }
                                 fidelity.total_observed_actions += 1;
                                 state.active_player = seat as u8;
                                 let found = state.players[seat]
@@ -2222,9 +2351,10 @@ pub(crate) fn reconstruct_decisions(
                                     record_skip(&mut fidelity, "special_dismiss_card_not_in_grid");
                                 }
                             } else if source == "MARKET ACTION" {
-                                if state.phase == Phase::Market
-                                    && (state.active_player as usize != seat
-                                        || state.subphase != SubPhase::MarketAction)
+                                if state.phase == Phase::AfterFlip
+                                    || (state.phase == Phase::Market
+                                        && (state.active_player as usize != seat
+                                            || state.subphase != SubPhase::MarketAction))
                                 {
                                     advance_market_passes_until(
                                         &mut state,
@@ -2331,12 +2461,84 @@ pub(crate) fn reconstruct_decisions(
                                 if let Some((_, _, gc)) =
                                     state.players[seat].grid.remove_by_instance_id(inst_id)
                                 {
-                                    state.players[seat].dismissed.push(gc.to_instance());
+                                    if gc.card == CardId::PIG {
+                                        state.active_player = seat as u8;
+                                        state.subphase = SubPhase::PigPlacement {
+                                            seat: seat as u8,
+                                            card: gc.to_instance(),
+                                        };
+                                    } else {
+                                        state.players[seat].dismissed.push(gc.to_instance());
+                                        if gc.card == CardId::CROW && state.market_count() > 0 {
+                                            state.active_player = seat as u8;
+                                            state.subphase = SubPhase::CrowHire {
+                                                seat: seat as u8,
+                                                during_after_flip: false,
+                                            };
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                     "marketCardsDiscarded" => {
+                        let mcd_source = a
+                            .and_then(|m| m.get("source"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if mcd_source == "HORSE" && matches!(state.subphase, SubPhase::HorseMarketCycle { .. }) {
+                            let mut disc_ids: Vec<(u16, CardId)> = Vec::new();
+                            if let Some(cards) = a
+                                .and_then(|m| m.get("cardsDiscarded"))
+                                .and_then(|v| v.as_array())
+                            {
+                                for c in cards {
+                                    if let Some(pair) = resolve_card_id(c, &mut id_cache) {
+                                        disc_ids.push(pair);
+                                    }
+                                }
+                            }
+                            let m = state.market_slot_count();
+                            let mut disc_mask: u8 = 0;
+                            for (inst_id, cid) in &disc_ids {
+                                let mut matched = false;
+                                for slot in 0..m {
+                                    if (disc_mask & (1 << slot)) == 0 {
+                                        if let Some(mc) = state.market[slot] {
+                                            if *inst_id != 0 && mc.instance_id == *inst_id {
+                                                disc_mask |= 1 << slot;
+                                                matched = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !matched {
+                                    for slot in 0..m {
+                                        if (disc_mask & (1 << slot)) == 0 {
+                                            if let Some(mc) = state.market[slot] {
+                                                if mc.card == *cid {
+                                                    disc_mask |= 1 << slot;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for slot in 0..m {
+                                if !matches!(state.subphase, SubPhase::HorseMarketCycle { .. }) {
+                                    break;
+                                }
+                                let want_disc = (disc_mask & (1 << slot)) != 0;
+                                let _ = apply_action_preserving_toon_deck(
+                                    &mut state,
+                                    registry,
+                                    Action::HorseDiscardSlot(want_disc),
+                                );
+                            }
+                            continue;
+                        }
                         if let Some(cards) = a
                             .and_then(|m| m.get("cardsDiscarded"))
                             .and_then(|v| v.as_array())
@@ -2374,7 +2576,7 @@ pub(crate) fn reconstruct_decisions(
                             for c in cards {
                                 if let Some((inst_id, cid)) = resolve_card_id(c, &mut id_cache) {
                                     let slot = c.get("locationArg").and_then(val_usize).unwrap_or(0);
-                                    if slot < MARKET_SLOTS {
+                                    if slot < state.market_slot_count() {
                                         state.market[slot] = Some(CardInstance::new(cid, inst_id));
                                         remove_from_toon_deck(&mut state, inst_id, cid);
                                     }
@@ -2387,12 +2589,12 @@ pub(crate) fn reconstruct_decisions(
                             .and_then(|m| m.get("updatedCards"))
                             .and_then(|v| v.as_array())
                         {
-                            let mut bga_slots: [Option<CardInstance>; MARKET_SLOTS] =
-                                [None; MARKET_SLOTS];
+                            let mut bga_slots: [Option<CardInstance>; MAX_MARKET_SLOTS] =
+                                [None; MAX_MARKET_SLOTS];
                             for c in cards {
                                 if let Some((inst_id, cid)) = resolve_card_id(c, &mut id_cache) {
                                     let slot = c.get("locationArg").and_then(val_usize).unwrap_or(0);
-                                    if slot < MARKET_SLOTS {
+                                    if slot < state.market_slot_count() {
                                         bga_slots[slot] = Some(CardInstance::new(cid, inst_id));
                                     }
                                 }
@@ -2818,7 +3020,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, act: Action) -> Str
                 .and_then(|m| *m)
                 .map(|c| registry.get(c.card).name)
                 .unwrap_or("?");
-            let price = MARKET_PRICES.get(s).copied().unwrap_or(0);
+            let price = if s < state.market_slot_count() { state.market_price(s) } else { 0 };
             format!("Hire({name}@{price}c,s{s})")
         }
         Action::DismissGridCard { slot_idx, depth } => {
@@ -2871,7 +3073,7 @@ fn format_market_summary(state: &GameState, registry: &CardRegistry) -> String {
     let mut parts = Vec::new();
     for (s, m) in state.market.iter().enumerate() {
         if let Some(c) = m {
-            parts.push(format!("{}({})", registry.get(c.card).name, MARKET_PRICES[s]));
+            parts.push(format!("{}({})", registry.get(c.card).name, state.market_price(s)));
         }
     }
     parts.join(", ")
@@ -3502,9 +3704,7 @@ pub fn run_analyze_replays(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut registry = CardRegistry::default();
-    // BGA Season 2 Vulture has verified base fame = 6 (unverified/None in default registry).
-    registry.set_base_fame(CardId::VULTURE, 6);
+    let registry = CardRegistry::default();
     let mut table_summaries: Vec<TableSummary> = Vec::new();
     let mut all_decisions: Vec<ReconstructedDecision> = Vec::new();
     let mut total_fidelity = ReconstructionFidelity::default();
@@ -3693,9 +3893,33 @@ pub fn run_analyze_replays(args: &[String]) -> ExitCode {
     // Evaluate each bot.
     let mut bot_reports: Vec<BotEvaluationReport> = Vec::new();
     for bot in &bots {
+        let is_ftn_single_season = matches!(
+            bot,
+            BotSpec::Nn { .. } | BotSpec::V3Search { .. } | BotSpec::Expectimax { .. }
+        );
+        let combined_cnt = filtered_decisions
+            .iter()
+            .filter(|d| d.state.season == Season::Combined)
+            .count();
+        let eval_slice: Vec<ReconstructedDecision>;
+        let decisions_for_bot: &[ReconstructedDecision] =
+            if is_ftn_single_season && combined_cnt > 0 {
+                eprintln!(
+                    "  WARN: skipping {combined_cnt} Combined S1+S2 decision(s) for FTN2/FTN3 bot '{}' (use random/mc-ev on Combined until FTN4 weights ship)",
+                    bot.label()
+                );
+                eval_slice = filtered_decisions
+                    .iter()
+                    .filter(|d| d.state.season != Season::Combined)
+                    .cloned()
+                    .collect();
+                &eval_slice
+            } else {
+                &filtered_decisions
+            };
         let rep = evaluate_bot_on_decisions(
             bot,
-            &filtered_decisions,
+            decisions_for_bot,
             &registry,
             top_blindspots,
             base_seed,

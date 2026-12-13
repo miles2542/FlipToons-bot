@@ -2,7 +2,7 @@ use crate::bot::Bot;
 use crate::card::{CardRegistry, Season};
 use crate::rng::{splitmix64, Xoshiro256PlusPlus};
 use crate::state::{
-    Action, GameState, Phase, SubPhase, MARKET_PRICES, MARKET_SLOTS, MAX_PLAYERS,
+    Action, GameConfig, GameState, Phase, StarterMode, SubPhase, MAX_PLAYERS,
     MIN_DECK_SIZE_FOR_MANUAL_DISMISS,
 };
 use crate::grid::NUM_GRID_SLOTS;
@@ -226,13 +226,16 @@ pub fn run_fuzz_suite(
     num_games: u64,
     base_seed: u64,
 ) -> Result<FuzzResult, String> {
-    let configs: [(u8, Season, bool); 6] = [
-        (2, Season::Season2, false),
-        (3, Season::Season2, false),
-        (4, Season::Season2, false),
-        (2, Season::Season1, true),
-        (3, Season::Season1, true),
-        (4, Season::Season1, true),
+    let configs: [(u8, Season, StarterMode, bool); 9] = [
+        (2, Season::Season2, StarterMode::Default, false),
+        (3, Season::Season2, StarterMode::Default, false),
+        (4, Season::Season2, StarterMode::Default, false),
+        (2, Season::Season1, StarterMode::Default, false),
+        (3, Season::Season1, StarterMode::Default, true),
+        (4, Season::Season1, StarterMode::Default, false),
+        (2, Season::Combined, StarterMode::RandomPerPlayer, false),
+        (3, Season::Combined, StarterMode::RandomPerPlayer, true),
+        (4, Season::Combined, StarterMode::Default, false),
     ];
 
     let mut total_steps: u64 = 0;
@@ -242,20 +245,16 @@ pub fn run_fuzz_suite(
     let mut illegal_probes_verified: u64 = 0;
 
     for g in 0..num_games {
-        let (num_players, season, verified_only) = configs[(g as usize) % configs.len()];
+        let (num_players, season, starter_mode, include_pig) = configs[(g as usize) % configs.len()];
         let gseed = splitmix64(base_seed ^ g.wrapping_mul(0x9e3779b97f4a7c15));
         let mseed = splitmix64(gseed ^ 0x1111_2222_3333_4444);
         let fseed = splitmix64(gseed ^ 0x5555_6666_7777_8888);
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(splitmix64(gseed ^ 0x9999_AAAA_BBBB_CCCC));
 
-        let mut state = GameState::new_with_options(
-            registry,
-            season,
-            num_players,
-            mseed,
-            fseed,
-            verified_only,
-        );
+        let mut cfg = GameConfig::new(season, num_players);
+        cfg.starter_mode = starter_mode;
+        cfg.include_pig = include_pig;
+        let mut state = GameState::new_with_config(registry, cfg, mseed, fseed);
         let expected_cards = state.total_card_count();
         let mut game_actions: u32 = 0;
 
@@ -305,7 +304,7 @@ pub fn run_fuzz_suite(
             // Probe representative illegal actions for legal-mask consistency.
             if state.subphase == SubPhase::MarketAction {
                 // Out-of-bounds market slot
-                if state.is_action_legal(registry, Action::HireMarketSlot(MARKET_SLOTS)).is_ok() {
+                if state.is_action_legal(registry, Action::HireMarketSlot(state.market_slot_count())).is_ok() {
                     return Err(format!("Out-of-bounds HireMarketSlot accepted in game {g}"));
                 }
                 illegal_probes_verified += 1;
@@ -327,9 +326,9 @@ pub fn run_fuzz_suite(
 
                 // Check unaffordable hires & undismissible grid cards
                 let p = &state.players[state.active_player as usize];
-                for slot in 0..MARKET_SLOTS {
+                for slot in 0..state.market_slot_count() {
                     if state.market[slot].is_some()
-                        && (p.actions_remaining == 0 || p.spendable_fame < MARKET_PRICES[slot])
+                        && (p.actions_remaining == 0 || p.spendable_fame < state.market_price(slot))
                     {
                         if state.is_action_legal(registry, Action::HireMarketSlot(slot)).is_ok() {
                             return Err(format!(

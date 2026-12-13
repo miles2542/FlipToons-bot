@@ -17,7 +17,7 @@ use crate::rl::{
 use crate::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
 use crate::solver::{evaluate_deck_flip_ev, sanitize_search_state, FlipStats};
 use crate::state::{
-    Action, GameState, Phase, SubPhase, CRITICS_CHOICE_BONUS, FINAL_FLIP_THRESHOLD, MARKET_SLOTS,
+    Action, GameState, Phase, SubPhase, CRITICS_CHOICE_BONUS, FINAL_FLIP_THRESHOLD, MAX_MARKET_SLOTS,
     MAX_PLAYERS,
 };
 
@@ -567,7 +567,7 @@ fn step_reveals_hidden(state: &GameState, action: Action, next: &GameState) -> b
     let is_crow_hire = matches!(action, Action::CrowChoose(Some(_)));
     let is_horse_last = matches!(
         state.subphase,
-        SubPhase::HorseMarketCycle { market_slot, .. } if market_slot + 1 >= MARKET_SLOTS as u8
+        SubPhase::HorseMarketCycle { market_slot, .. } if (market_slot as usize) + 1 >= state.market_slot_count()
     );
     is_crow_hire || is_horse_last
 }
@@ -1245,7 +1245,7 @@ fn build_1d_pmf(
     registry: &CardRegistry,
     deck: &DeckBuf,
     dismissed: &DismissedPile,
-    market: &[Option<CardInstance>; MARKET_SLOTS],
+    market: &[Option<CardInstance>],
     cc_bonus: i16,
     rollouts: u32,
     seed: u64,
@@ -1752,7 +1752,7 @@ pub struct ExpectimaxBot {
     plan_cursor: usize,
     plan_round: u32,
     plan_seat: u8,
-    expected_market: [Option<CardId>; MARKET_SLOTS],
+    expected_market: [Option<CardId>; MAX_MARKET_SLOTS],
 }
 
 impl ExpectimaxBot {
@@ -1765,13 +1765,13 @@ impl ExpectimaxBot {
             plan_cursor: 0,
             plan_round: 0,
             plan_seat: 255,
-            expected_market: [None; MARKET_SLOTS],
+            expected_market: [None; MAX_MARKET_SLOTS],
         }
     }
 
-    fn market_ids(state: &GameState) -> [Option<CardId>; MARKET_SLOTS] {
-        let mut out = [None; MARKET_SLOTS];
-        for i in 0..MARKET_SLOTS {
+    fn market_ids(state: &GameState) -> [Option<CardId>; MAX_MARKET_SLOTS] {
+        let mut out = [None; MAX_MARKET_SLOTS];
+        for i in 0..state.market_slot_count() {
             out[i] = state.market[i].map(|c| c.card);
         }
         out
@@ -1788,7 +1788,7 @@ impl Bot for ExpectimaxBot {
         self.plan_cursor = 0;
         self.plan_round = 0;
         self.plan_seat = 255;
-        self.expected_market = [None; MARKET_SLOTS];
+        self.expected_market = [None; MAX_MARKET_SLOTS];
     }
 
     fn choose_action(
@@ -2149,7 +2149,7 @@ mod tests {
         s_empty.phase = Phase::Market;
         s_empty.subphase = SubPhase::MarketAction;
         s_empty.active_player = 2;
-        s_empty.market = [None; MARKET_SLOTS];
+        s_empty.market = [None; MAX_MARKET_SLOTS];
         s_empty.players[2].spendable_fame = 0;
         let adv = advise_search(&s_empty, &registry, &net, &cfg, 5, None);
         assert_eq!(adv.mode, SearchMode::SingleLegalAction);

@@ -4,7 +4,7 @@ use crate::rng::{splitmix64, Xoshiro256PlusPlus};
 use crate::solver::{
     enumerate_market_turn_candidates, evaluate_deck_flip_ev, solve_final_flip, TurnCandidate,
 };
-use crate::state::{Action, GameState, Phase, MARKET_SLOTS};
+use crate::state::{Action, GameState, Phase, MAX_MARKET_SLOTS};
 
 pub trait Bot {
     fn name(&self) -> &str;
@@ -71,7 +71,7 @@ pub struct McEvBot {
     plan_cursor: usize,
     plan_round: u32,
     plan_seat: u8,
-    expected_market: [Option<CardId>; MARKET_SLOTS],
+    expected_market: [Option<CardId>; MAX_MARKET_SLOTS],
 }
 
 impl Default for McEvBot {
@@ -92,13 +92,13 @@ impl McEvBot {
             plan_cursor: 0,
             plan_round: 0,
             plan_seat: 255,
-            expected_market: [None; MARKET_SLOTS],
+            expected_market: [None; MAX_MARKET_SLOTS],
         }
     }
 
-    fn market_ids(state: &GameState) -> [Option<CardId>; MARKET_SLOTS] {
-        let mut out = [None; MARKET_SLOTS];
-        for i in 0..MARKET_SLOTS {
+    fn market_ids(state: &GameState) -> [Option<CardId>; MAX_MARKET_SLOTS] {
+        let mut out = [None; MAX_MARKET_SLOTS];
+        for i in 0..state.market_slot_count() {
             out[i] = state.market[i].map(|c| c.card);
         }
         out
@@ -206,7 +206,7 @@ impl Bot for McEvBot {
         self.plan_cursor = 0;
         self.plan_round = 0;
         self.plan_seat = 255;
-        self.expected_market = [None; MARKET_SLOTS];
+        self.expected_market = [None; MAX_MARKET_SLOTS];
     }
 
     fn choose_action(
@@ -332,7 +332,7 @@ pub struct NnBot {
     plan_cursor: usize,
     plan_round: u32,
     plan_seat: u8,
-    expected_market: [Option<CardId>; MARKET_SLOTS],
+    expected_market: [Option<CardId>; MAX_MARKET_SLOTS],
 }
 
 impl NnBot {
@@ -345,7 +345,7 @@ impl NnBot {
             plan_cursor: 0,
             plan_round: 0,
             plan_seat: 255,
-            expected_market: [None; MARKET_SLOTS],
+            expected_market: [None; MAX_MARKET_SLOTS],
         }
     }
 
@@ -439,7 +439,7 @@ impl Bot for NnBot {
         self.plan_cursor = 0;
         self.plan_round = 0;
         self.plan_seat = 255;
-        self.expected_market = [None; MARKET_SLOTS];
+        self.expected_market = [None; MAX_MARKET_SLOTS];
     }
 
     fn choose_action(

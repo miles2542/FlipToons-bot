@@ -7,7 +7,7 @@ use fliptoons_core::grid::{bga_slot_to_idx, idx_to_bga_slot, GridCard};
 use fliptoons_core::nn::PolicyValueNet;
 use fliptoons_core::search::{advise_instant as core_advise_instant, advise_search as core_advise_search, SearchAdvice, SearchConfig, SearchMode};
 use fliptoons_core::search_v3::{SearchSessionV3, SearchV3Config};
-use fliptoons_core::state::{Action, GameState, Phase, SubPhase, MARKET_PRICES, MARKET_SLOTS, MAX_PLAYERS};
+use fliptoons_core::state::{Action, GameState, Phase, SubPhase, MAX_MARKET_SLOTS, MAX_PLAYERS};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
@@ -257,7 +257,7 @@ fn build_game_state(input: &AdvisorStateInput, registry: &CardRegistry) -> Resul
     state.first_player = input.first_player % (n as u8);
     state.critics_choice = input.critics_choice.filter(|&c| (c as usize) < n);
     state.final_flip_triggered = input.final_flip_triggered;
-    state.market = [None; MARKET_SLOTS];
+    state.market = [None; MAX_MARKET_SLOTS];
     state.toon_deck.clear();
 
     let mut next_synth_id: u16 = 10_000;
@@ -271,7 +271,7 @@ fn build_game_state(input: &AdvisorStateInput, registry: &CardRegistry) -> Resul
         }
     };
 
-    for (slot, maybe_card) in input.market.iter().take(MARKET_SLOTS).enumerate() {
+    for (slot, maybe_card) in input.market.iter().take(state.market_slot_count()).enumerate() {
         if let Some(cref) = maybe_card {
             let cid = CardId::from_type_arg(cref.type_arg)
                 .ok_or_else(|| format!("unknown market card type_arg {}", cref.type_arg))?;
@@ -342,7 +342,7 @@ fn build_game_state(input: &AdvisorStateInput, registry: &CardRegistry) -> Resul
             state.horse_discard_mask = input.horse_discard_mask.unwrap_or(0);
             SubPhase::HorseMarketCycle {
                 seat: ap,
-                market_slot: input.horse_slot.unwrap_or(0).min((MARKET_SLOTS - 1) as u8),
+                market_slot: input.horse_slot.unwrap_or(0).min((state.market_slot_count() - 1) as u8),
             }
         }
         "pig_placement" | "pigplacement" => {
@@ -377,7 +377,7 @@ fn format_action(state: &GameState, registry: &CardRegistry, action: Action) -> 
             let card = state.market[slot].map(|c| c.card);
             let name = card.map(|c| registry.get(c).name.to_string());
             let ta = card.map(|c| registry.get(c).type_arg);
-            let price = MARKET_PRICES[slot];
+            let price = state.market_price(slot);
             let label = format!(
                 "Hire {} (slot {}, {} Fame)",
                 name.as_deref().unwrap_or("Card"),

@@ -11,7 +11,7 @@ use fliptoons_core::grid::is_lower_row;
 use fliptoons_core::nn::PolicyValueNet;
 use fliptoons_core::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
 use fliptoons_core::search::is_final_market_turn;
-use fliptoons_core::state::{Action, GameState, Phase, MARKET_PRICES};
+use fliptoons_core::state::{Action, GameState, Phase};
 
 use crate::{
     has_flag, mean_and_ci95, parse_flag, parse_search_preset, parse_season,
@@ -162,7 +162,7 @@ pub(crate) fn actions_canonically_equal(
             let (Some(c1), Some(c2)) = (state.market[s1], state.market[s2]) else {
                 return false;
             };
-            c1.card == c2.card && MARKET_PRICES[s1] == MARKET_PRICES[s2]
+            c1.card == c2.card && state.market_price(s1) == state.market_price(s2)
         }
         (Action::CrowChoose(Some(s1)), Action::CrowChoose(Some(s2))) => {
             let (Some(c1), Some(c2)) = (state.market[s1], state.market[s2]) else {

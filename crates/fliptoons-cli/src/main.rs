@@ -30,7 +30,7 @@ use fliptoons_core::solver::{
     enumerate_market_turn_candidates, evaluate_final_flip_candidates,
     DEFAULT_FINAL_FLIP_ROLLOUTS,
 };
-use fliptoons_core::state::{Action, GameState, Phase, SubPhase, MARKET_SLOTS};
+use fliptoons_core::state::{Action, GameState, Phase, SubPhase, MAX_MARKET_SLOTS};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -211,7 +211,7 @@ pub(crate) fn parse_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> 
 
 pub(crate) fn parse_season(s: &str) -> (Season, bool) {
     match s.to_ascii_lowercase().as_str() {
-        "s1" | "season1" => (Season::Season1, true),
+        "s1" | "season1" => (Season::Season1, false),
         "combined" | "all" => (Season::Combined, false),
         _ => (Season::Season2, false),
     }
@@ -550,7 +550,7 @@ struct TelemetryExpectimaxBot {
     plan_cursor: usize,
     plan_round: u32,
     plan_seat: u8,
-    expected_market: [Option<CardId>; MARKET_SLOTS],
+    expected_market: [Option<CardId>; MAX_MARKET_SLOTS],
 }
 
 impl TelemetryExpectimaxBot {
@@ -569,13 +569,13 @@ impl TelemetryExpectimaxBot {
             plan_cursor: 0,
             plan_round: 0,
             plan_seat: 255,
-            expected_market: [None; MARKET_SLOTS],
+            expected_market: [None; MAX_MARKET_SLOTS],
         }
     }
 
-    fn market_ids(state: &GameState) -> [Option<CardId>; MARKET_SLOTS] {
-        let mut out = [None; MARKET_SLOTS];
-        for i in 0..MARKET_SLOTS {
+    fn market_ids(state: &GameState) -> [Option<CardId>; MAX_MARKET_SLOTS] {
+        let mut out = [None; MAX_MARKET_SLOTS];
+        for i in 0..state.market_slot_count() {
             out[i] = state.market[i].map(|c| c.card);
         }
         out
@@ -592,7 +592,7 @@ impl Bot for TelemetryExpectimaxBot {
         self.plan_cursor = 0;
         self.plan_round = 0;
         self.plan_seat = 255;
-        self.expected_market = [None; MARKET_SLOTS];
+        self.expected_market = [None; MAX_MARKET_SLOTS];
     }
 
     fn choose_action(
@@ -702,7 +702,7 @@ pub(crate) struct TelemetryV3Bot {
     plan_round: u32,
     plan_seat: u8,
     plan_phase: Option<Phase>,
-    expected_market: [Option<CardId>; MARKET_SLOTS],
+    expected_market: [Option<CardId>; MAX_MARKET_SLOTS],
 }
 
 impl TelemetryV3Bot {
@@ -722,13 +722,13 @@ impl TelemetryV3Bot {
             plan_round: 0,
             plan_seat: 255,
             plan_phase: None,
-            expected_market: [None; MARKET_SLOTS],
+            expected_market: [None; MAX_MARKET_SLOTS],
         }
     }
 
-    fn market_ids(state: &GameState) -> [Option<CardId>; MARKET_SLOTS] {
-        let mut out = [None; MARKET_SLOTS];
-        for i in 0..MARKET_SLOTS {
+    fn market_ids(state: &GameState) -> [Option<CardId>; MAX_MARKET_SLOTS] {
+        let mut out = [None; MAX_MARKET_SLOTS];
+        for i in 0..state.market_slot_count() {
             out[i] = state.market[i].map(|c| c.card);
         }
         out
@@ -740,7 +740,7 @@ impl TelemetryV3Bot {
         self.plan_round = 0;
         self.plan_seat = 255;
         self.plan_phase = None;
-        self.expected_market = [None; MARKET_SLOTS];
+        self.expected_market = [None; MAX_MARKET_SLOTS];
     }
 }
 
@@ -2403,7 +2403,7 @@ mod tests {
         );
         horse_state.subphase = SubPhase::HorseMarketCycle {
             seat: horse_state.active_player,
-            market_slot: (MARKET_SLOTS - 1) as u8,
+            market_slot: (MAX_MARKET_SLOTS - 1) as u8,
         };
         assert!(
             probe_non_revealing_same_turn(&horse_state, Action::HorseDiscardSlot(false), &registry)

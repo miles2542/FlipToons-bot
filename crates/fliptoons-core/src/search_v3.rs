@@ -290,7 +290,7 @@ pub fn run_flip_phase_priority_key(
 ) {
     let n = state.num_players as usize;
     let round = state.round;
-    state.pending_after_flip_crows = [0; MAX_PLAYERS];
+    state.clear_pending_after_flip();
     state.pending_skunk_seat = None;
 
     for offset in 0..n {
@@ -307,9 +307,9 @@ pub fn run_flip_phase_priority_key(
             &mut state.players[seat].dismissed,
             Some(&mut state.toon_deck),
         );
-        for i in 0..outcome.deferred_dismiss_count as usize {
-            if outcome.deferred_dismiss_cards[i] == CardId::CROW {
-                state.pending_after_flip_crows[seat] += 1;
+        for i in 0..outcome.deferred_after_flip_count as usize {
+            if let Some(item) = outcome.deferred_after_flip[i] {
+                state.push_pending_after_flip(seat, item);
             }
         }
         state.players[seat].total_actions = 2 + outcome.bonus_actions_from_snake_peacock;
@@ -317,7 +317,7 @@ pub fn run_flip_phase_priority_key(
     }
 
     if state.is_final_flip {
-        state.pending_after_flip_crows = [0; MAX_PLAYERS];
+        state.clear_pending_after_flip();
     }
     state.phase = Phase::CheckFame;
     state.subphase = SubPhase::None;
@@ -425,7 +425,7 @@ fn eval_single_deck_flip_fame(
     registry: &CardRegistry,
     deck: &DeckBuf,
     base_dismissed: &crate::deck::DismissedPile,
-    market: &[Option<crate::deck::CardInstance>; crate::state::MARKET_SLOTS],
+    market: &[Option<crate::deck::CardInstance>],
     has_cc: bool,
 ) -> i16 {
     let mut d = *deck;
@@ -449,7 +449,7 @@ fn compute_exact_seat_pmf(
     registry: &CardRegistry,
     deck: &DeckBuf,
     base_dismissed: &crate::deck::DismissedPile,
-    market: &[Option<crate::deck::CardInstance>; crate::state::MARKET_SLOTS],
+    market: &[Option<crate::deck::CardInstance>],
     has_cc: bool,
 ) -> SeatPmf {
     let n = deck.len();
@@ -483,7 +483,7 @@ fn compute_mc_seat_pmf(
     registry: &CardRegistry,
     deck: &DeckBuf,
     base_dismissed: &crate::deck::DismissedPile,
-    market: &[Option<crate::deck::CardInstance>; crate::state::MARKET_SLOTS],
+    market: &[Option<crate::deck::CardInstance>],
     has_cc: bool,
     start_sample: u32,
     num_samples: u32,
@@ -545,7 +545,7 @@ pub(crate) fn evaluate_final_state_win_probs(
                     registry,
                     &deck,
                     &state.players[s].dismissed,
-                    &state.market,
+                    state.active_market(),
                     has_cc,
                 )
             } else {
@@ -554,7 +554,7 @@ pub(crate) fn evaluate_final_state_win_probs(
                     registry,
                     &deck,
                     &state.players[s].dismissed,
-                    &state.market,
+                    state.active_market(),
                     has_cc,
                     0,
                     mc_flips,

@@ -7,7 +7,7 @@ use fliptoons_core::deck::CardInstance;
 use fliptoons_core::flip::{score_player_grid, ScoreContext};
 use fliptoons_core::grid::{bga_slot_to_idx, GridCard, PlayerGrid};
 use fliptoons_core::state::{
-    Action, GameState, Phase, SubPhase, CRITICS_CHOICE_BONUS, MARKET_SLOTS, MAX_PLAYERS,
+    Action, GameState, PendingAfterFlip, Phase, SubPhase, CRITICS_CHOICE_BONUS, MAX_MARKET_SLOTS, MAX_PLAYERS,
 };
 use serde_json::Value;
 
@@ -149,7 +149,7 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
     }
 
     let mut state = GameState::new(&registry, season, num_players, 1, 2);
-    state.market = [None; MARKET_SLOTS];
+    state.market = [None; MAX_MARKET_SLOTS];
     for p in 0..num_players as usize {
         state.players[p].grid.clear();
         state.players[p].deck.clear();
@@ -164,7 +164,7 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
         for c in display {
             if let Some((inst_id, cid)) = resolve_card_id(c, &mut id_cache) {
                 let slot = c.get("locationArg").and_then(val_usize).unwrap_or(0);
-                if slot < MARKET_SLOTS {
+                if slot < state.market_slot_count() {
                     state.market[slot] = Some(CardInstance::new(cid, inst_id));
                 }
             }
@@ -293,7 +293,7 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                         final_flip_triggered_this_round = false;
                         final_flip_activated_seen = false;
                         market_turn_seat = None;
-                        state.pending_after_flip_crows = [0; MAX_PLAYERS];
+                        state.clear_pending_after_flip();
                         if state.final_flip_triggered {
                             state.is_final_flip = true;
                         }
@@ -667,9 +667,7 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                                             ..
                                                         } = state.subphase
                                                         {
-                                                            state.pending_after_flip_crows[seat] =
-                                                                state.pending_after_flip_crows[seat]
-                                                                    .saturating_sub(1);
+                                                            let _ = state.pop_pending_after_flip(seat);
                                                             state.phase = Phase::Market;
                                                             state.subphase = SubPhase::MarketAction;
                                                         } else {
@@ -757,7 +755,7 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                             .dismissed
                                             .push(CardInstance::new(cid, inst_id));
                                         if cid == CardId::CROW && !state.is_final_flip {
-                                            state.pending_after_flip_crows[seat] += 1;
+                                            state.push_pending_after_flip(seat, PendingAfterFlip::CrowHire);
                                         }
                                     } else if source == "PANTHER" {
                                         report.legal_actions_total += 1;
@@ -838,7 +836,7 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                             for c in cards {
                                 if let Some((inst_id, cid)) = resolve_card_id(c, &mut id_cache) {
                                     let slot = c.get("locationArg").and_then(val_usize).unwrap_or(0);
-                                    if slot < MARKET_SLOTS {
+                                    if slot < state.market_slot_count() {
                                         state.market[slot] = Some(CardInstance::new(cid, inst_id));
                                     }
                                 }
@@ -852,22 +850,23 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                         {
                             // Sort our market using engine logic and verify rank order matches BGA!
                             state.sort_existing_market(&registry);
-                            let mut bga_slots: [Option<(u16, CardId)>; MARKET_SLOTS] =
-                                [None; MARKET_SLOTS];
+                            let mut bga_slots: [Option<(u16, CardId)>; MAX_MARKET_SLOTS] =
+                                [None; MAX_MARKET_SLOTS];
                             for c in cards {
                                 if let Some((inst_id, cid)) = resolve_card_id(c, &mut id_cache) {
                                     let slot = c.get("locationArg").and_then(val_usize).unwrap_or(0);
-                                    if slot < MARKET_SLOTS {
+                                    if slot < state.market_slot_count() {
                                         bga_slots[slot] = Some((inst_id, cid));
                                     }
                                 }
                             }
+                            let m = state.market_slot_count();
                             let our_ranks: Vec<Option<u8>> = state
-                                .market
+                                .market[..m]
                                 .iter()
                                 .map(|m| m.map(|c| registry.get(c.card).rank))
                                 .collect();
-                            let bga_ranks: Vec<Option<u8>> = bga_slots
+                            let bga_ranks: Vec<Option<u8>> = bga_slots[..m]
                                 .iter()
                                 .map(|m| m.map(|(_, cid)| registry.get(cid).rank))
                                 .collect();
@@ -880,7 +879,7 @@ pub fn replay_fixture(path: &Path) -> Result<ParityReport, String> {
                                 ));
                             }
                             // Sync exact instance IDs for duplicate-rank tie slots so subsequent hires match by ID.
-                            for s in 0..MARKET_SLOTS {
+                            for s in 0..state.market_slot_count() {
                                 state.market[s] =
                                     bga_slots[s].map(|(id, cid)| CardInstance::new(cid, id));
                             }

@@ -334,7 +334,7 @@ impl RlState {
         let is_crow_hire = matches!(engine_action, Action::CrowChoose(Some(_)));
         let is_horse_last = matches!(
             self.game.subphase,
-            SubPhase::HorseMarketCycle { market_slot, .. } if market_slot + 1 >= MARKET_SLOTS as u8
+            SubPhase::HorseMarketCycle { market_slot, .. } if (market_slot as usize) + 1 >= self.game.market_slot_count()
         );
         let is_pass_turn = matches!(engine_action, Action::PassMarketTurn);
 
@@ -606,6 +606,11 @@ pub fn fill_action_mask_with_raccoon(
     raccoon_selected_pile: Option<u8>,
     mask: &mut [bool; NUM_ACTIONS],
 ) {
+    debug_assert_ne!(
+        state.season,
+        Season::Combined,
+        "FTN2/FTN3 30-card 5-slot RL encoder does not support Season::Combined; use FTN4"
+    );
     mask.fill(false);
     if matches!(state.phase, Phase::FinalFlip | Phase::GameOver) {
         return;
@@ -923,6 +928,11 @@ pub fn encode_observation_from_seat(
     x_global: &mut [f32; F_GLOBAL],
     seat_mask: &mut [bool; MAX_PLAYERS],
 ) {
+    debug_assert_ne!(
+        state.season,
+        Season::Combined,
+        "FTN2/FTN3 30-card 5-slot RL encoder does not support Season::Combined; use FTN4"
+    );
     let n = state.num_players as usize;
     let active = perspective_seat % n;
     let first = state.first_player as usize;

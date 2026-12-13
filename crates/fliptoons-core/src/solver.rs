@@ -6,7 +6,7 @@ use crate::flip::{execute_player_flip, score_player_grid, ScoreContext};
 use crate::grid::PlayerGrid;
 use crate::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
 use crate::state::{
-    Action, GameState, Phase, SubPhase, CRITICS_CHOICE_BONUS, FINAL_FLIP_THRESHOLD, MARKET_SLOTS,
+    Action, GameState, Phase, SubPhase, CRITICS_CHOICE_BONUS, FINAL_FLIP_THRESHOLD, MAX_MARKET_SLOTS,
     MAX_PLAYERS,
 };
 
@@ -26,7 +26,7 @@ pub struct TurnCandidate {
     pub post_turn_state: GameState,
     pub final_decks: [DeckBuf; MAX_PLAYERS],
     pub final_dismissed: [DismissedPile; MAX_PLAYERS],
-    pub final_market: [Option<CardInstance>; MARKET_SLOTS],
+    pub final_market: [Option<CardInstance>; MAX_MARKET_SLOTS],
     pub final_toon_deck: ToonDeck,
 }
 
@@ -53,7 +53,7 @@ pub fn evaluate_deck_flip_ev(
     registry: &CardRegistry,
     deck: &DeckBuf,
     dismissed: &DismissedPile,
-    market: &[Option<CardInstance>; MARKET_SLOTS],
+    market: &[Option<CardInstance>],
     toon_deck: Option<&ToonDeck>,
     rollouts: u32,
     seed: u64,
@@ -216,7 +216,7 @@ fn leaf_state_hash(
     num_players: usize,
     decks: &[DeckBuf; MAX_PLAYERS],
     dismissed: &[DismissedPile; MAX_PLAYERS],
-    market: &[Option<CardInstance>; MARKET_SLOTS],
+    market: &[Option<CardInstance>],
 ) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for seat in 0..num_players {
@@ -259,7 +259,7 @@ fn build_post_cleanup_snapshot(
 ) -> (
     [DeckBuf; MAX_PLAYERS],
     [DismissedPile; MAX_PLAYERS],
-    [Option<CardInstance>; MARKET_SLOTS],
+    [Option<CardInstance>; MAX_MARKET_SLOTS],
     ToonDeck,
 ) {
     let mut snap = *state_after_turn;
@@ -314,7 +314,7 @@ pub fn enumerate_market_turn_candidates(
     let mut total_explored: usize = 0;
 
     // Handle standalone non-MarketAction subphases (e.g., AfterFlip::CrowHire or SkunkDismiss).
-    if state.phase == Phase::AfterFlip || matches!(state.subphase, SubPhase::SkunkDismiss { .. }) {
+    if state.phase == Phase::AfterFlip || state.phase == Phase::AfterMarket || matches!(state.subphase, SubPhase::SkunkDismiss { .. } | SubPhase::AlligatorDismiss { .. }) {
         let actions = state.legal_actions(registry, false);
         for action in actions {
             total_explored += 1;
@@ -453,7 +453,7 @@ fn roll_single_player(
     registry: &CardRegistry,
     deck: &DeckBuf,
     dismissed: &DismissedPile,
-    market: &[Option<CardInstance>; MARKET_SLOTS],
+    market: &[Option<CardInstance>],
     rng: &mut Xoshiro256PlusPlus,
     cc_bonus: i16,
 ) -> i16 {
@@ -484,7 +484,7 @@ fn resolve_independent_tiebreaker(
     hero_dismissed: &DismissedPile,
     opp_decks: &[DeckBuf; MAX_PLAYERS],
     opp_dismissed: &[DismissedPile; MAX_PLAYERS],
-    market: &[Option<CardInstance>; MARKET_SLOTS],
+    market: &[Option<CardInstance>],
     critics_choice: Option<u8>,
     num_players: usize,
     mut tied_opp_mask: u8,
