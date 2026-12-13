@@ -8,12 +8,11 @@ use crate::rng::splitmix64;
 use crate::search::is_final_market_turn;
 use crate::search_v3::{
     advance_until_decision_or_flip, evaluate_final_state_win_probs, is_special_subphase,
-    legal_softmax, rotate_v_vec_to_absolute, run_flip_phase_priority_key, MAX_NN_BATCH,
+    legal_softmax, rotate_v_vec_to_absolute, MAX_NN_BATCH,
 };
 use crate::state::{Phase, MAX_PLAYERS};
 
 const NO_CHILD: u32 = u32::MAX;
-const MAX_FLIP_PW_CHILDREN: usize = 16;
 const PUCT_FINAL_LEAF_MC_FLIPS: u32 = 128;
 const MAX_SELECT_DEPTH: usize = 128;
 
@@ -32,7 +31,7 @@ pub(crate) enum MctsNodeKind {
         edges_len: u16,
     },
     FlipChance {
-        flip_children: Vec<u32>,
+        cached_v: Option<[f64; MAX_PLAYERS]>,
     },
     Terminal {
         cached_v: Option<[f64; MAX_PLAYERS]>,
@@ -189,7 +188,69 @@ impl MctsTree {
     pub(crate) fn root_q_hero(&self, hero: usize) -> f64 {
         let root = &self.nodes[0];
         if root.visits == 0 {
-            0.0
+            return 0.0;
+        }
+        let (edges_start, edges_len) = match root.kind {
+            MctsNodeKind::Decision {
+                expanded: true,
+                edges_start,
+                edges_len,
+            } if edges_len > 0 => (edges_start as usize, edges_len as usize),
+            _ => return root.w_vec[hero] / (root.visits as f64),
+        };
+
+        let mut max_visits = 0u32;
+        for ei in edges_start..(edges_start + edges_len) {
+            let child = self.edges[ei].child;
+            if child != NO_CHILD {
+                let v = self.nodes[child as usize].visits;
+                if v > max_visits {
+                    max_visits = v;
+                }
+            }
+        }
+        if max_visits == 0 {
+            return root.w_vec[hero] / (root.visits as f64);
+        }
+
+        if max_visits == 1 {
+            let p = root.state.game.active_player as usize;
+            let mut best_q_p = f64::NEG_INFINITY;
+            let mut best_q_hero = root.w_vec[hero] / (root.visits as f64);
+            for ei in edges_start..(edges_start + edges_len) {
+                let child = self.edges[ei].child;
+                if child != NO_CHILD {
+                    let cn = &self.nodes[child as usize];
+                    if cn.visits > 0 {
+                        let q_p = cn.w_vec[p] / (cn.visits as f64);
+                        if q_p > best_q_p {
+                            best_q_p = q_p;
+                            best_q_hero = cn.w_vec[hero] / (cn.visits as f64);
+                        }
+                    }
+                }
+            }
+            return best_q_hero;
+        }
+
+        // Concentrate on top-visited root children (>= 2/3 of max_visits) with quadratic
+        // visit weights so suboptimal exploratory root edges do not bias root_q_hero.
+        let mut w_sum = 0.0f64;
+        let mut q_sum = 0.0f64;
+        for ei in edges_start..(edges_start + edges_len) {
+            let child = self.edges[ei].child;
+            if child != NO_CHILD {
+                let cn = &self.nodes[child as usize];
+                if cn.visits > 0 && cn.visits.saturating_mul(3) >= max_visits.saturating_mul(2) {
+                    let vf = cn.visits as f64;
+                    let weight = vf * vf;
+                    w_sum += weight;
+                    q_sum += weight * (cn.w_vec[hero] / vf);
+                }
+            }
+        }
+        if w_sum > 0.0 {
+            q_sum / w_sum
         } else {
             root.w_vec[hero] / (root.visits as f64)
         }
@@ -281,9 +342,7 @@ impl MctsTree {
         let kind = if matches!(rl.game.phase, Phase::FinalFlip | Phase::GameOver) {
             MctsNodeKind::Terminal { cached_v: None }
         } else if rl.game.phase == Phase::Flip {
-            MctsNodeKind::FlipChance {
-                flip_children: Vec::new(),
-            }
+            MctsNodeKind::FlipChance { cached_v: None }
         } else if stopped {
             // Defensive fallback if 0 legal actions were reported in a non-terminal phase.
             MctsNodeKind::Terminal { cached_v: None }
@@ -407,7 +466,13 @@ impl PuctEnsemble {
                             }
                             0u8
                         }
-                        MctsNodeKind::FlipChance { .. } => 1u8,
+                        MctsNodeKind::FlipChance { cached_v } => {
+                            if let Some(v) = *cached_v {
+                                self.trees[ti].backup(&path, &v);
+                                break;
+                            }
+                            1u8
+                        }
                         MctsNodeKind::Decision { expanded, .. } => {
                             if *expanded {
                                 3u8
@@ -441,69 +506,13 @@ impl PuctEnsemble {
                             break;
                         }
                         1 => {
-                            // Depth >= 2 Phase::Flip chance node:
-                            // - 1st visit (visits == 0): evaluate V_after_vec (1 NN eval) and stop.
-                            // - N >= 2: Progressive Widening k = floor(N^0.5) with independent CRN Flip children.
-                            let visits = self.trees[ti].nodes[node_idx as usize].visits;
-                            if visits == 0 {
-                                pending_flip.push(PendingLeaf {
-                                    tree_idx: ti,
-                                    node_idx,
-                                    path,
-                                });
-                                break;
-                            }
-                            let target_k = (((visits + 1) as f64).sqrt().floor() as usize)
-                                .clamp(1, MAX_FLIP_PW_CHILDREN);
-                            let cur_k = match &self.trees[ti].nodes[node_idx as usize].kind {
-                                MctsNodeKind::FlipChance { flip_children } => flip_children.len(),
-                                _ => 0,
-                            };
-                            let next_child = if cur_k < target_k {
-                                let depth = self.trees[ti].nodes[node_idx as usize].depth;
-                                let world_idx = self.trees[ti].world_idx;
-                                let mut st = self.trees[ti].nodes[node_idx as usize].state.game;
-                                let flip_seed = splitmix64(
-                                    self.base_seed
-                                        ^ 0xF119_C000
-                                        ^ ((depth as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)),
-                                );
-                                let crn_idx = world_idx.wrapping_mul(1024).wrapping_add(cur_k as u32);
-                                run_flip_phase_priority_key(&mut st, registry, flip_seed, crn_idx);
-                                st.resolve_check_fame(registry);
-                                let mut rl = RlState::new(st);
-                                let stopped = advance_until_decision_or_flip(&mut rl, registry);
-                                let child_idx = self.trees[ti].push_child_from_state(
-                                    rl,
-                                    depth.saturating_add(1),
-                                    stopped,
-                                );
-                                if let MctsNodeKind::FlipChance {
-                                    ref mut flip_children,
-                                } = self.trees[ti].nodes[node_idx as usize].kind
-                                {
-                                    flip_children.push(child_idx);
-                                }
-                                child_idx
-                            } else {
-                                // Select least-visited existing Flip child (deterministic tie-break).
-                                let children_slice = match &self.trees[ti].nodes[node_idx as usize].kind {
-                                    MctsNodeKind::FlipChance { flip_children } => flip_children.as_slice(),
-                                    _ => &[],
-                                };
-                                let mut best_c = children_slice[0];
-                                let mut min_v = self.trees[ti].nodes[best_c as usize].visits;
-                                for &c in children_slice.iter().skip(1) {
-                                    let v = self.trees[ti].nodes[c as usize].visits;
-                                    if v < min_v {
-                                        min_v = v;
-                                        best_c = c;
-                                    }
-                                }
-                                best_c
-                            };
-                            path.push(next_child);
-                            node_idx = next_child;
+                            // Stop PUCT at Round r+1 FlipChance V_after leaf (no un-CV'd Round r+2 widening).
+                            pending_flip.push(PendingLeaf {
+                                tree_idx: ti,
+                                node_idx,
+                                path,
+                            });
+                            break;
                         }
                         2 => {
                             // Unexpanded Decision leaf: queue for batched NN forward_batch.
@@ -646,6 +655,9 @@ impl PuctEnsemble {
                         // encode_afterstate_observation uses canonical seat order (perspective 0).
                         v_after[s] = out_v_after[bi * MAX_PLAYERS + s] as f64;
                     }
+                    tree.nodes[leaf.node_idx as usize].kind = MctsNodeKind::FlipChance {
+                        cached_v: Some(v_after),
+                    };
                     tree.backup(&leaf.path, &v_after);
                 }
             }
@@ -742,11 +754,10 @@ mod tests {
     }
 
     #[test]
-    fn flip_chance_progressive_widening_opens_independent_children() {
+    fn flip_chance_leaf_caches_v_after_without_widening() {
         let reg = CardRegistry::new();
         let net = make_dummy_net();
         let mut st = advance_to_market(&reg, 2, 202);
-        // Set up a Phase::Flip state as a depth-1 FlipChance node under root.
         st.phase = Phase::Flip;
         let rl_flip = RlState::new(st);
 
@@ -756,9 +767,7 @@ mod tests {
             visits: 0,
             w_vec: [0.0; MAX_PLAYERS],
             v_prior: [0.0; MAX_PLAYERS],
-            kind: MctsNodeKind::FlipChance {
-                flip_children: Vec::new(),
-            },
+            kind: MctsNodeKind::FlipChance { cached_v: None },
         };
         let tree = MctsTree {
             cand_idx: 0,
@@ -773,35 +782,72 @@ mod tests {
         ens.push_tree(tree);
 
         let mut evals = 0u32;
-        // Sim 1: first visit evaluates V_after (1 eval) and opens 0 flip children.
+        // Sim 1 evaluates V_after once and caches it.
         ens.run_lockstep_sims(1, &reg, &net, &mut evals);
         assert_eq!(evals, 1);
+        assert_eq!(ens.trees()[0].nodes.len(), 1);
         assert_eq!(ens.trees()[0].nodes[0].visits, 1);
-        match &ens.trees()[0].nodes[0].kind {
-            MctsNodeKind::FlipChance { flip_children } => assert_eq!(flip_children.len(), 0),
-            _ => panic!("expected FlipChance"),
-        }
+        let cached = match ens.trees()[0].nodes[0].kind {
+            MctsNodeKind::FlipChance { cached_v: Some(v) } => v,
+            _ => panic!("expected cached FlipChance V_after"),
+        };
 
-        // Sim 2 (N=2): floor(sqrt(2)) = 1 -> opens 1st Flip child.
-        ens.run_lockstep_sims(1, &reg, &net, &mut evals);
-        match &ens.trees()[0].nodes[0].kind {
-            MctsNodeKind::FlipChance { flip_children } => assert_eq!(flip_children.len(), 1),
-            _ => panic!("expected FlipChance"),
+        // Subsequent sims reuse cached V_after with 0 additional NN evals and 0 spawned children.
+        ens.run_lockstep_sims(8, &reg, &net, &mut evals);
+        assert_eq!(evals, 1, "re-visiting FlipChance leaf must not trigger extra NN evals");
+        assert_eq!(ens.trees()[0].nodes.len(), 1, "FlipChance must not widen into Round r+2 children");
+        assert_eq!(ens.trees()[0].nodes[0].visits, 9);
+        for s in 0..2 {
+            let q = ens.trees()[0].nodes[0].w_vec[s] / 9.0;
+            assert!((q - cached[s]).abs() < 1e-12);
         }
+    }
 
-        // Sims 3..=4 (N=4): floor(sqrt(4)) = 2 -> opens 2nd Flip child.
-        ens.run_lockstep_sims(2, &reg, &net, &mut evals);
-        match &ens.trees()[0].nodes[0].kind {
-            MctsNodeKind::FlipChance { flip_children } => assert_eq!(flip_children.len(), 2),
-            _ => panic!("expected FlipChance"),
-        }
+    #[test]
+    fn root_q_hero_excludes_exploratory_suboptimal_edges() {
+        let reg = CardRegistry::new();
+        let mut st = advance_to_market(&reg, 2, 404);
+        st.active_player = 0; // Hero acts first at Round r+1 root.
+        let rl = RlState::new(st);
 
-        // Sims 5..=9 (N=9): floor(sqrt(9)) = 3 -> opens 3rd Flip child.
-        ens.run_lockstep_sims(5, &reg, &net, &mut evals);
-        match &ens.trees()[0].nodes[0].kind {
-            MctsNodeKind::FlipChance { flip_children } => assert_eq!(flip_children.len(), 3),
-            _ => panic!("expected FlipChance"),
-        }
+        let v_dec = [0.50, 0.50, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let top = vec![(0usize, 0.5f32), (1usize, 0.3f32), (2usize, 0.2f32)];
+        let mut tree = MctsTree::new_decision_root(0, 0, 2, rl.clone(), v_dec, &top);
+        // Before any child visits, root_q_hero equals v_dec[hero].
+        assert!((tree.root_q_hero(0) - 0.50).abs() < 1e-12);
+
+        // Edge 0 (best for hero): 30 visits, Q_hero = 0.60
+        // Edge 1 (exploratory): 6 visits, Q_hero = 0.35
+        // Edge 2 (exploratory): 3 visits, Q_hero = 0.20
+        let mk_child = |visits: u32, q0: f64| MctsNode {
+            state: rl.clone(),
+            depth: 1,
+            visits,
+            w_vec: [q0 * visits as f64, (1.0 - q0) * visits as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            v_prior: [q0, 1.0 - q0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            kind: MctsNodeKind::Decision {
+                expanded: false,
+                edges_start: 0,
+                edges_len: 0,
+            },
+        };
+        tree.nodes.push(mk_child(30, 0.60));
+        tree.nodes.push(mk_child(6, 0.35));
+        tree.nodes.push(mk_child(3, 0.20));
+        tree.edges[0].child = 1;
+        tree.edges[1].child = 2;
+        tree.edges[2].child = 3;
+        tree.nodes[0].visits = 40;
+        tree.nodes[0].w_vec[0] = 0.50 + 30.0 * 0.60 + 6.0 * 0.35 + 3.0 * 0.20; // raw mean = 0.530
+
+        // Exploratory edges (6, 3 < 20) are excluded; root_q_hero must stay at 0.60, not 0.53.
+        assert!((tree.root_q_hero(0) - 0.60).abs() < 1e-12);
+
+        // Near-tied top-2 children (30 visits @ 0.60, 24 visits @ 0.56) blend smoothly by n^2
+        // while still excluding low-visit exploratory edge 2 (3 visits @ 0.20).
+        tree.nodes[2] = mk_child(24, 0.56);
+        let expected = (900.0 * 0.60 + 576.0 * 0.56) / (900.0 + 576.0);
+        assert!((tree.root_q_hero(0) - expected).abs() < 1e-12);
     }
 
     #[test]

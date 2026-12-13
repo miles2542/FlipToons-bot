@@ -2438,6 +2438,54 @@ mod tests {
     }
 
     #[test]
+    fn v3_turn_plan_cache_replays_searched_second_and_researches_nontrivial_third() {
+        let registry = CardRegistry::default();
+        let net = Arc::new(PolicyValueNet::new_v3_deterministic(42));
+        let cfg = SearchV3Config::fast_only(4);
+        let tel = Arc::new(Mutex::new(SearchTelemetry::default()));
+        let mut bot = TelemetryV3Bot::new(Arc::clone(&net), cfg, "v3-cache-searched".into(), Arc::clone(&tel));
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(314159);
+
+        let mut state = GameState::new(&registry, Season::Season2, 2, 505, 606);
+        state.advance_until_decision(&registry);
+        assert_eq!(state.phase, Phase::Market);
+        assert_eq!(state.subphase, SubPhase::MarketAction);
+        let hero = state.active_player as usize;
+        state.players[hero].spendable_fame = 30;
+        state.players[hero].actions_remaining = 3;
+
+        // First call searches action #1 and (if non-revealing) caches ONLY the searched 2nd action,
+        // never an unsearched nontrivial 3rd action.
+        let a1 = bot.choose_action(&state, &registry, &mut rng);
+        assert!(state.is_action_legal(&registry, a1).is_ok());
+        assert_eq!(tel.lock().unwrap().search_calls(), 1);
+
+        if let Some(s2) = probe_non_revealing_same_turn(&state, a1, &registry) {
+            assert!(
+                bot.cached_plan.len() <= 2,
+                "nontrivial 3rd action must not be pre-filled with unsearched NN argmax, got len={}",
+                bot.cached_plan.len()
+            );
+            if bot.cached_plan.len() == 2 {
+                let expected_a2 = bot.cached_plan[1];
+                let a2 = bot.choose_action(&s2, &registry, &mut rng);
+                assert_eq!(a2, expected_a2);
+                assert_eq!(tel.lock().unwrap().cache_hits, 1);
+                if let Some(s3) = probe_non_revealing_same_turn(&s2, a2, &registry) {
+                    // Action #3 has multiple legal choices and must trigger a fresh search.
+                    let a3 = bot.choose_action(&s3, &registry, &mut rng);
+                    assert!(s3.is_action_legal(&registry, a3).is_ok());
+                    assert_eq!(
+                        tel.lock().unwrap().search_calls(),
+                        2,
+                        "nontrivial 3rd action must re-search instead of hitting unsearched cache"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn round_bucket_and_action_class_classification() {
         let registry = CardRegistry::default();
         let mut state = GameState::new(&registry, Season::Season2, 2, 11, 22);

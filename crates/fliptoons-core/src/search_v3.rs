@@ -937,6 +937,125 @@ fn build_greedy_pv(
     (pv, false)
 }
 
+/// Appends only forced (single-legal-action) non-revealing same-turn steps to `pv`.
+fn append_forced_same_turn_steps(
+    cur: &mut GameState,
+    hero: u8,
+    root_phase: Phase,
+    registry: &CardRegistry,
+    pv: &mut Vec<Action>,
+) -> bool {
+    for _ in 0..7 {
+        let rl = RlState::new(*cur);
+        let mut mask = [false; NUM_ACTIONS];
+        rl.fill_action_mask(registry, &mut mask);
+        let mut count = 0usize;
+        let mut sole = 0usize;
+        for (i, &ok) in mask.iter().enumerate() {
+            if ok {
+                count += 1;
+                sole = i;
+            }
+        }
+        if count != 1 {
+            return false;
+        }
+        let Ok(act) = decode_canonical_action(cur, registry, None, sole) else {
+            return false;
+        };
+        let mut nxt = *cur;
+        if nxt.apply_action(registry, act).is_err() {
+            return false;
+        }
+        pv.push(act);
+        let rev = step_reveals_hidden(cur, act, &nxt);
+        let ended = nxt.phase != root_phase || nxt.active_player != hero;
+        if ended {
+            return false;
+        }
+        if rev {
+            return true;
+        }
+        *cur = nxt;
+    }
+    false
+}
+
+/// Builds a PV containing `root_action` plus only forced (single-legal-action) non-revealing follow-ups.
+fn build_forced_only_pv(
+    sanitized_root: &GameState,
+    root_action: Action,
+    registry: &CardRegistry,
+) -> (Vec<Action>, bool) {
+    let hero = sanitized_root.active_player;
+    let root_phase = sanitized_root.phase;
+    let mut cur = *sanitized_root;
+    let mut pv = vec![root_action];
+    let mut next = cur;
+    if next.apply_action(registry, root_action).is_err() {
+        return (pv, false);
+    }
+    let rev0 = step_reveals_hidden(&cur, root_action, &next);
+    let ended0 = next.phase != root_phase || next.active_player != hero;
+    if ended0 {
+        return (pv, false);
+    }
+    if rev0 {
+        return (pv, true);
+    }
+    cur = next;
+    let trunc = append_forced_same_turn_steps(&mut cur, hero, root_phase, registry, &mut pv);
+    (pv, trunc)
+}
+
+/// Builds a PV containing `root_action`, any intermediate forced steps, the searched `searched_second`
+/// action, and any trailing forced (single-legal-action) same-turn steps. Never appends unsearched
+/// nontrivial NN `argmax` actions.
+fn build_searched_pv(
+    sanitized_root: &GameState,
+    root_action: Action,
+    searched_second: Action,
+    registry: &CardRegistry,
+) -> Option<(Vec<Action>, bool)> {
+    let hero = sanitized_root.active_player;
+    let root_phase = sanitized_root.phase;
+    let mut cur = *sanitized_root;
+    let mut pv = vec![root_action];
+    let mut next = cur;
+    if next.apply_action(registry, root_action).is_err() {
+        return None;
+    }
+    if step_reveals_hidden(&cur, root_action, &next)
+        || next.phase != root_phase
+        || next.active_player != hero
+    {
+        return None;
+    }
+    cur = next;
+    if append_forced_same_turn_steps(&mut cur, hero, root_phase, registry, &mut pv) {
+        return None;
+    }
+    if cur.phase != root_phase || cur.active_player != hero {
+        return None;
+    }
+    let mut next2 = cur;
+    if next2.apply_action(registry, searched_second).is_err() {
+        return None;
+    }
+    pv.push(searched_second);
+    let rev2 = step_reveals_hidden(&cur, searched_second, &next2);
+    let ended2 = next2.phase != root_phase || next2.active_player != hero;
+    if ended2 {
+        return Some((pv, false));
+    }
+    if rev2 {
+        return Some((pv, true));
+    }
+    cur = next2;
+    let trunc = append_forced_same_turn_steps(&mut cur, hero, root_phase, registry, &mut pv);
+    Some((pv, trunc))
+}
+
 #[derive(Clone, Debug)]
 struct RootCandV3 {
     root_action: Action,
@@ -946,6 +1065,8 @@ struct RootCandV3 {
     force_included: bool,
     root_world_invariant: bool,
     cached_second_top: Option<Vec<(usize, f32)>>,
+    second_action_v_sum: Vec<f64>,
+    second_action_counts: Vec<u32>,
 
     // Fast pass accumulators
     fast_v_sum: f64,
@@ -974,14 +1095,19 @@ impl RootCandV3 {
         self.deep_search_r1.len()
     }
 
-    fn deep_cv_mean(&self, m0_crn: f64, cv_fixed: bool) -> f64 {
+    fn deep_cv_mean(&self, m0_crn: f64, cv_fixed: bool, pool_fast_v_after: bool) -> f64 {
         let w = self.deep_search_r1.len();
         if w == 0 {
             return self.fast_mean();
         }
         let wf = w as f64;
         if cv_fixed {
-            let mean_v_after: f64 = self.deep_v_after.iter().sum::<f64>() / wf;
+            let mean_v_after: f64 = if pool_fast_v_after && self.fast_worlds > 0 {
+                let total_w = (self.fast_worlds as usize) + w;
+                (self.fast_v_sum + self.deep_v_after.iter().sum::<f64>()) / (total_w as f64)
+            } else {
+                self.deep_v_after.iter().sum::<f64>() / wf
+            };
             let mean_surplus: f64 = self
                 .deep_search_r1
                 .iter()
@@ -1511,6 +1637,8 @@ impl SearchSessionV3 {
                     force_included: true,
                     root_world_invariant: true,
                     cached_second_top: None,
+                    second_action_v_sum: Vec::new(),
+                    second_action_counts: Vec::new(),
                     fast_v_sum: v_vec[hero as usize] as f64,
                     fast_worlds: 1,
                     fast_flip_stats: Some(current_flip_stats),
@@ -1614,6 +1742,8 @@ impl SearchSessionV3 {
                 force_included: forced,
                 root_world_invariant,
                 cached_second_top: None,
+                second_action_v_sum: Vec::new(),
+                second_action_counts: Vec::new(),
                 fast_v_sum: 0.0,
                 fast_worlds: 0,
                 fast_flip_stats: None,
@@ -1760,7 +1890,11 @@ impl SearchSessionV3 {
 
     fn candidate_win_prob(&self, c: &RootCandV3) -> f64 {
         if self.phase == SearchV3Phase::Deep && c.deep_worlds() > 0 {
-            c.deep_cv_mean(self.config.m0_crn, self.config.cv_fixed)
+            c.deep_cv_mean(
+                self.config.m0_crn,
+                self.config.cv_fixed,
+                self.config.deep_full_turn,
+            )
         } else {
             c.fast_mean()
         }
@@ -2092,7 +2226,18 @@ impl SearchSessionV3 {
                 self.candidates[ci].fast_flip_stats = Some(fs);
             }
             if let Some(a2) = best_followup_act {
-                self.candidates[ci].pv_actions = vec![root_act, a2];
+                if let Some((pv, trunc)) =
+                    build_searched_pv(&self.sanitized_root, root_act, a2, registry)
+                {
+                    self.candidates[ci].pv_actions = pv;
+                    self.candidates[ci].truncated_at_reveal = trunc;
+                } else {
+                    self.candidates[ci].pv_actions = vec![root_act, a2];
+                }
+            } else if !reveals && self.candidates[ci].pv_actions.len() > 1 {
+                let (pv, trunc) = build_forced_only_pv(&self.sanitized_root, root_act, registry);
+                self.candidates[ci].pv_actions = pv;
+                self.candidates[ci].truncated_at_reveal = trunc;
             }
         }
 
@@ -2220,7 +2365,10 @@ impl SearchSessionV3 {
                     let top = select_top_k_with_pass(&probs, &batch_masks[bi], 3);
                     let ci = cand_indices[idx];
                     if self.candidates[ci].root_world_invariant {
+                        let top_len = top.len();
                         self.candidates[ci].cached_second_top = Some(top);
+                        self.candidates[ci].second_action_v_sum = vec![0.0; top_len];
+                        self.candidates[ci].second_action_counts = vec![0; top_len];
                     } else {
                         slot_tops[idx] = Some(top);
                     }
@@ -2229,7 +2377,7 @@ impl SearchSessionV3 {
 
             let mut branch_rls: Vec<RlState> = Vec::with_capacity(hero_dec_slots.len() * 3);
             let mut branch_ws: Vec<u64> = Vec::with_capacity(hero_dec_slots.len() * 3);
-            let mut slot_branches: Vec<(usize, Vec<(usize, f64)>)> =
+            let mut slot_branches: Vec<(usize, Vec<(usize, usize, f64)>)> =
                 Vec::with_capacity(hero_dec_slots.len());
 
             for &idx in &hero_dec_slots {
@@ -2243,13 +2391,13 @@ impl SearchSessionV3 {
                     slot_tops[idx].as_deref().unwrap_or(&[])
                 };
                 let mut entries = Vec::with_capacity(top_slice.len());
-                for &(a2_id, pr) in top_slice {
+                for (k_idx, &(a2_id, pr)) in top_slice.iter().enumerate() {
                     let mut child = rls[idx].clone();
                     if child.apply_single_canonical_action(registry, a2_id).is_ok() {
                         let b_idx = branch_rls.len();
                         branch_rls.push(child);
                         branch_ws.push(world_seeds[idx]);
-                        entries.push((b_idx, (pr as f64).max(1e-7)));
+                        entries.push((b_idx, k_idx, (pr as f64).max(1e-7)));
                     }
                 }
                 slot_branches.push((idx, entries));
@@ -2275,13 +2423,14 @@ impl SearchSessionV3 {
             );
 
             let tau_soft = self.config.tau_soft.max(1e-6);
+            let mut rep_slot_for_cand: Vec<Option<usize>> = vec![None; self.candidates.len()];
             for (idx, entries) in slot_branches {
                 if entries.is_empty() {
                     continue;
                 }
                 let mut best_b = entries[0].0;
                 let mut max_v = branch_vals[best_b];
-                for &(b_idx, _) in entries.iter().skip(1) {
+                for &(b_idx, _, _) in entries.iter().skip(1) {
                     if branch_vals[b_idx] > max_v {
                         max_v = branch_vals[b_idx];
                         best_b = b_idx;
@@ -2289,12 +2438,25 @@ impl SearchSessionV3 {
                 }
                 after_games[idx] = branch_games[best_b];
 
+                let ci = cand_indices[idx];
+                if self.candidates[ci].root_world_invariant {
+                    if rep_slot_for_cand[ci].is_none() {
+                        rep_slot_for_cand[ci] = Some(idx);
+                    }
+                    for &(b_idx, k_idx, _) in &entries {
+                        if k_idx < self.candidates[ci].second_action_v_sum.len() {
+                            self.candidates[ci].second_action_v_sum[k_idx] += branch_vals[b_idx];
+                            self.candidates[ci].second_action_counts[k_idx] += 1;
+                        }
+                    }
+                }
+
                 if self.is_final_market {
                     vals[idx] = max_v;
                 } else {
                     let mut z = 0.0f64;
                     let mut num = 0.0f64;
-                    for &(b_idx, pr) in &entries {
+                    for &(b_idx, _, pr) in &entries {
                         let v = branch_vals[b_idx];
                         let w = pr * ((v - max_v) / tau_soft).exp();
                         z += w;
@@ -2306,6 +2468,55 @@ impl SearchSessionV3 {
                         max_v
                     };
                 }
+            }
+
+            // Write the searched best 2nd action (pooled mean across evaluated worlds) into pv_actions
+            // so callers/caches never silently replay unsearched pure-NN argmax from build_greedy_pv.
+            for (ci, rep_opt) in rep_slot_for_cand.into_iter().enumerate() {
+                let Some(rep_idx) = rep_opt else {
+                    continue;
+                };
+                let root_act = self.candidates[ci].root_action;
+                let best_a2_id = self.candidates[ci].cached_second_top.as_ref().and_then(|top| {
+                    let mut best_k: Option<usize> = None;
+                    let mut best_mean = f64::NEG_INFINITY;
+                    for k in 0..top.len() {
+                        let cnt = self.candidates[ci]
+                            .second_action_counts
+                            .get(k)
+                            .copied()
+                            .unwrap_or(0);
+                        if cnt > 0 {
+                            let mean = self.candidates[ci].second_action_v_sum[k] / (cnt as f64);
+                            if mean > best_mean {
+                                best_mean = mean;
+                                best_k = Some(k);
+                            }
+                        }
+                    }
+                    best_k.map(|k| top[k].0)
+                });
+                let decoded_a2 = best_a2_id.and_then(|a2_id| {
+                    decode_canonical_action(
+                        &rls[rep_idx].game,
+                        registry,
+                        rls[rep_idx].raccoon_selected_pile,
+                        a2_id,
+                    )
+                    .ok()
+                });
+                if let Some(a2) = decoded_a2 {
+                    if let Some((pv, trunc)) =
+                        build_searched_pv(&self.sanitized_root, root_act, a2, registry)
+                    {
+                        self.candidates[ci].pv_actions = pv;
+                        self.candidates[ci].truncated_at_reveal = trunc;
+                        continue;
+                    }
+                }
+                let (pv, trunc) = build_forced_only_pv(&self.sanitized_root, root_act, registry);
+                self.candidates[ci].pv_actions = pv;
+                self.candidates[ci].truncated_at_reveal = trunc;
             }
         }
 
@@ -3285,7 +3496,10 @@ impl SearchSessionV3 {
             SearchMode::Expectimax1Ply
         };
 
-        let mut ranked: Vec<SearchCandidateAdvice> = self
+        let any_deep_samples = self.phase == SearchV3Phase::Deep
+            && self.candidates.iter().any(|c| c.deep_worlds() > 0);
+
+        let mut ranked_with_tier: Vec<(u8, SearchCandidateAdvice)> = self
             .candidates
             .iter()
             .map(|c| {
@@ -3296,20 +3510,37 @@ impl SearchSessionV3 {
                 } else {
                     c.fast_worlds
                 };
-                SearchCandidateAdvice {
-                    actions: c.pv_actions.clone(),
-                    win_prob,
-                    score,
-                    log_prior: c.log_prior,
-                    rollouts,
-                    truncated_at_reveal: c.truncated_at_reveal,
-                    flip_stats: c.fast_flip_stats,
-                }
+                let tier = if !any_deep_samples {
+                    0u8
+                } else if c.deep_active && c.deep_worlds() > 0 {
+                    2u8
+                } else if c.deep_worlds() > 0 {
+                    1u8
+                } else {
+                    0u8
+                };
+                (
+                    tier,
+                    SearchCandidateAdvice {
+                        actions: c.pv_actions.clone(),
+                        win_prob,
+                        score,
+                        log_prior: c.log_prior,
+                        rollouts,
+                        truncated_at_reveal: c.truncated_at_reveal,
+                        flip_stats: c.fast_flip_stats,
+                    },
+                )
             })
             .collect();
 
-        // Sort: when in Deep Pass with deep samples, prefer deep-evaluated candidates first by score.
-        ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
+        // Strictly partition surviving deep_active candidates > halved deep candidates > fast-only.
+        ranked_with_tier.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.score.total_cmp(&a.1.score))
+        });
+        let ranked: Vec<SearchCandidateAdvice> =
+            ranked_with_tier.into_iter().map(|(_, adv)| adv).collect();
 
         let total_rollouts = if self.phase == SearchV3Phase::Deep && self.deep_worlds_done > 0 {
             self.deep_worlds_done
@@ -3965,6 +4196,8 @@ mod tests {
             force_included: false,
             root_world_invariant: true,
             cached_second_top: None,
+            second_action_v_sum: Vec::new(),
+            second_action_counts: Vec::new(),
             fast_v_sum: v_after,
             fast_worlds: 1,
             fast_flip_stats: None,
@@ -3982,8 +4215,8 @@ mod tests {
         let c1 = make_cand(1, 0.50, 0.65, 0.67);
         let c64 = make_cand(64, 0.50, 0.65, 0.67);
 
-        let fixed_1 = c1.deep_cv_mean(m0, true);
-        let fixed_64 = c64.deep_cv_mean(m0, true);
+        let fixed_1 = c1.deep_cv_mean(m0, true, true);
+        let fixed_64 = c64.deep_cv_mean(m0, true, true);
         let expected_1 = 0.50 + (1.0 / 9.0) * 0.02;
         let expected_64 = 0.50 + (64.0 / 72.0) * 0.02;
         assert!((fixed_1 - expected_1).abs() < 1e-12);
@@ -3996,7 +4229,7 @@ mod tests {
         assert!((sample_mean_64 - fixed_64).abs() < 1e-12);
 
         // Legacy formula leaks (1 - m0/(W+m0)) of the +0.15 Flip shock into the estimate!
-        let legacy_64 = c64.deep_cv_mean(m0, false);
+        let legacy_64 = c64.deep_cv_mean(m0, false, true);
         assert!(
             legacy_64 > 0.63,
             "legacy CV leaks Flip shock at W=64: got {legacy_64:.4}"
@@ -4263,6 +4496,193 @@ mod tests {
         assert_eq!(snap.mode, SearchMode::FinalMarketOpponentRollout);
         assert!(!snap.candidates.is_empty());
         assert!(snap.candidates[0].win_prob.is_finite());
+    }
+
+    #[test]
+    fn deep_cv_mean_pools_fast_and_deep_v_after_worlds() {
+        let cand = RootCandV3 {
+            root_action: Action::PassMarketTurn,
+            pv_actions: vec![Action::PassMarketTurn],
+            truncated_at_reveal: false,
+            log_prior: 0.0,
+            force_included: false,
+            root_world_invariant: true,
+            cached_second_top: None,
+            second_action_v_sum: Vec::new(),
+            second_action_counts: Vec::new(),
+            fast_v_sum: 16.0 * 0.40,
+            fast_worlds: 16,
+            fast_flip_stats: None,
+            final_is_exact: false,
+            deep_active: true,
+            deep_search_r1: vec![0.62; 16],
+            deep_v_after: vec![0.60; 16],
+            deep_v_dec: vec![0.60; 16],
+        };
+        let m0 = 8.0;
+        let pooled = cand.deep_cv_mean(m0, true, true);
+        let unpooled = cand.deep_cv_mean(m0, true, false);
+        // Pooled anchor averages 16 fast worlds (0.40) + 16 deep worlds (0.60) = 0.50,
+        // plus shrunk surplus (16/24) * 0.02.
+        let expected_pooled = 0.50 + (16.0 / 24.0) * 0.02;
+        let expected_unpooled = 0.60 + (16.0 / 24.0) * 0.02;
+        assert!((pooled - expected_pooled).abs() < 1e-12);
+        assert!((unpooled - expected_unpooled).abs() < 1e-12);
+    }
+
+    #[test]
+    fn snapshot_strictly_ranks_surviving_deep_active_above_halved_and_fast_only() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v3();
+        let st = advance_to_market(&reg, 2, 707);
+        let cfg = SearchV3Config {
+            tau_phase: 0.0,
+            ..SearchV3Config::default()
+        };
+        let mut sess = SearchSessionV3::new(&st, &reg, &net, cfg, 707);
+        assert!(sess.candidates.len() >= 3);
+
+        sess.phase = SearchV3Phase::Deep;
+        sess.deep_worlds_done = 16;
+
+        // Candidate 0: unpromoted Fast-only with artificially high score 0.95.
+        sess.candidates[0].deep_active = false;
+        sess.candidates[0].fast_v_sum = 16.0 * 0.95;
+        sess.candidates[0].fast_worlds = 16;
+        sess.candidates[0].deep_search_r1.clear();
+        sess.candidates[0].deep_v_after.clear();
+        sess.candidates[0].deep_v_dec.clear();
+
+        // Candidate 1: halved-out Stage-1 deep candidate with artificially high score 0.85.
+        sess.candidates[1].deep_active = false;
+        sess.candidates[1].fast_v_sum = 16.0 * 0.85;
+        sess.candidates[1].fast_worlds = 16;
+        sess.candidates[1].deep_search_r1 = vec![0.85; 16];
+        sess.candidates[1].deep_v_after = vec![0.85; 16];
+        sess.candidates[1].deep_v_dec = vec![0.85; 16];
+
+        // Candidate 2: surviving deep_active candidate with lower score 0.55.
+        sess.candidates[2].deep_active = true;
+        sess.candidates[2].fast_v_sum = 16.0 * 0.55;
+        sess.candidates[2].fast_worlds = 16;
+        sess.candidates[2].deep_search_r1 = vec![0.55; 16];
+        sess.candidates[2].deep_v_after = vec![0.55; 16];
+        sess.candidates[2].deep_v_dec = vec![0.55; 16];
+
+        for c in sess.candidates.iter_mut().skip(3) {
+            c.deep_active = false;
+            c.fast_v_sum = 16.0 * 0.10;
+            c.fast_worlds = 16;
+            c.deep_search_r1.clear();
+            c.deep_v_after.clear();
+            c.deep_v_dec.clear();
+        }
+
+        let snap = sess.snapshot();
+        assert_eq!(
+            snap.candidates[0].actions, sess.candidates[2].pv_actions,
+            "surviving deep_active candidate must rank #1 over halved and fast-only candidates"
+        );
+        assert_eq!(
+            snap.candidates[1].actions, sess.candidates[1].pv_actions,
+            "halved-out deep candidate must rank #2 over unpromoted fast-only candidate"
+        );
+        assert_eq!(
+            snap.candidates[2].actions, sess.candidates[0].pv_actions,
+            "unpromoted fast-only candidate must rank below deep-evaluated candidates"
+        );
+    }
+
+    #[test]
+    fn evaluate_round_r_full_turn_updates_pv_actions_to_searched_best_second_action() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v3();
+        let mut st = advance_to_market(&reg, 2, 808);
+        let hero = st.active_player as usize;
+        st.players[hero].spendable_fame = 20;
+        st.players[hero].actions_remaining = 2;
+
+        let cfg = SearchV3Config::fast_only(4);
+        let mut sess = SearchSessionV3::new(&st, &reg, &net, cfg, 808);
+
+        // Pick a root_world_invariant non-Pass candidate whose 2nd step has >= 2 legal actions.
+        let ci = sess
+            .candidates
+            .iter()
+            .position(|c| c.root_world_invariant && c.root_action != Action::PassMarketTurn)
+            .expect("expected a non-Pass root_world_invariant candidate");
+        let root_act = sess.candidates[ci].root_action;
+
+        // Run Fast pass so evaluate_round_r_full_turn populates cached_second_top & pv_actions.
+        while !sess.is_done() {
+            sess.step_unit(&reg, &net);
+        }
+
+        let top = sess.candidates[ci]
+            .cached_second_top
+            .clone()
+            .expect("root_world_invariant candidate with 2nd decision must cache top 2nd actions");
+        assert!(top.len() >= 2, "expected at least 2 candidate 2nd actions");
+
+        // Verify pv_actions[1] matches the highest-mean searched 2nd action in second_action_v_sum.
+        let mut best_k = 0usize;
+        let mut best_mean = f64::NEG_INFINITY;
+        for k in 0..top.len() {
+            let cnt = sess.candidates[ci].second_action_counts[k];
+            assert!(cnt > 0);
+            let m = sess.candidates[ci].second_action_v_sum[k] / (cnt as f64);
+            if m > best_mean {
+                best_mean = m;
+                best_k = k;
+            }
+        }
+        let mut after_root = sess.sanitized_root;
+        after_root.apply_action(&reg, root_act).unwrap();
+        let mut rl_after = RlState::new(after_root);
+        let _ = rl_after.advance_to_decision_or_terminal(&reg);
+        let expected_a2 = decode_canonical_action(
+            &rl_after.game,
+            &reg,
+            rl_after.raccoon_selected_pile,
+            top[best_k].0,
+        )
+        .unwrap();
+        assert_eq!(
+            sess.candidates[ci].pv_actions.get(1).copied(),
+            Some(expected_a2),
+            "pv_actions[1] must equal the searched best 2nd action"
+        );
+
+        // Now force a synthetic case where the non-argmax 2nd action (k = 1) beats NN argmax (k = 0)
+        // by seeding second_action_v_sum strongly in favor of k = 1 and running 1 more world chunk.
+        let nn_argmax_a2 = decode_canonical_action(
+            &rl_after.game,
+            &reg,
+            rl_after.raccoon_selected_pile,
+            top[0].0,
+        )
+        .unwrap();
+        let alt_a2 = decode_canonical_action(
+            &rl_after.game,
+            &reg,
+            rl_after.raccoon_selected_pile,
+            top[1].0,
+        )
+        .unwrap();
+        assert_ne!(nn_argmax_a2, alt_a2);
+
+        sess.candidates[ci].second_action_v_sum[0] = 0.0;
+        sess.candidates[ci].second_action_counts[0] = 100;
+        sess.candidates[ci].second_action_v_sum[1] = 100.0;
+        sess.candidates[ci].second_action_counts[1] = 100;
+        sess.candidates[ci].pv_actions = vec![root_act, nn_argmax_a2];
+        sess.run_fast_worlds_chunk(&reg, &net, 1);
+
+        assert_eq!(
+            sess.candidates[ci].pv_actions.get(1).copied(),
+            Some(alt_a2),
+            "pv_actions[1] must update to searched best_b when best_b != nn_argmax"
+        );
     }
 
 }
