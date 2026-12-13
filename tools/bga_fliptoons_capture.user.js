@@ -1,11 +1,17 @@
 // ==UserScript==
 // @name         BGA FlipToons Lossless Capture
 // @namespace    https://github.com/miles2542/fliptoons-bot
-// @version      0.3.0
-// @description  Read-only lossless logger for Board Game Arena FlipToons (gameplay, spectator, replay, tutorial)
+// @version      0.4.0
+// @description  Read-only lossless logger & 1-click replay dumper for Board Game Arena FlipToons (gameplay, spectator, replay, tutorial, table metadata)
 // @author       miles2542
 // @match        https://boardgamearena.com/*/fliptoons*
 // @match        https://*.boardgamearena.com/*/fliptoons*
+// @match        https://boardgamearena.com/archive/replay/*
+// @match        https://*.boardgamearena.com/archive/replay/*
+// @match        https://boardgamearena.com/tablereplay*
+// @match        https://*.boardgamearena.com/tablereplay*
+// @match        https://boardgamearena.com/table?table=*
+// @match        https://*.boardgamearena.com/table?table=*
 // @match        https://boardgamearena.com/tutorial/tutorial/frame.html?*game=fliptoons*
 // @match        https://*.boardgamearena.com/tutorial/tutorial/frame.html?*game=fliptoons*
 // @run-at       document-idle
@@ -41,11 +47,13 @@ capture:
 (function () {
   "use strict";
 
+  const SCRIPT_VERSION = "0.4.0";
   const INDEX_KEY = "ft_capture_index_v1";
   const LEGACY_TABLE_PREFIX = "ft_capture_table_v1_";
   const META_PREFIX = "ft_capture_meta_v2_";
   const CHUNK_PREFIX = "ft_capture_chunk_v2_";
-  const SCHEMA_VERSION = 1;
+  const TABLE_META_PREFIX = "ft_table_meta_v1_";
+  const SCHEMA_VERSION = 2;
   const STORAGE_VERSION = 2;
   const CHUNK_SIZE = 100;
   const CLONE_MAX_DEPTH = 12;
@@ -62,6 +70,7 @@ capture:
   ]);
 
   const pageWin = unsafeWindow;
+  let activeGameUi = null;
   let activeRecord = null;
   let metaDirty = false;
   let dirtyEventFrom = 0;
@@ -98,6 +107,16 @@ capture:
 
   function chunkKey(tableId, idx) {
     return `${CHUNK_PREFIX}${tableId}_${idx}`;
+  }
+
+  function tableMetaKey(tableId) {
+    return `${TABLE_META_PREFIX}${tableId}`;
+  }
+
+  function loadTableMeta(tableId) {
+    if (!tableId) return null;
+    const val = GM_getValue(tableMetaKey(String(tableId)), null);
+    return val && typeof val === "object" ? val : null;
   }
 
   function isDomNodeLike(v) {
@@ -212,14 +231,22 @@ capture:
     };
   }
 
+  // Locale-agnostic mode detection matching fliptoons.js isReadOnly + archive DOM/URL signals.
   function detectMode(g) {
     if (location.pathname.includes("/tutorial/")) return "tutorial";
-    if (pageWin.g_archive_mode || typeof pageWin.g_replayFrom !== "undefined") return "replay";
+    if (
+      Boolean(pageWin.g_archive_mode) ||
+      typeof pageWin.g_replayFrom !== "undefined" ||
+      location.pathname.includes("/archive/replay/") ||
+      Boolean(document.querySelector("#archive_restart"))
+    ) {
+      return "replay";
+    }
     if (g.isSpectator) return "spectator";
     return "play";
   }
 
-  function readMarketPrices() {
+  function readMarketPrices(g) {
     if (cachedMarketPrices && cachedMarketPrices.length > 0) {
       return cachedMarketPrices.slice();
     }
@@ -231,8 +258,9 @@ capture:
     }
     if (prices.length > 0) {
       cachedMarketPrices = prices;
+      return prices.slice();
     }
-    return prices.slice();
+    return g?.gamedatas?.isCombiningGames ? [3, 3, 4, 7, 10, 15, 15] : [3, 4, 7, 10, 15];
   }
 
   function readLiveMoveNbr(g) {
@@ -254,7 +282,7 @@ capture:
 
   function readBoardSnapshot(g) {
     const market = {
-      prices: readMarketPrices(),
+      prices: readMarketPrices(g),
       deckCount: g.market?.deck?.getCardNumber ? Number(g.market.deck.getCardNumber()) : null,
       display: g.market?.display?.getCards ? g.market.display.getCards().map(compactCard) : [],
       discard: g.market?.discard?.getCards ? g.market.discard.getCards().map(compactCard) : [],
@@ -307,7 +335,7 @@ capture:
 
   function loadStoredTable(tableId) {
     const metaRec = GM_getValue(META_PREFIX + tableId, null);
-    if (metaRec && metaRec.schemaVersion === SCHEMA_VERSION && String(metaRec.meta?.tableId) === String(tableId)) {
+    if (metaRec && String(metaRec.meta?.tableId) === String(tableId)) {
       const events = [];
       const count = Number(metaRec.chunkCount || 0);
       for (let i = 0; i < count; i++) {
@@ -317,8 +345,9 @@ capture:
         }
       }
       return {
-        schemaVersion: metaRec.schemaVersion,
+        schemaVersion: metaRec.schemaVersion || SCHEMA_VERSION,
         meta: metaRec.meta,
+        tableMeta: metaRec.tableMeta || loadTableMeta(tableId),
         sessions: Array.isArray(metaRec.sessions) ? metaRec.sessions : [],
         initialGamedatasSnapshots: Array.isArray(metaRec.initialGamedatasSnapshots)
           ? metaRec.initialGamedatasSnapshots
@@ -329,8 +358,11 @@ capture:
     }
 
     const legacy = GM_getValue(LEGACY_TABLE_PREFIX + tableId, null);
-    if (legacy && legacy.schemaVersion === SCHEMA_VERSION && String(legacy.meta?.tableId) === String(tableId)) {
-      return legacy;
+    if (legacy && String(legacy.meta?.tableId) === String(tableId)) {
+      return {
+        ...legacy,
+        tableMeta: legacy.tableMeta || loadTableMeta(tableId),
+      };
     }
     return null;
   }
@@ -350,9 +382,12 @@ capture:
   function createOrLoadRecord(g) {
     const tableId = String(g.table_id || `unknown_${Date.now()}`);
     const existing = loadStoredTable(tableId);
+    const sidecarMeta = loadTableMeta(tableId);
 
     if (existing) {
       const clonedGd = safeClone(g.gamedatas, CLONE_MAX_DEPTH, existing, false);
+      if (sidecarMeta) existing.tableMeta = sidecarMeta;
+      existing.meta.isCombiningGames = Boolean(g.gamedatas?.isCombiningGames);
       existing.sessions.push({
         resumedAt: new Date().toISOString(),
         url: location.href,
@@ -365,7 +400,6 @@ capture:
         gamedatas: clonedGd,
         board: readBoardSnapshot(g),
       });
-      // If loaded from legacy v1 storage, rewrite all chunks cleanly on next save.
       const hadV2 = Boolean(GM_getValue(META_PREFIX + tableId, null));
       dirtyEventFrom = hadV2 ? existing.events.length : 0;
       lastSavedChunkCount = hadV2 ? Math.ceil(existing.events.length / CHUNK_SIZE) : 0;
@@ -379,7 +413,9 @@ capture:
         tableId,
         gameName: g.game_name || "fliptoons",
         gameVersion: g.game_version || null,
+        scriptVersion: SCRIPT_VERSION,
         mode: detectMode(g),
+        isCombiningGames: Boolean(g.gamedatas?.isCombiningGames),
         playerId: g.player_id ?? null,
         isSpectator: Boolean(g.isSpectator),
         playerCount: Object.keys(g.gamedatas?.players || {}).length,
@@ -387,6 +423,7 @@ capture:
         updatedAt: new Date().toISOString(),
         finished: false,
       },
+      tableMeta: sidecarMeta,
       sessions: [
         {
           startedAt: new Date().toISOString(),
@@ -440,10 +477,12 @@ capture:
     isPersisting = true;
     try {
       const tableId = String(record.meta.tableId);
+      const latestSidecar = loadTableMeta(tableId);
+      if (latestSidecar) record.tableMeta = latestSidecar;
+
       const totalEvents = record.events.length;
       const chunkCount = Math.ceil(totalEvents / CHUNK_SIZE);
 
-      // Persist only newly appended or tail-modified chunks (O(1) per flush).
       if (dirtyEventFrom < totalEvents) {
         const startChunk = Math.floor(dirtyEventFrom / CHUNK_SIZE);
         const endChunk = chunkCount - 1;
@@ -463,6 +502,7 @@ capture:
           chunkSize: CHUNK_SIZE,
           chunkCount,
           meta: record.meta,
+          tableMeta: record.tableMeta || null,
           sessions: record.sessions,
           initialGamedatasSnapshots: record.initialGamedatasSnapshots,
           cardCatalog: record.cardCatalog,
@@ -479,6 +519,7 @@ capture:
         playerCount: record.meta.playerCount,
         events: totalEvents,
         finished: Boolean(record.meta.finished),
+        hasTableMeta: Boolean(record.tableMeta),
         createdAt: record.meta.createdAt,
         updatedAt: record.meta.updatedAt,
       };
@@ -529,6 +570,7 @@ capture:
           chunkSize: CHUNK_SIZE,
           chunkCount,
           meta: activeRecord.meta,
+          tableMeta: activeRecord.tableMeta || loadTableMeta(tableId),
           sessions: activeRecord.sessions,
           initialGamedatasSnapshots: activeRecord.initialGamedatasSnapshots,
           cardCatalog: activeRecord.cardCatalog,
@@ -611,9 +653,53 @@ capture:
 
   function exportCurrentTable() {
     if (!activeRecord) return;
-    const mode = activeRecord.meta.mode;
     const tid = activeRecord.meta.tableId;
-    downloadJson(`fliptoons_${mode}_table_${tid}_v0.3.0.json`, activeRecord);
+    const latestSidecar = loadTableMeta(tid);
+    if (latestSidecar) activeRecord.tableMeta = latestSidecar;
+    const mode = activeRecord.meta.mode;
+    downloadJson(`fliptoons_${mode}_table_${tid}_v${SCRIPT_VERSION}.json`, activeRecord);
+  }
+
+  // 1-click full replay bundle: gamedatas + g_gamelogs + cached /table sidecar metadata + cardCatalog.
+  function dumpFullReplayNow() {
+    if (!activeRecord || !activeGameUi) return;
+    const g = activeGameUi;
+    const tid = String(activeRecord.meta.tableId);
+    const sidecar = loadTableMeta(tid);
+    if (sidecar) activeRecord.tableMeta = sidecar;
+
+    const rawLogs = pageWin.g_gamelogs;
+    const clonedGamedatas = safeClone(g.gamedatas, CLONE_MAX_DEPTH, activeRecord, false);
+    const clonedLogs = Array.isArray(rawLogs)
+      ? safeClone(rawLogs, CLONE_MAX_DEPTH, activeRecord, true)
+      : rawLogs && typeof rawLogs === "object"
+        ? safeClone(rawLogs, CLONE_MAX_DEPTH, activeRecord, true)
+        : null;
+
+    const bundle = {
+      schemaVersion: SCHEMA_VERSION,
+      scriptVersion: SCRIPT_VERSION,
+      bundleType: "replay_full_dump",
+      exportedAt: new Date().toISOString(),
+      meta: {
+        ...activeRecord.meta,
+        url: location.href,
+        g_archive_mode: Boolean(pageWin.g_archive_mode),
+        g_replayFrom: typeof pageWin.g_replayFrom !== "undefined" ? pageWin.g_replayFrom : null,
+        g_gamelogsCount: Array.isArray(clonedLogs) ? clonedLogs.length : null,
+      },
+      tableMeta: activeRecord.tableMeta || null,
+      gamedatas: clonedGamedatas,
+      g_gamelogs: clonedLogs,
+      cardCatalog: activeRecord.cardCatalog,
+      events: activeRecord.events,
+    };
+
+    downloadJson(`fliptoons_replay_full_${tid}_v${SCRIPT_VERSION}.json`, bundle);
+    GM_log(
+      `Dumped full replay #${tid} (g_gamelogs=${Array.isArray(clonedLogs) ? clonedLogs.length : 0}, catalog=${Object.keys(activeRecord.cardCatalog).length}, tableMeta=${Boolean(bundle.tableMeta)})`,
+      "info"
+    );
   }
 
   function exportAllTables() {
@@ -627,6 +713,7 @@ capture:
     downloadJson(`fliptoons_corpus_${tables.length}games_${stamp}.json`, {
       exportedAt: new Date().toISOString(),
       schemaVersion: SCHEMA_VERSION,
+      scriptVersion: SCRIPT_VERSION,
       tableCount: tables.length,
       tables,
     });
@@ -639,14 +726,15 @@ capture:
         k === INDEX_KEY ||
         k.startsWith(LEGACY_TABLE_PREFIX) ||
         k.startsWith(META_PREFIX) ||
-        k.startsWith(CHUNK_PREFIX)
+        k.startsWith(CHUNK_PREFIX) ||
+        k.startsWith(TABLE_META_PREFIX)
       ) {
         await GM.deleteValue(k);
       }
     }
     cachedStoredCount = 0;
     scheduleHudUpdate();
-    GM_log("Cleared all stored FlipToons captures", "info");
+    GM_log("Cleared all stored FlipToons captures and table metadata", "info");
   }
 
   function hookGameUi(g) {
@@ -759,7 +847,10 @@ capture:
     if (!hudStatusEl) return;
     const evCount = activeRecord ? activeRecord.events.length : 0;
     const mode = activeRecord ? activeRecord.meta.mode : "wait";
-    hudStatusEl.textContent = `FT [${mode}] ${evCount} ev · ${cachedStoredCount} saved`;
+    const logLen = Array.isArray(pageWin.g_gamelogs) ? pageWin.g_gamelogs.length : 0;
+    const metaTag = activeRecord?.tableMeta ? " · meta" : "";
+    const extra = mode === "replay" && logLen > 0 ? ` · ${logLen} logs` : "";
+    hudStatusEl.textContent = `FT [${mode}] ${evCount} ev${extra}${metaTag} · ${cachedStoredCount} saved`;
   }
 
   function scheduleHudUpdate() {
@@ -767,8 +858,7 @@ capture:
     hudTimer = setTimeout(renderHudNow, HUD_THROTTLE_MS);
   }
 
-  function mountHud() {
-    if (!cfgShowHud() || hudEl) return;
+  function injectHudStyles() {
     GM_addStyle(`
       #ft-cap-hud {
         position: fixed;
@@ -794,6 +884,9 @@ capture:
         background: #3b82f6;
         color: #fff;
       }
+      #ft-cap-hud button.ft-dump {
+        background: #10b981;
+      }
       #ft-cap-hud button.ft-sec {
         background: #374151;
       }
@@ -801,15 +894,24 @@ capture:
         filter: brightness(1.12);
       }
     `);
+  }
 
+  function mountHud() {
+    if (!cfgShowHud() || hudEl) return;
+    injectHudStyles();
+
+    const isReplay = activeRecord?.meta?.mode === "replay";
     hudEl = document.createElement("div");
     hudEl.id = "ft-cap-hud";
     hudEl.innerHTML = `
       <span class="ft-cap-status">FT init...</span>
+      ${isReplay ? '<button type="button" class="ft-dump" data-act="dump">Dump Replay</button>' : ""}
       <button type="button" data-act="one">Export</button>
       <button type="button" class="ft-sec" data-act="all">All</button>
     `;
     hudStatusEl = hudEl.querySelector(".ft-cap-status");
+    const dumpBtn = hudEl.querySelector('[data-act="dump"]');
+    if (dumpBtn) dumpBtn.addEventListener("click", dumpFullReplayNow);
     hudEl.querySelector('[data-act="one"]').addEventListener("click", exportCurrentTable);
     hudEl.querySelector('[data-act="all"]').addEventListener("click", exportAllTables);
     document.body.appendChild(hudEl);
@@ -817,37 +919,231 @@ capture:
   }
 
   function registerMenus() {
+    GM_registerMenuCommand("Dump full FlipToons replay (1-click JSON)", dumpFullReplayNow);
     GM_registerMenuCommand("Export current FlipToons table (JSON)", exportCurrentTable);
     GM_registerMenuCommand("Export all stored FlipToons tables (JSON)", exportAllTables);
     GM_registerMenuCommand("Clear all stored FlipToons captures", () => {
-      if (confirm("Delete all locally stored FlipToons captures?")) {
+      if (confirm("Delete all locally stored FlipToons captures and table metadata?")) {
         clearAllStored();
       }
     });
   }
 
-  function boot() {
+  // --- /table?table=<id> Sidecar Metadata Scraper (Elo, Arena, Options) ---
+
+  function isFlipToonsTablePage() {
+    if (document.querySelector('a[href*="game=fliptoons"], link[href*="/games/fliptoons/"], img[src*="/games/fliptoons/"]')) {
+      return true;
+    }
+    const title = (document.title || "").toLowerCase();
+    if (title.includes("fliptoons")) return true;
+    const h = document.querySelector("h1, h2, .game_name");
+    return Boolean(h && /fliptoons/i.test(h.textContent || ""));
+  }
+
+  function parseDeltaAndAfter(text) {
+    if (!text) return null;
+    // Matches patterns like "+13 -> 1729", "-23 -> 1653 pts", "+10 → 380", or "(+13) 1729"
+    const arrow = text.match(/([+-]?\d+)\s*(?:->|→)\s*(\d+)/);
+    if (arrow) {
+      const delta = Number(arrow[1]);
+      const after = Number(arrow[2]);
+      return { before: after - delta, after, delta };
+    }
+    const afterOnly = text.match(/(\d+)\s*(?:pts|elo)?/i);
+    if (afterOnly) {
+      return { before: null, after: Number(afterOnly[1]), delta: null };
+    }
+    return null;
+  }
+
+  function scrapeTablePageMeta(tableId) {
+    const bodyText = (document.body?.innerText || "").replace(/\r/g, "");
+    const lines = bodyText.split("\n").map((s) => s.trim()).filter(Boolean);
+
+    const options = {};
+    const optLabels = [
+      ["gameMode", /^Game mode$/i],
+      ["gameSpeed", /^Game speed$/i],
+      ["game", /^Game$/i],
+      ["combineGames", /^Combine Games$/i],
+      ["startingCards", /^Starting Cards$/i],
+      ["includePig", /^Include Pig$/i],
+    ];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      for (const [key, rx] of optLabels) {
+        if (rx.test(line) && i + 1 < lines.length && !(key in options)) {
+          options[key] = lines[i + 1];
+        } else {
+          const inlineMatch = line.match(/^([^:]+):\s*(.+)$/);
+          if (inlineMatch && rx.test(inlineMatch[1].trim()) && !(key in options)) {
+            options[key] = inlineMatch[2].trim();
+          }
+        }
+      }
+    }
+
+    const durationMatch = bodyText.match(/Game duration:\s*([^\n]+)/i);
+    const createdMatch = bodyText.match(/Created\s+([^\n]+)/i);
+
+    const players = [];
+    const playerRows = document.querySelectorAll(
+      ".table_player_result, .player_result, [class*='table-player'], tr"
+    );
+    const seenNames = new Set();
+
+    for (let i = 0; i < playerRows.length; i++) {
+      const row = playerRows[i];
+      const nameLink = row.querySelector('a[href*="/player?id="], a[href*="player?id="]');
+      if (!nameLink) continue;
+      const name = (nameLink.textContent || "").trim();
+      if (!name || seenNames.has(name)) continue;
+
+      const href = nameLink.getAttribute("href") || "";
+      const idMatch = href.match(/[?&]id=(\d+)/);
+      const rowText = (row.innerText || row.textContent || "").replace(/\s+/g, " ").trim();
+      const rankMatch = rowText.match(/\b(\d+)(?:st|nd|rd|th)\b/i);
+      const auxMatch = rowText.match(/\((\d+)\)/);
+
+      const eloNode = row.querySelector("[class*='elo'], [class*='gamerank'], [title*='Elo']");
+      const arenaNode = row.querySelector("[class*='arena'], [title*='Arena']");
+      const eloParsed = parseDeltaAndAfter(eloNode?.textContent || "");
+      const arenaParsed = parseDeltaAndAfter(arenaNode?.textContent || "");
+
+      // Fallback regex scan across rowText if dedicated nodes are absent
+      let fallbackElo = eloParsed;
+      let fallbackArena = arenaParsed;
+      if (!fallbackElo || !fallbackArena) {
+        const allArrows = [...rowText.matchAll(/([+-]\d+)\s*(?:->|→)\s*(\d+)/g)];
+        if (!fallbackElo && allArrows.length >= 1) {
+          const d = Number(allArrows[0][1]);
+          const a = Number(allArrows[0][2]);
+          fallbackElo = { before: a - d, after: a, delta: d };
+        }
+        if (!fallbackArena && allArrows.length >= 2) {
+          const d = Number(allArrows[1][1]);
+          const a = Number(allArrows[1][2]);
+          fallbackArena = { before: a - d, after: a, delta: d };
+        }
+      }
+
+      seenNames.add(name);
+      players.push({
+        playerId: idMatch ? idMatch[1] : null,
+        name,
+        rank: rankMatch ? Number(rankMatch[1]) : players.length + 1,
+        auxScore: auxMatch ? Number(auxMatch[1]) : null,
+        eloBefore: fallbackElo?.before ?? null,
+        eloAfter: fallbackElo?.after ?? null,
+        eloDelta: fallbackElo?.delta ?? null,
+        arenaBefore: fallbackArena?.before ?? null,
+        arenaAfter: fallbackArena?.after ?? null,
+        arenaDelta: fallbackArena?.delta ?? null,
+        rawRowText: rowText.slice(0, 260),
+      });
+    }
+
+    return {
+      schemaVersion: 1,
+      tableId: String(tableId),
+      capturedAt: new Date().toISOString(),
+      url: location.href,
+      duration: durationMatch ? durationMatch[1].trim() : null,
+      createdAt: createdMatch ? createdMatch[1].trim() : null,
+      gameMode: options.gameMode || null,
+      gameSpeed: options.gameSpeed || null,
+      combineGames: options.combineGames || null,
+      startingCards: options.startingCards || null,
+      includePig: options.includePig || null,
+      options,
+      players,
+    };
+  }
+
+  function bootTableSummaryPage() {
+    const params = new URLSearchParams(location.search);
+    const tableId = params.get("table");
+    if (!tableId) return;
+
+    const start = Date.now();
+    const timer = setInterval(() => {
+      if (!isFlipToonsTablePage()) {
+        if (Date.now() - start > 10000) clearInterval(timer);
+        return;
+      }
+      const meta = scrapeTablePageMeta(tableId);
+      const hasRichData = meta.players.length > 0 || Boolean(meta.combineGames || meta.gameMode);
+      if (hasRichData || Date.now() - start > 8000) {
+        clearInterval(timer);
+        GM_setValue(tableMetaKey(tableId), meta);
+        GM_log(
+          `Saved FlipToons /table sidecar #${tableId} (mode=${meta.gameMode}, players=${meta.players.length})`,
+          "info"
+        );
+        if (cfgShowHud() && !hudEl) {
+          injectHudStyles();
+          hudEl = document.createElement("div");
+          hudEl.id = "ft-cap-hud";
+          hudEl.innerHTML = `
+            <span class="ft-cap-status">FT meta #${tableId} (${meta.players.length}p)</span>
+            <button type="button" data-act="meta">Meta JSON</button>
+          `;
+          hudEl.querySelector('[data-act="meta"]').addEventListener("click", () => {
+            downloadJson(`fliptoons_table_meta_${tableId}_v${SCRIPT_VERSION}.json`, meta);
+          });
+          document.body.appendChild(hudEl);
+        }
+        GM_registerMenuCommand("Export FlipToons /table metadata (JSON)", () => {
+          downloadJson(`fliptoons_table_meta_${tableId}_v${SCRIPT_VERSION}.json`, meta);
+        });
+      }
+    }, 400);
+  }
+
+  function bootGameOrReplayFrame() {
     const initialIndex = GM_getValue(INDEX_KEY, []);
     cachedStoredCount = Array.isArray(initialIndex) ? initialIndex.length : 0;
 
     const start = Date.now();
     const timer = setInterval(() => {
       const g = pageWin.gameui;
+      if (g && g.game_name && g.game_name !== "fliptoons") {
+        clearInterval(timer);
+        return;
+      }
       if (g && g.game_name === "fliptoons" && g.gamedatas && g.market && g.playerArea) {
         clearInterval(timer);
+        activeGameUi = g;
         finalFlipActive = Boolean(document.querySelector("#jj-final-turn-notice p") || g.gamedatas?.finalFlip);
         activeRecord = createOrLoadRecord(g);
         hookGameUi(g);
         registerMenus();
         mountHud();
         scheduleSave();
-        GM_log(`FlipToons capture attached (table=${activeRecord.meta.tableId}, mode=${activeRecord.meta.mode})`, "info");
+        GM_log(
+          `FlipToons capture v${SCRIPT_VERSION} attached (table=${activeRecord.meta.tableId}, mode=${activeRecord.meta.mode})`,
+          "info"
+        );
         return;
       }
       if (Date.now() - start > 30000) {
         clearInterval(timer);
       }
     }, 300);
+  }
+
+  function boot() {
+    const path = location.pathname;
+    // Top-level /tablereplay wrapper embeds the game inside <iframe name="Archive">; let the iframe run.
+    if (path.startsWith("/tablereplay")) {
+      return;
+    }
+    if (path === "/table" || path.endsWith("/table")) {
+      bootTableSummaryPage();
+      return;
+    }
+    bootGameOrReplayFrame();
   }
 
   boot();
