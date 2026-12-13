@@ -1,64 +1,50 @@
 # fliptoons-bot
 
-Solo project (Miles, `miles2542`). Goal: build a portable, zero-GPU, read-only Board Game Arena (BGA) advisor/bot for FlipToons that plays at superhuman expected value across 2, 3, and 4+ players (Season 1, Season 2, and combined). Read-only Fair Play invariant: the extension/userscript observes state and displays advice only; it never clicks, submits forms, or POSTs BGA game actions.
+Solo project (`miles2542/FlipToons-bot`). Builds a portable, zero-GPU, read-only Board Game Arena (BGA) advisor for FlipToons playing at superhuman expected value across 2, 3, and 4+ players in Season 1, Season 2, and Combined S1+S2 (60/60 card catalog). Read-only Fair Play invariant: the extension and userscripts observe state and display advice only; they never click DOM elements, submit forms, dispatch synthetic events, or POST BGA game actions.
 
-## Constraints & Architecture Invariants
+## Constraints & Invariants
 
-- **Zero-GPU portable runtime:** Ship as a single self-contained browser extension (or single `.user.js` with embedded WASM) requiring no GPU, no Python runtime, and no localhost server on a regular laptop. Bundle target `< 2 MB`, per-turn WASM inference `< 500 ms` single-threaded.
-- **No `SharedArrayBuffer`:** BGA does not serve `COOP`/`COEP` headers; target single-threaded `wasm32-unknown-unknown` + SIMD128 in a Web Worker.
-- **Core portability boundary:** `crates/fliptoons-core` must stay free of OS, filesystem, and threading dependencies so identical game rules, pure-Rust neural forward pass, and Expectimax search compile natively (multi-threaded in `fliptoons-py` / `fliptoons-cli`) and to `wasm32`.
-- **Variable player count from Day 1:** Never hardcode 2-player assumptions into state tensors, opponent encoders, or reward scaling ($r_i = N \cdot p_i - 1$).
-- **Deterministic split RNG:** Keep market RNG and per-round flip RNG as independent `u64`-seeded streams to support Common Random Numbers (CRN) paired-seed evaluation.
-- **DOM-first BGA parsing:** BGA's `gamedatas` lags live state (and `notif_cardStacked` compresses card objects in place). Cross-check live DOM/stock managers and maintain card metadata by ID.
+- **Zero-GPU local runtime:** Ship as a self-contained Chrome/Firefox MV3 extension (`extension/`) or bundled ScriptCat userscript (`tools/build_userscript.py`) running single-threaded `wasm32-unknown-unknown` + SIMD128 in a Web Worker. No `SharedArrayBuffer` (BGA omits `COOP`/`COEP` headers), no GPU, no Python runtime, and no localhost server.
+- **Model sizing & search budget:** Size models for maximum Elo ceiling rather than artificial file-size caps, and target progressive Fast -> Mid -> Deep anytime search up to ~13-15 s per turn via chunked, abortable worker slices (`search_start`/`search_step`/`search_cancel`). Note that `tools/extension_safety_check.py` still enforces `MAX_BUNDLE_BYTES = 2 MB` for the current embedded `FTN2` bundle until the extension upgrades to `FTN4`.
+- **Locked WASM inference kernel:** Use `f32x4` SIMD128 with reusable `NnScratch` (`NnScratchV4` in `nn_v4.rs`). `W8A16` quantization is rejected due to weak speedup and value-head error.
+- **Core portability boundary:** Keep `crates/fliptoons-core` at zero external dependencies and free of OS, filesystem, and threading calls so identical rules, neural forward pass, and search compile natively (`fliptoons-cli`, `fliptoons-py`) and to `wasm32`.
+- **Multi-mode & variable player count:** Support 2P/3P/4P+ and all three game modes (Season 1, Season 2, Combined S1+S2 with `MAX_MARKET_SLOTS = 7` at `[3,3,4,7,10,15,15]` vs 5 slots at `[3,4,7,10,15]`) with zero-sum reward scaling $r_i = N \cdot p_i - 1$. Avoid hardcoded 2-player or 5-slot assumptions in encoders, search, or training.
+- **Deterministic split RNG:** Keep market RNG and per-round flip RNG as independent `u64`-seeded `Xoshiro256PlusPlus` streams to enable Common Random Numbers (CRN) paired-seed evaluation.
+- **DOM-first BGA parsing & read-only live testing:** BGA `gamedatas` lags live state and `notif_cardStacked` mutates card objects in place; cross-check live DOM/stock managers and index card metadata by ID. Live BGA testing (including dedicated `chrome-bga-profile`) is strictly read-only (tutorial, spectate, replay harvesting, ranking) and never plays against humans.
 
-## Coding, Verification & Repo Hygiene
+## How It Works
 
-Extends Gemini Web's global preferences with coding-specific standards:
-
-- **Smallest footprint, zero bloat:** Solve the real constraint with the smallest model that makes correct behavior unsurprising. Keep complexity at boundaries (BGA adapters, FFI, serialization); keep core rules and search clean. Never add unsolicited refactors, linters, formatters, or extra dependencies.
-- **Verify before assuming:** Inspect live code, fixtures, and runtime structures before writing code. Never guess card IDs, notification payloads, or BGA DOM selectors.
-- **Relentless verification at the highest affected layer:** Never claim a task is complete until verified against real execution — unit tests for pure logic, BGA fixture replay parity for engine changes, paired-seed CRN tournaments for bot strength, and static safety/metadata checks for browser scripts. Confirm tests actually exercise the target path and cannot pass vacuously (no zero-match runs, empty fixtures, or unexecuted assertions). Test contracts and invariants, not brittle implementation details.
-- **Fix root causes, not symptoms:** When a command or test fails, inspect the underlying state before retrying; never loop on cosmetic tweaks. Audit adjacent call sites to prevent desync.
-- **Comments & documentation:** Default to no comments. Add one (1–4 lines max) only for a non-obvious invariant, BGA quirk, or constraint the code cannot express. Never add new public markdown docs unless explicitly requested; update existing docs only when code makes them factually wrong.
-- **Scratch & commit hygiene:** Keep all plans, research notes, handoff briefs, and temporary scripts inside `.scratch/` (excluded via `.git/info/exclude`, never `.gitignore`). Never leak internal orchestration tokens (wave/phase/task IDs, agent notes) into code, comments, commit messages, or public docs. Use atomic, scoped, plain-language commits (`fix(core): ...`) and stage explicit file paths. Destructive git commands (`reset --hard`, `clean -fd`, `restore .`, branch deletes) require explicit user approval.
-
-## Environment & Tooling (Shared Linux Container)
-
-- **Persistent path:** `/home/spark/repos/fliptoons-bot` persists across Gemini Web sessions.
-- **Installed CLI:** `/home/spark/bin/rg`, `/home/spark/bin/fd`, `git`, `jq`, `node` (v18), `python3` (3.11). Rust (`1.100.1` + `wasm32-unknown-unknown`) is persisted in `/home/spark/.cargo` and `/home/spark/.rustup`. Prepend `export CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" PATH="$HOME/.cargo/bin:$HOME/bin:$PATH"` before invoking `cargo`, `rustc`, `rg`, or `fd`.
-- **Cloud compute CLIs (authenticated in `/home/spark`):** `/home/spark/bin/colab` (`google-colab-cli 0.8.1`, OAuth2 token persisted via `keyrings.alt`) and `/home/spark/.venv/bin/kaggle` (`Kaggle CLI 2.2.5`, token in `/home/spark/.kaggle/access_token`). Always stop Colab sessions (`colab stop -s <name>`) on completion to avoid burning CU.
-- **Network:** HTTPS-only egress; external HTTP requests in shell scripts must set a standard `User-Agent`.
+- **Engine & analytical features (`fliptoons-core`):** Pure-Rust 60-card registry (`CardId` 0..29 Season 1, 30..59 Season 2), deterministic flip/grid scorer, and $O(D)$ closed-form `DeckSummary` (`deck_summary.rs`) feeding `FTN4` observations (`rl_v4.rs`, 147 actions).
+- **Neural stack (`FTN4` active, `FTN2`/`FTN3` legacy):** `FTN4` (`nn_v4.rs` + `training/model_v4.py`, `879,856` standard / `886,867` `K=3` horizon-mixture `f16` params with FiLM mode conditioning) trains via multi-mode Maskable PPO (`training/train_ppo_v4.py` + `VecEnvV4`) and exports `f16` weights (`export_weights_v4.py`) parity-tested against Rust. Legacy `FTN2`/`FTN3` (`rl.rs`, `nn.rs`) remain for the currently embedded WASM weights and `search_v3.rs`.
+- **Search (`search_v3.rs`, `search_mcts.rs`, `solver.rs`):** Anytime search combining full-turn hero branching, CRN `V_after` control variates, Regime-Split presets (`regime-r4-w48`, `regime-r4-w64`, `regime-r3-w48`), World-Coupled Ensemble Max-N PUCT (`search_mcts.rs`), and an exact/MC Final-Market PMF DP solver.
+- **Extension (`extension/` + `fliptoons-wasm`):** `page_hook.js` and `state_tracker.js` observe BGA state/notifications, `content_bridge.js` and `advisor_controller.js` drive chunked `worker.js` WASM sessions, and `board_overlay.js` and `advisor_panel.js` render read-only recommendations.
 
 ## Where Code Lives
 
-- `crates/fliptoons-core/`: Pure-Rust rules engine (zero external deps, `wasm32`-clean, 3.43M Flips/sec).
-- `crates/fliptoons-cli/`: Parity replay (`parity`) and Flip throughput benchmark (`bench-flip`).
-- `crates/fliptoons-py/`: Multi-threaded zero-copy PyO3 `VecEnv` (~510k steps/sec) installed in `/home/spark/.venv`.
-- `training/`: v2 PyTorch Maskable PPO (`train_ppo.py`), `model.py`, `FTN2` `f16` exporter (`export_weights.py`), cloud/local runner (`run_cloud.sh`), and `training/tests/`.
-- `crates/fliptoons-wasm/`: SIMD128 `wasm32` advisor crate embedding `weights/default.bin` (~1.26 MB built).
-- `extension/`: Self-contained MV3 Firefox/Chrome read-only BGA advisor extension (Web Worker + WASM + DOM/notif tracker + overlay).
-- `tools/extension_safety_check.py` & `tools/test_extension_e2e.js`: Static Fair Play verifier and Node 18 WASM E2E fixture replay test.
-- `tools/bga_fliptoons_capture.user.js`: Read-only ScriptCat userscript for lossless BGA gameplay capture (`v0.2.0`). Static check: `node skills/scriptcat-userscript/scripts/check.mjs tools/bga_fliptoons_capture.user.js`.
-- `fixtures/catalog/`: Structured card catalogs (`cards_s1.json`, `cards_s2.json`) and `tools/validate_catalog.py` validator.
-- `fixtures/games/`: Real completed BGA gameplay captures (`fliptoons_play_table_960577811.json`, `fliptoons_play_table_960578538.json` — both 2P Season 2).
-- `fixtures/probes/`: BGA client JS & DOM/gamedatas probes (`fliptoons_probe_tutorial_701920431.json` — includes Season 1 tutorial `gamedatas` and full `fliptoons.js`).
+- `crates/fliptoons-core/src/`: Rules (`card.rs`, `state.rs`, `flip.rs`, `grid.rs`, `deck.rs`, `rng.rs`), closed-form `deck_summary.rs`, `FTN4` (`rl_v4.rs`, `nn_v4.rs`), legacy `FTN2`/`FTN3` (`rl.rs`, `nn.rs`), and search (`search.rs`, `search_v3.rs`, `search_mcts.rs`, `solver.rs`).
+- `crates/fliptoons-cli/src/`: `parity`, `bench-flip`, CRN `bench` (Wilson Elo CIs, regime-split presets), `analyze-replays`, `solve`, `fuzz`, and diagnostics (`diag-disagree`, `diag-b2`, `diag-b5`, `diag-f1`, `diag-f3`, `diag-f6`).
+- `crates/fliptoons-py/src/`: Rayon-parallel zero-copy PyO3 environments (`lib.rs` legacy `VecEnv`; `vec_env_v4.rs` 147-action multi-mode `VecEnvV4`).
+- `crates/fliptoons-wasm/src/`: `wasm-bindgen` (`=0.2.130`) bridge exposing chunked `search_start`/`search_step`/`search_cancel` and embedding `weights/default.bin`.
+- `training/`: Active `FTN4` pipeline (`model_v4.py`, `train_ppo_v4.py`, `export_weights_v4.py`), legacy `v2`/`v3` (`model*.py`, `train_ppo*.py`, `reanalyze_v3.py`, `export_weights.py`), `run_cloud.sh`, and `training/tests/`.
+- `extension/`: Self-contained MV3 Chrome/Firefox read-only advisor (`v0.2.0`) and generated `extension/wasm/` bindings.
+- `tools/`: Fair Play & bundle audit (`extension_safety_check.py`), Node E2E fixture replay (`test_extension_e2e.js`), userscript/zip packager (`build_userscript.py`), lossless BGA capture userscript (`bga_fliptoons_capture.user.js`, `v0.4.1`), and `validate_catalog.py`.
+- `fixtures/`: Verified 60/60 card catalogs (`catalog/cards_s1.json`, `cards_s2.json`), real BGA game captures (`games/`), and BGA client/DOM probe (`probes/`).
 - `skills/`: Repo-local skills (`scriptcat-userscript`, `sctl`, `hck-orchestrate`, `hck-fleet`, `hck-repo-agents-md`, `hck-writing-for-agents`).
 
-## Child-Agent Orchestration & Handoff Protocol
+## Build, Test & Verify
 
-Miles acts as co-overseer and meat proxy between the parent orchestrator session and child sessions sharing `/home/spark/repos/fliptoons-bot`.
-
-- **Always read this file first**, then open only the context pointers relevant to your assigned ticket.
-- **Write durable outputs to disk:** Put detailed investigation reports, parity diffs, or benchmark tables in `.scratch/handoffs/<ticket-slug>.md` instead of pasting walls of text into chat.
-- **Return a tight proxy-ready summary:** End every child session with a concise report citing (1) exact files created/modified and commit SHA (if committed), (2) verification commands run and measured results (pass counts, parity %, timings, Elo/win-rate), (3) pointer to `.scratch/handoffs/<ticket-slug>.md` for details, and (4) any blockers, rule ambiguities, or adjacent bugs spotted.
+- Rust workspace tests (skipping PyO3 crate): `cargo test -p fliptoons-core -p fliptoons-cli -p fliptoons-wasm`
+- SIMD128 WASM build and glue (`wasm-bindgen-cli` must match `Cargo.lock` `0.2.130`):
+  `RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown -p fliptoons-wasm && wasm-bindgen target/wasm32-unknown-unknown/release/fliptoons_wasm.wasm --out-dir extension/wasm --target no-modules --no-typescript`
+- Extension and userscript gates: `python3 tools/extension_safety_check.py`, `node tools/test_extension_e2e.js`, and `node skills/scriptcat-userscript/scripts/check.mjs tools/bga_fliptoons_capture.user.js`
+- Training and catalog checks: `pytest training/tests/` (includes PyTorch-vs-Rust `FTN4` parity) and `python3 tools/validate_catalog.py`
+- Match verification to the affected layer: run BGA replay parity (`fliptoons-cli parity` / `analyze-replays`) for engine rule changes, CRN paired-seed tournaments (`fliptoons-cli bench`) for bot or search strength claims, and the static Fair Play plus E2E checks above for extension or userscript edits.
 
 ## Context Pointers
 
-- **Project goals, compute budget, rejected approaches:** `.scratch/project-brief.md` (read before proposing architecture or training changes).
-- **Verified base rules, FAQ invariants, state/action/NN/search spec:** `.scratch/full-spec.md` (read before implementing `fliptoons-core`, `fliptoons-py`, or `fliptoons-wasm`).
-- **Official rulebook PDF (base game):** `.scratch/FlipToons.pdf` (check when resolving any Season 1 rule ambiguity).
-- **Userscript authoring & static checks:** `skills/scriptcat-userscript/SKILL.md` (read before editing any `.user.js` file).
-- **Writing agent-facing docs or delegation briefs:** `skills/hck-writing-for-agents/SKILL.md`.
-- **Orchestration workflow & model calibration:** `skills/hck-orchestrate/SKILL.md` and `skills/hck-fleet/SKILL.md` (orchestrator sessions only; adapted here to meat-proxied Gemini Web sessions sharing `/home/spark/repos/fliptoons-bot`).
-- **Frozen v2 RL & Search architecture spec (Branch A 85-action, 290k SeatSelfAttn+ResMLP, V_vec, 1D PMF DP, Gumbel-CRN Expectimax):** `.scratch/rl-v2-spec.md` (authoritative for Tickets 4 & 5; supersedes `.scratch/full-spec.md` §3–§6).
-- **Work breakdown & active ticket tracker:** `.scratch/roadmap.md` (read for current milestone, ticket dependencies, and acceptance thresholds).
+- `README.md` — open for end-user installation steps and release artifact layout.
+- `.github/workflows/ci.yml` — open to verify CI Rust/Node/Python versions, `wasm-bindgen-cli` pin, and required gates.
+- `skills/scriptcat-userscript/SKILL.md` — read before editing any `.user.js` file.
+- `skills/sctl/SKILL.md` — read before running browser, CDP, or ScriptCat inspection via `sctl`.
+- `skills/hck-writing-for-agents/SKILL.md` and `skills/hck-repo-agents-md/SKILL.md` — read before revising `AGENTS.md`, skills, or delegation briefs.
+- `skills/hck-orchestrate/SKILL.md` and `skills/hck-fleet/SKILL.md` — read in orchestrator sessions before delegating multi-agent work.
