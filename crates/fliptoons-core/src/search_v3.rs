@@ -39,6 +39,14 @@ pub enum DeepAlgo {
     Puct,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchRegime {
+    Legacy,
+    Regime1Early,
+    Regime2MidLate,
+    Regime3FinalMarket,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SearchV3Config {
     pub fast_budget_ms: f64,
@@ -59,6 +67,16 @@ pub struct SearchV3Config {
     pub puct_worlds: u32,
     pub puct_sims: u32,
     pub puct_fpu_penalty: f64,
+    pub regime_split: bool,
+    pub deep_min_round: u32,
+    pub trigger_p30_thresh: f64,
+    pub regime1_max_cands: usize,
+    pub regime1_worlds: u32,
+    pub regime1_opp_branch: usize,
+    pub regime2_2p_worlds: u32,
+    pub regime2_mp_puct_worlds: u32,
+    pub regime2_mp_puct_sims: u32,
+    pub final_opp_worlds: u32,
 }
 
 impl Default for SearchV3Config {
@@ -82,6 +100,16 @@ impl Default for SearchV3Config {
             puct_worlds: 16,
             puct_sims: 48,
             puct_fpu_penalty: 0.03,
+            regime_split: false,
+            deep_min_round: 4,
+            trigger_p30_thresh: 0.15,
+            regime1_max_cands: 6,
+            regime1_worlds: 16,
+            regime1_opp_branch: 3,
+            regime2_2p_worlds: 48,
+            regime2_mp_puct_worlds: 32,
+            regime2_mp_puct_sims: 16,
+            final_opp_worlds: 0,
         }
     }
 }
@@ -97,11 +125,65 @@ impl SearchV3Config {
         }
     }
 
+    /// Regime-Split production preset: R1–R3 Current-Round bounded search (W=16 or W=1 det),
+    /// R4+ (or p_any_triggers_30 >= 0.15) 2P flat TwoRound W=48 / 3P-4P Mid-PUCT W=32 s=16,
+    /// Final Market 0-opp exact/MC PMF DP and >0-opp W=32 Current-Round Max-N.
+    pub fn regime_split_r4_w48() -> Self {
+        Self {
+            fast_budget_ms: 400.0,
+            max_budget_ms: 2_500.0,
+            fast_worlds: 16,
+            tau_phase: 0.005,
+            m0_crn: 8.0,
+            max_deep_worlds: 48,
+            puct_c: 0.65,
+            puct_worlds: 32,
+            puct_sims: 16,
+            puct_fpu_penalty: 0.03,
+            regime_split: true,
+            deep_min_round: 4,
+            trigger_p30_thresh: 0.15,
+            regime1_max_cands: 6,
+            regime1_worlds: 16,
+            regime1_opp_branch: 3,
+            regime2_2p_worlds: 48,
+            regime2_mp_puct_worlds: 32,
+            regime2_mp_puct_sims: 16,
+            final_opp_worlds: 32,
+            ..Self::default()
+        }
+    }
+
+    /// Higher-world Regime-Split preset: R4+ 2P flat TwoRound W=64 / 3P-4P Mid-PUCT W=48 s=16.
+    pub fn regime_split_r4_w64() -> Self {
+        Self {
+            max_deep_worlds: 64,
+            puct_worlds: 48,
+            regime2_2p_worlds: 64,
+            regime2_mp_puct_worlds: 48,
+            ..Self::regime_split_r4_w48()
+        }
+    }
+
+    /// Earlier-escalation Regime-Split preset: enters Regime 2 at R3+ (deep_min_round = 3).
+    pub fn regime_split_r3_w48() -> Self {
+        Self {
+            deep_min_round: 3,
+            ..Self::regime_split_r4_w48()
+        }
+    }
+
     #[inline]
     pub fn allows_deep(&self) -> bool {
-        let has_deep_work = match self.deep_algo {
-            DeepAlgo::TwoRound => self.max_deep_worlds > 0,
-            DeepAlgo::Puct => self.puct_worlds > 0 && self.puct_sims > 0,
+        let has_deep_work = if self.regime_split {
+            self.regime2_2p_worlds > 0
+                || (self.regime2_mp_puct_worlds > 0 && self.regime2_mp_puct_sims > 0)
+                || self.final_opp_worlds > 0
+        } else {
+            match self.deep_algo {
+                DeepAlgo::TwoRound => self.max_deep_worlds > 0,
+                DeepAlgo::Puct => self.puct_worlds > 0 && self.puct_sims > 0,
+            }
         };
         has_deep_work && self.max_budget_ms > self.fast_budget_ms
     }
@@ -1289,27 +1371,25 @@ fn rollout_to_afterstate_batched(
     }
 }
 
-/// Evaluates `V_after(s_after)` in batches for all `Phase::Flip` states, and Final-Flip PMF DP
-/// for `Phase::FinalFlip` / `Phase::GameOver` states.
-fn eval_afterstates_batched(
+/// Evaluates `V_after(s_after)` across all seats in batches for `Phase::Flip` states, and
+/// Final-Flip PMF DP for `Phase::FinalFlip` / `Phase::GameOver` states.
+fn eval_afterstates_batched_all_seats(
     states: &[GameState],
     world_seeds: &[u64],
     registry: &CardRegistry,
     net: &PolicyValueNet,
-    hero: usize,
     mc_flips: u32,
     nn_evals: &mut u32,
-) -> Vec<f64> {
+) -> Vec<[f64; MAX_PLAYERS]> {
     let n_total = states.len();
-    let mut vals = vec![0.0f64; n_total];
+    let mut vals = vec![[0.0f64; MAX_PLAYERS]; n_total];
     let mut nn_indices = Vec::with_capacity(n_total);
 
     for (i, st) in states.iter().enumerate() {
         if matches!(st.phase, Phase::FinalFlip | Phase::GameOver) {
-            vals[i] = evaluate_final_state_win_prob(
+            vals[i] = evaluate_final_state_win_probs(
                 st,
                 registry,
-                hero,
                 mc_flips,
                 splitmix64(world_seeds[i] ^ 0xF1A1_E001),
             );
@@ -1342,12 +1422,145 @@ fn eval_afterstates_batched(
         *nn_evals += b as u32;
 
         for (bi, &idx) in chunk.iter().enumerate() {
+            let n = states[idx].num_players as usize;
             // encode_afterstate_observation uses perspective_seat = 0 (canonical seat order).
-            vals[idx] = out_v_after[bi * MAX_PLAYERS + hero] as f64;
+            for s in 0..n {
+                vals[idx][s] = out_v_after[bi * MAX_PLAYERS + s] as f64;
+            }
         }
     }
 
     vals
+}
+
+/// Evaluates `V_after(s_after)` for `hero` in batches for all `Phase::Flip` states, and
+/// Final-Flip PMF DP for `Phase::FinalFlip` / `Phase::GameOver` states.
+fn eval_afterstates_batched(
+    states: &[GameState],
+    world_seeds: &[u64],
+    registry: &CardRegistry,
+    net: &PolicyValueNet,
+    hero: usize,
+    mc_flips: u32,
+    nn_evals: &mut u32,
+) -> Vec<f64> {
+    eval_afterstates_batched_all_seats(states, world_seeds, registry, net, mc_flips, nn_evals)
+        .into_iter()
+        .map(|v| v[hero])
+        .collect()
+}
+
+/// Fast deterministic CRN estimate of `P(any seat scores >= 30 on next Flip)`, including
+/// Critic's Choice bonus, used for Regime 1 vs Regime 2 escalation.
+fn estimate_p_any_triggers_30(
+    state: &GameState,
+    registry: &CardRegistry,
+    seed: u64,
+) -> f64 {
+    const SAMPLES: u32 = 64;
+    let n = state.num_players as usize;
+    let market = state.active_market();
+    let base_seed = splitmix64(seed ^ 0x3030_F119);
+    let mut p_none = 1.0f64;
+    for s in 0..n {
+        let deck = build_owned_deck(state, s);
+        let has_cc = state.critics_choice == Some(s as u8);
+        let mut ge30 = 0u32;
+        for w in 0..SAMPLES {
+            let mut d = deck;
+            priority_key_shuffle_deck(&mut d, base_seed, w, state.round.saturating_add(1), s);
+            let fame = eval_single_deck_flip_fame(
+                registry,
+                &d,
+                &state.players[s].dismissed,
+                market,
+                has_cc,
+            );
+            if fame >= FINAL_FLIP_THRESHOLD {
+                ge30 += 1;
+            }
+        }
+        let p_s = (ge30 as f64) / (SAMPLES as f64);
+        p_none *= 1.0 - p_s;
+    }
+    (1.0 - p_none).clamp(0.0, 1.0)
+}
+
+/// Returns `true` when Hero is the last actor in the Market round and no candidate path can
+/// draw or reveal unseen cards from `toon_deck`, making `W = 1` exact and deterministic.
+fn has_no_unseen_reveals_for_last_actor(
+    state: &GameState,
+    candidates: &[RootCandV3],
+) -> bool {
+    if count_opponents_yet_to_act(state) > 0 {
+        return false;
+    }
+    if state.toon_deck.is_empty() {
+        return true;
+    }
+    if state.active_market().iter().any(|slot| slot.is_none()) {
+        return false;
+    }
+    for c in candidates {
+        if matches!(
+            c.root_action,
+            Action::HireMarketSlot(_)
+                | Action::CrowChoose(Some(_))
+                | Action::HorseDiscardSlot(_)
+                | Action::PigPlaceInDeck(None)
+        ) {
+            return false;
+        }
+    }
+    let hero = state.active_player as usize;
+    if state.players[hero].actions_remaining >= 2 {
+        let spend = state.players[hero].spendable_fame;
+        for slot in 0..state.market_slot_count() {
+            if state.market[slot].is_some() && state.market_price(slot) <= spend {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` when at least one opponent yet to act can afford a currently available market
+/// card and Hero's candidate set includes a market hire, indicating shared-market contention.
+fn is_shared_market_contested(
+    state: &GameState,
+    candidates: &[RootCandV3],
+) -> bool {
+    if count_opponents_yet_to_act(state) == 0 {
+        return false;
+    }
+    let hero_considers_market = candidates.iter().any(|c| {
+        matches!(
+            c.root_action,
+            Action::HireMarketSlot(_) | Action::CrowChoose(Some(_))
+        )
+    });
+    if !hero_considers_market {
+        return false;
+    }
+    let Some(min_cost) = (0..state.market_slot_count())
+        .filter(|&slot| state.market[slot].is_some())
+        .map(|slot| state.market_price(slot))
+        .min()
+    else {
+        return false;
+    };
+    let hero = state.active_player as usize;
+    let n = state.num_players as usize;
+    for s in 0..n {
+        if s != hero
+            && !state.players[s].acted_this_market
+            && state.players[s].actions_remaining > 0
+            && state.players[s].spendable_fame >= min_cost
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Evaluates `V_dec(s')` in batches at decision states (rotated back to absolute `hero`).
@@ -1558,6 +1771,10 @@ pub struct SearchSessionV3 {
     is_final_market: bool,
     opps_yet_to_act: usize,
     use_final_pmf_branch: bool,
+    regime: SearchRegime,
+    p_any_triggers_30: f64,
+    deterministic_no_reveals: bool,
+    market_contested: bool,
     all_final_exact: bool,
     base_independent: bool,
 
@@ -1598,6 +1815,24 @@ impl SearchSessionV3 {
         let is_final_market = is_final_market_turn(&sanitized_root);
         let opps_yet_to_act = count_opponents_yet_to_act(&sanitized_root);
         let base_independent = final_flips_are_independent(&sanitized_root);
+        let p_any_triggers_30 = if is_final_market {
+            1.0
+        } else if config.regime_split && sanitized_root.round < config.deep_min_round {
+            estimate_p_any_triggers_30(&sanitized_root, registry, seed)
+        } else {
+            0.0
+        };
+        let regime = if !config.regime_split {
+            SearchRegime::Legacy
+        } else if is_final_market {
+            SearchRegime::Regime3FinalMarket
+        } else if sanitized_root.round < config.deep_min_round
+            && p_any_triggers_30 < config.trigger_p30_thresh
+        {
+            SearchRegime::Regime1Early
+        } else {
+            SearchRegime::Regime2MidLate
+        };
 
         let hero_deck = build_owned_deck(&sanitized_root, hero as usize);
         let current_flip_stats = evaluate_deck_flip_ev(
@@ -1658,6 +1893,10 @@ impl SearchSessionV3 {
                 is_final_market,
                 opps_yet_to_act,
                 use_final_pmf_branch: false,
+                regime,
+                p_any_triggers_30,
+                deterministic_no_reveals: true,
+                market_contested: false,
                 all_final_exact: true,
                 base_independent,
                 v_vec,
@@ -1701,11 +1940,16 @@ impl SearchSessionV3 {
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        let mut kept: Vec<(Action, f32, bool)> = Vec::with_capacity(10);
+        let max_root_cands = if regime == SearchRegime::Regime1Early {
+            config.regime1_max_cands.max(1)
+        } else {
+            10
+        };
+        let mut kept: Vec<(Action, f32, bool)> = Vec::with_capacity(max_root_cands);
         let mut cum_mass = 0.0f32;
         for &(act, p, forced) in &scored {
-            let need_min = kept.len() < 3;
-            let in_nucleus = kept.len() < 10 && (cum_mass < 0.992 || p >= 0.002);
+            let need_min = kept.len() < 3.min(max_root_cands);
+            let in_nucleus = kept.len() < max_root_cands && (cum_mass < 0.992 || p >= 0.002);
             if need_min || in_nucleus {
                 kept.push((act, p, forced));
                 cum_mass += p;
@@ -1756,6 +2000,10 @@ impl SearchSessionV3 {
         }
 
         let use_final_pmf_branch = is_final_market && opps_yet_to_act == 0;
+        let deterministic_no_reveals = regime == SearchRegime::Regime1Early
+            && has_no_unseen_reveals_for_last_actor(&sanitized_root, &candidates);
+        let market_contested = regime == SearchRegime::Regime1Early
+            && is_shared_market_contested(&sanitized_root, &candidates);
 
         Self {
             sanitized_root,
@@ -1766,6 +2014,10 @@ impl SearchSessionV3 {
             is_final_market,
             opps_yet_to_act,
             use_final_pmf_branch,
+            regime,
+            p_any_triggers_30,
+            deterministic_no_reveals,
+            market_contested,
             all_final_exact: false,
             base_independent,
             v_vec,
@@ -1805,33 +2057,125 @@ impl SearchSessionV3 {
         self.deep_worlds_done
     }
 
+    pub fn regime(&self) -> SearchRegime {
+        self.regime
+    }
+
+    pub fn p_any_triggers_30(&self) -> f64 {
+        self.p_any_triggers_30
+    }
+
+    pub fn is_deterministic_no_reveals(&self) -> bool {
+        self.deterministic_no_reveals
+    }
+
+    #[inline]
+    fn effective_fast_worlds(&self) -> u32 {
+        match self.regime {
+            SearchRegime::Regime1Early => {
+                if self.deterministic_no_reveals {
+                    1
+                } else {
+                    self.config.regime1_worlds.max(1)
+                }
+            }
+            _ => self.config.fast_worlds.max(1),
+        }
+    }
+
+    #[inline]
+    fn allows_deep_session(&self) -> bool {
+        match self.regime {
+            SearchRegime::Regime1Early => false,
+            SearchRegime::Regime2MidLate => {
+                self.config.max_budget_ms > self.config.fast_budget_ms
+                    && if self.num_players <= 2 {
+                        self.config.regime2_2p_worlds > 0
+                    } else {
+                        self.config.regime2_mp_puct_worlds > 0
+                            && self.config.regime2_mp_puct_sims > 0
+                    }
+            }
+            SearchRegime::Regime3FinalMarket => {
+                self.config.max_budget_ms > self.config.fast_budget_ms
+                    && (self.use_final_pmf_branch || self.effective_two_round_worlds() > 0)
+            }
+            SearchRegime::Legacy => self.config.allows_deep(),
+        }
+    }
+
     #[inline]
     fn use_puct_deep(&self) -> bool {
-        self.config.deep_algo == DeepAlgo::Puct
-            && !(self.is_final_market && self.opps_yet_to_act > 0)
+        match self.regime {
+            SearchRegime::Regime1Early | SearchRegime::Regime3FinalMarket => false,
+            SearchRegime::Regime2MidLate => self.num_players >= 3,
+            SearchRegime::Legacy => {
+                self.config.deep_algo == DeepAlgo::Puct
+                    && !(self.is_final_market && self.opps_yet_to_act > 0)
+            }
+        }
+    }
+
+    #[inline]
+    fn effective_puct_worlds(&self) -> u32 {
+        match self.regime {
+            SearchRegime::Regime2MidLate => self.config.regime2_mp_puct_worlds,
+            _ => self.config.puct_worlds,
+        }
+    }
+
+    #[inline]
+    fn effective_puct_sims(&self) -> u32 {
+        match self.regime {
+            SearchRegime::Regime2MidLate => self.config.regime2_mp_puct_sims,
+            _ => self.config.puct_sims,
+        }
+    }
+
+    #[inline]
+    fn should_branch_next_opp(&self) -> bool {
+        self.regime == SearchRegime::Regime1Early
+            && self.config.regime1_opp_branch > 1
+            && self.market_contested
     }
 
     #[inline]
     fn effective_two_round_worlds(&self) -> u32 {
-        if self.config.deep_algo == DeepAlgo::Puct
-            && self.is_final_market
-            && self.opps_yet_to_act > 0
-        {
-            let target = if self.config.puct_worlds <= 16 {
-                64
-            } else {
-                self.config.max_deep_worlds.max(64)
-            };
-            if self.config.max_deep_worlds > 0 {
-                self.config
-                    .max_deep_worlds
-                    .min(target)
-                    .max(self.config.puct_worlds)
-            } else {
-                target.max(self.config.puct_worlds)
+        match self.regime {
+            SearchRegime::Regime1Early => 0,
+            SearchRegime::Regime2MidLate => self.config.regime2_2p_worlds,
+            SearchRegime::Regime3FinalMarket => {
+                if self.config.final_opp_worlds > 0 {
+                    self.config.final_opp_worlds
+                } else {
+                    32
+                }
             }
-        } else {
-            self.config.max_deep_worlds
+            SearchRegime::Legacy => {
+                if self.config.deep_algo == DeepAlgo::Puct
+                    && self.is_final_market
+                    && self.opps_yet_to_act > 0
+                {
+                    if self.config.final_opp_worlds > 0 {
+                        return self.config.final_opp_worlds;
+                    }
+                    let target = if self.config.puct_worlds <= 16 {
+                        64
+                    } else {
+                        self.config.max_deep_worlds.max(64)
+                    };
+                    if self.config.max_deep_worlds > 0 {
+                        self.config
+                            .max_deep_worlds
+                            .min(target)
+                            .max(self.config.puct_worlds)
+                    } else {
+                        target.max(self.config.puct_worlds)
+                    }
+                } else {
+                    self.config.max_deep_worlds
+                }
+            }
         }
     }
 
@@ -1839,13 +2183,13 @@ impl SearchSessionV3 {
         if self.done {
             return 1.0;
         }
-        if !self.config.allows_deep() || (self.use_final_pmf_branch && self.all_final_exact) {
-            let target = self.config.fast_worlds.max(1) as f64;
+        if !self.allows_deep_session() || (self.use_final_pmf_branch && self.all_final_exact) {
+            let target = self.effective_fast_worlds() as f64;
             return ((self.fast_worlds_done as f64) / target).clamp(0.0, 0.99);
         }
         match self.phase {
             SearchV3Phase::Fast => {
-                let target = self.config.fast_worlds.max(1) as f64;
+                let target = self.effective_fast_worlds() as f64;
                 0.20 * ((self.fast_worlds_done as f64) / target).clamp(0.0, 1.0)
             }
             SearchV3Phase::Deep => {
@@ -1853,14 +2197,14 @@ impl SearchSessionV3 {
                     let frac = (self.final_mc_stage_idx as f64) / (DEEP_FINAL_MC_STAGES.len() as f64);
                     (0.20 + 0.80 * frac).clamp(0.20, 0.99)
                 } else if self.use_puct_deep() {
-                    let w_target = self.config.puct_worlds.max(1) as f64;
+                    let w_target = self.effective_puct_worlds().max(1) as f64;
                     let w_frac = ((self.deep_worlds_done as f64) / w_target).clamp(0.0, 1.0);
                     let s_done = self
                         .puct_ensemble
                         .as_ref()
                         .map(|e| e.sims_done())
                         .unwrap_or(0) as f64;
-                    let s_target = self.config.puct_sims.max(1) as f64;
+                    let s_target = self.effective_puct_sims().max(1) as f64;
                     let s_frac = (s_done / s_target).clamp(0.0, 1.0);
                     (0.20 + 0.15 * w_frac + 0.65 * s_frac).clamp(0.20, 0.99)
                 } else {
@@ -1872,16 +2216,19 @@ impl SearchSessionV3 {
     }
 
     fn effective_tau_phase(&self) -> f64 {
-        if self.use_final_pmf_branch || is_special_subphase(self.sanitized_root.subphase) {
+        if self.regime == SearchRegime::Regime1Early
+            || self.use_final_pmf_branch
+            || is_special_subphase(self.sanitized_root.subphase)
+        {
             0.0
         } else if self.phase == SearchV3Phase::Deep
             && (self.deep_worlds_done >= 32
                 || (self.use_puct_deep() && self.puct_ensemble.is_some()))
         {
-            if self.sanitized_root.round <= 3 {
-                self.config.tau_phase.min(0.003)
-            } else {
+            if self.regime == SearchRegime::Regime2MidLate || self.sanitized_root.round > 3 {
                 0.0
+            } else {
+                self.config.tau_phase.min(0.003)
             }
         } else {
             self.config.tau_phase
@@ -2276,31 +2623,163 @@ impl SearchSessionV3 {
         }
 
         // 1. Direct slots (hero's turn already ended): roll opponents to s_after and eval V_after.
+        // In Regime 1 with shared-market contention, branch top-B next-opp actions via Max-N.
         if !direct_slots.is_empty() {
             let mut dir_rls: Vec<RlState> =
                 direct_slots.iter().map(|&idx| rls[idx].clone()).collect();
             let dir_ws: Vec<u64> = direct_slots.iter().map(|&idx| world_seeds[idx]).collect();
-            rollout_to_afterstate_batched(
-                &mut dir_rls,
-                &dir_ws,
-                registry,
-                net,
-                0.0,
-                &mut self.nn_evals,
-            );
-            let dir_games: Vec<GameState> = dir_rls.iter().map(|r| r.game).collect();
-            let dir_vals = eval_afterstates_batched(
-                &dir_games,
-                &dir_ws,
-                registry,
-                net,
-                hero,
-                FAST_FINAL_MC_FLIPS,
-                &mut self.nn_evals,
-            );
-            for (di, &idx) in direct_slots.iter().enumerate() {
-                after_games[idx] = dir_games[di];
-                vals[idx] = dir_vals[di];
+            if self.should_branch_next_opp() {
+                let opp_b = self.config.regime1_opp_branch.max(2);
+                let mut opp_dec_slots = Vec::new();
+                let mut term_dir_slots = Vec::new();
+                for (di, rl) in dir_rls.iter_mut().enumerate() {
+                    let stopped = advance_until_decision_or_flip(rl, registry);
+                    if !stopped
+                        && rl.game.phase == Phase::Market
+                        && rl.game.active_player != self.hero
+                    {
+                        opp_dec_slots.push(di);
+                    } else {
+                        term_dir_slots.push(di);
+                    }
+                }
+                if !term_dir_slots.is_empty() {
+                    let mut trls: Vec<RlState> =
+                        term_dir_slots.iter().map(|&di| dir_rls[di].clone()).collect();
+                    let tws: Vec<u64> = term_dir_slots.iter().map(|&di| dir_ws[di]).collect();
+                    rollout_to_afterstate_batched(&mut trls, &tws, registry, net, 0.0, &mut self.nn_evals);
+                    let tgames: Vec<GameState> = trls.iter().map(|r| r.game).collect();
+                    let tvals = eval_afterstates_batched(
+                        &tgames,
+                        &tws,
+                        registry,
+                        net,
+                        hero,
+                        FAST_FINAL_MC_FLIPS,
+                        &mut self.nn_evals,
+                    );
+                    for (ti, &di) in term_dir_slots.iter().enumerate() {
+                        let idx = direct_slots[di];
+                        after_games[idx] = tgames[ti];
+                        vals[idx] = tvals[ti];
+                    }
+                }
+                if !opp_dec_slots.is_empty() {
+                    let mut opp_branch_rls: Vec<RlState> = Vec::with_capacity(opp_dec_slots.len() * opp_b);
+                    let mut opp_branch_ws: Vec<u64> = Vec::with_capacity(opp_dec_slots.len() * opp_b);
+                    let mut opp_slot_entries: Vec<(usize, usize, Vec<usize>)> =
+                        Vec::with_capacity(opp_dec_slots.len());
+
+                    for chunk in opp_dec_slots.chunks(MAX_NN_BATCH) {
+                        let b = chunk.len();
+                        let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+                        let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
+                        let mut batch_sm = vec![false; b * MAX_PLAYERS];
+                        let mut batch_subs = Vec::with_capacity(b);
+                        let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
+                        for (bi, &di) in chunk.iter().enumerate() {
+                            let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                            let mut xg = [0.0f32; F_GLOBAL];
+                            let mut sm = [false; MAX_PLAYERS];
+                            dir_rls[di].encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                            let flat_s = &mut batch_xs
+                                [bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                            for s in 0..MAX_PLAYERS {
+                                flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                            }
+                            batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
+                            batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
+                            batch_subs.push(dir_rls[di].rl_subphase());
+                            dir_rls[di].fill_action_mask(registry, &mut batch_masks[bi]);
+                        }
+                        let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+                        let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
+                        net.forward_batch(
+                            &batch_xs,
+                            &batch_xg,
+                            &batch_sm,
+                            &batch_subs,
+                            b,
+                            &mut out_logits,
+                            &mut out_v,
+                        );
+                        self.nn_evals += b as u32;
+
+                        for (bi, &di) in chunk.iter().enumerate() {
+                            let mut logits = [0.0f32; NUM_ACTIONS];
+                            logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
+                            let probs = legal_softmax(&logits, &batch_masks[bi]);
+                            let top = select_top_k_with_pass(&probs, &batch_masks[bi], opp_b);
+                            let opp_seat = dir_rls[di].game.active_player as usize;
+                            let mut b_indices = Vec::with_capacity(top.len());
+                            for (act_id, _) in top {
+                                let mut child = dir_rls[di].clone();
+                                if child.apply_single_canonical_action(registry, act_id).is_ok() {
+                                    b_indices.push(opp_branch_rls.len());
+                                    opp_branch_rls.push(child);
+                                    opp_branch_ws.push(dir_ws[di]);
+                                }
+                            }
+                            opp_slot_entries.push((direct_slots[di], opp_seat, b_indices));
+                        }
+                    }
+
+                    rollout_to_afterstate_batched(
+                        &mut opp_branch_rls,
+                        &opp_branch_ws,
+                        registry,
+                        net,
+                        0.0,
+                        &mut self.nn_evals,
+                    );
+                    let ob_games: Vec<GameState> = opp_branch_rls.iter().map(|r| r.game).collect();
+                    let ob_vals = eval_afterstates_batched_all_seats(
+                        &ob_games,
+                        &opp_branch_ws,
+                        registry,
+                        net,
+                        FAST_FINAL_MC_FLIPS,
+                        &mut self.nn_evals,
+                    );
+                    for (idx, opp_seat, b_indices) in opp_slot_entries {
+                        if b_indices.is_empty() {
+                            continue;
+                        }
+                        let mut best_b = b_indices[0];
+                        let mut best_opp_v = ob_vals[best_b][opp_seat];
+                        for &b_idx in b_indices.iter().skip(1) {
+                            if ob_vals[b_idx][opp_seat] > best_opp_v {
+                                best_opp_v = ob_vals[b_idx][opp_seat];
+                                best_b = b_idx;
+                            }
+                        }
+                        after_games[idx] = ob_games[best_b];
+                        vals[idx] = ob_vals[best_b][hero];
+                    }
+                }
+            } else {
+                rollout_to_afterstate_batched(
+                    &mut dir_rls,
+                    &dir_ws,
+                    registry,
+                    net,
+                    0.0,
+                    &mut self.nn_evals,
+                );
+                let dir_games: Vec<GameState> = dir_rls.iter().map(|r| r.game).collect();
+                let dir_vals = eval_afterstates_batched(
+                    &dir_games,
+                    &dir_ws,
+                    registry,
+                    net,
+                    hero,
+                    FAST_FINAL_MC_FLIPS,
+                    &mut self.nn_evals,
+                );
+                for (di, &idx) in direct_slots.iter().enumerate() {
+                    after_games[idx] = dir_games[di];
+                    vals[idx] = dir_vals[di];
+                }
             }
         }
 
@@ -2422,7 +2901,6 @@ impl SearchSessionV3 {
                 &mut self.nn_evals,
             );
 
-            let tau_soft = self.config.tau_soft.max(1e-6);
             let mut rep_slot_for_cand: Vec<Option<usize>> = vec![None; self.candidates.len()];
             for (idx, entries) in slot_branches {
                 if entries.is_empty() {
@@ -2451,23 +2929,9 @@ impl SearchSessionV3 {
                     }
                 }
 
-                if self.is_final_market {
-                    vals[idx] = max_v;
-                } else {
-                    let mut z = 0.0f64;
-                    let mut num = 0.0f64;
-                    for &(b_idx, _, pr) in &entries {
-                        let v = branch_vals[b_idx];
-                        let w = pr * ((v - max_v) / tau_soft).exp();
-                        z += w;
-                        num += w * v;
-                    }
-                    vals[idx] = if z > 0.0 && z.is_finite() {
-                        num / z
-                    } else {
-                        max_v
-                    };
-                }
+                // Use exact V_after of the selected best_b afterstate so Phase B's CV anchor
+                // matches after_games[idx] with zero soft-avg bias against 1-branch Pass.
+                vals[idx] = max_v;
             }
 
             // Write the searched best 2nd action (pooled mean across evaluated worlds) into pv_actions
@@ -3049,10 +3513,11 @@ impl SearchSessionV3 {
 
 
     fn puct_stage1_sims(&self) -> u32 {
+        let sims = self.effective_puct_sims();
         if !self.config.deep_halving {
-            return self.config.puct_sims;
+            return sims;
         }
-        (self.config.puct_sims / 3).max(8).min(self.config.puct_sims)
+        (sims / 3).max(8).min(sims)
     }
 
     fn run_puct_init_chunk(&mut self, registry: &CardRegistry, net: &PolicyValueNet, n_worlds: u32) {
@@ -3266,7 +3731,7 @@ impl SearchSessionV3 {
         }
         self.deep_worlds_done += n_worlds;
 
-        if self.deep_worlds_done >= self.config.puct_worlds
+        if self.deep_worlds_done >= self.effective_puct_worlds()
             && self.puct_ensemble.as_ref().map(|e| e.active_tree_count()).unwrap_or(0) == 0
         {
             self.done = true;
@@ -3276,7 +3741,7 @@ impl SearchSessionV3 {
     fn run_puct_sims_chunk(&mut self, registry: &CardRegistry, net: &PolicyValueNet) {
         let hero = self.hero as usize;
         let stage1_sims = self.puct_stage1_sims();
-        let target_sims = self.config.puct_sims;
+        let target_sims = self.effective_puct_sims();
 
         let (sims_done, active_trees) = match self.puct_ensemble.as_ref() {
             Some(ens) => (ens.sims_done(), ens.active_tree_count()),
@@ -3347,22 +3812,23 @@ impl SearchSessionV3 {
 
         match self.phase {
             SearchV3Phase::Fast => {
+                let target_fast = self.effective_fast_worlds();
                 if self.use_final_pmf_branch {
                     self.run_final_pmf_stage(registry, net, FAST_FINAL_MC_FLIPS);
-                    self.fast_worlds_done = self.config.fast_worlds.max(1);
+                    self.fast_worlds_done = target_fast;
                     fast_just_finished = true;
-                    if self.all_final_exact || !self.config.allows_deep() {
+                    if self.all_final_exact || !self.allows_deep_session() {
                         self.done = true;
                     } else {
                         self.promote_to_deep();
                     }
                 } else {
-                    let rem = self.config.fast_worlds.saturating_sub(self.fast_worlds_done);
+                    let rem = target_fast.saturating_sub(self.fast_worlds_done);
                     let take = rem.min(FAST_WORLDS_PER_UNIT).max(1);
                     self.run_fast_worlds_chunk(registry, net, take);
-                    if self.fast_worlds_done >= self.config.fast_worlds {
+                    if self.fast_worlds_done >= target_fast {
                         fast_just_finished = true;
-                        if self.config.allows_deep() {
+                        if self.allows_deep_session() {
                             self.promote_to_deep();
                         } else {
                             self.done = true;
@@ -3382,8 +3848,9 @@ impl SearchSessionV3 {
                         self.done = true;
                     }
                 } else if self.use_puct_deep() {
-                    if self.deep_worlds_done < self.config.puct_worlds {
-                        let rem = self.config.puct_worlds.saturating_sub(self.deep_worlds_done);
+                    let puct_w = self.effective_puct_worlds();
+                    if self.deep_worlds_done < puct_w {
+                        let rem = puct_w.saturating_sub(self.deep_worlds_done);
                         let take = rem.min(PUCT_INIT_WORLDS_PER_UNIT).max(1);
                         self.run_puct_init_chunk(registry, net, take);
                     } else {
@@ -3448,7 +3915,7 @@ impl SearchSessionV3 {
                 && total_elapsed >= self.config.fast_budget_ms
             {
                 last.fast_just_finished = true;
-                if self.config.allows_deep() && !(self.use_final_pmf_branch && self.all_final_exact) {
+                if self.allows_deep_session() && !(self.use_final_pmf_branch && self.all_final_exact) {
                     self.promote_to_deep();
                     last.phase = SearchV3Phase::Fast;
                     last.progress = self.progress();
@@ -4685,4 +5152,130 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn regime_split_routes_early_mid_late_final_and_is_deterministic() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v3();
+
+        // 1. Round 1 (low p_any_triggers_30): Regime 1 early bounded search, <= 6 cands, tau=0, no Deep Pass.
+        let mut st_r1 = advance_to_market(&reg, 2, 1101);
+        st_r1.round = 1;
+        let cfg_r4 = SearchV3Config::regime_split_r4_w48();
+        let mut sess_r1 = SearchSessionV3::new(&st_r1, &reg, &net, cfg_r4, 4242);
+        assert_eq!(sess_r1.regime(), SearchRegime::Regime1Early);
+        assert!(sess_r1.p_any_triggers_30() < cfg_r4.trigger_p30_thresh);
+        assert!(
+            sess_r1.candidates.len() <= cfg_r4.regime1_max_cands + 4,
+            "Regime 1 caps non-forced nucleus candidates at 6"
+        );
+        assert_eq!(sess_r1.effective_tau_phase(), 0.0);
+        assert!(!sess_r1.allows_deep_session());
+        while !sess_r1.is_done() {
+            sess_r1.step_unit(&reg, &net);
+        }
+        assert_eq!(sess_r1.phase(), SearchV3Phase::Fast);
+        assert_eq!(sess_r1.deep_worlds_done(), 0);
+        let snap1 = sess_r1.snapshot();
+        let snap2 = advise_search_v3(&st_r1, &reg, &net, &cfg_r4, 4242);
+        assert_eq!(snap1.nn_evals, snap2.nn_evals);
+        assert_eq!(snap1.candidates[0].actions, snap2.candidates[0].actions);
+        assert_eq!(
+            snap1.candidates[0].win_prob.to_bits(),
+            snap2.candidates[0].win_prob.to_bits()
+        );
+
+        // 2. Round 3 with R3+ preset: 2P -> Regime 2 flat TwoRound W=48; 3P -> Regime 2 Mid-PUCT W=32 s=16.
+        let mut st_r3_2p = st_r1;
+        st_r3_2p.round = 3;
+        let cfg_r3 = SearchV3Config::regime_split_r3_w48();
+        let sess_r3_2p = SearchSessionV3::new(&st_r3_2p, &reg, &net, cfg_r3, 4243);
+        assert_eq!(sess_r3_2p.regime(), SearchRegime::Regime2MidLate);
+        assert!(sess_r3_2p.allows_deep_session());
+        assert!(!sess_r3_2p.use_puct_deep());
+        assert_eq!(sess_r3_2p.effective_two_round_worlds(), 48);
+
+        let mut st_r4_3p = advance_to_market(&reg, 3, 1102);
+        st_r4_3p.round = 4;
+        let sess_r4_3p = SearchSessionV3::new(&st_r4_3p, &reg, &net, cfg_r4, 4244);
+        assert_eq!(sess_r4_3p.regime(), SearchRegime::Regime2MidLate);
+        assert!(sess_r4_3p.allows_deep_session());
+        assert!(sess_r4_3p.use_puct_deep());
+        assert_eq!(sess_r4_3p.effective_puct_worlds(), 32);
+        assert_eq!(sess_r4_3p.effective_puct_sims(), 16);
+
+        let cfg_r4_w64 = SearchV3Config::regime_split_r4_w64();
+        let sess_r4_2p_w64 = SearchSessionV3::new(&st_r3_2p, &reg, &net, cfg_r4_w64, 4245);
+        assert_eq!(sess_r4_2p_w64.regime(), SearchRegime::Regime1Early);
+        let mut st_r4_2p = st_r3_2p;
+        st_r4_2p.round = 4;
+        let sess_r4_2p = SearchSessionV3::new(&st_r4_2p, &reg, &net, cfg_r4_w64, 4246);
+        assert_eq!(sess_r4_2p.regime(), SearchRegime::Regime2MidLate);
+        assert_eq!(sess_r4_2p.effective_two_round_worlds(), 64);
+
+        // 3. Early-round escalation when p_any_triggers_30 >= 0.15 (stacked high-Fame deck).
+        let mut st_hot = advance_to_market(&reg, 2, 1103);
+        st_hot.round = 2;
+        st_hot.players[0].deck.clear();
+        st_hot.players[0].grid.clear();
+        for i in 0..6 {
+            st_hot.players[0]
+                .deck
+                .push_bottom(crate::deck::CardInstance::new(CardId::VULTURE, 500 + i));
+        }
+        let sess_hot = SearchSessionV3::new(&st_hot, &reg, &net, cfg_r4, 4247);
+        assert!(
+            sess_hot.p_any_triggers_30() >= cfg_r4.trigger_p30_thresh,
+            "stacked high-Fame deck must exceed trigger_p30_thresh, got {}",
+            sess_hot.p_any_triggers_30()
+        );
+        assert_eq!(sess_hot.regime(), SearchRegime::Regime2MidLate);
+
+        // 4. Regime 3 Final Market with opps_yet_to_act > 0 uses W_refill = 32.
+        let mut st_final = advance_to_market(&reg, 3, 1104);
+        st_final.final_flip_triggered = true;
+        for s in 0..3 {
+            st_final.players[s].acted_this_market = false;
+        }
+        let sess_final = SearchSessionV3::new(&st_final, &reg, &net, cfg_r4, 4248);
+        assert_eq!(sess_final.regime(), SearchRegime::Regime3FinalMarket);
+        assert!(!sess_final.use_puct_deep());
+        assert_eq!(sess_final.effective_two_round_worlds(), 32);
+    }
+
+    #[test]
+    fn regime1_uses_w1_deterministic_shortcut_for_last_actor_without_reveals() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v3();
+        let mut st = advance_to_market(&reg, 2, 1201);
+        st.round = 1;
+        let hero = st.active_player as usize;
+        let opp = 1 - hero;
+        st.players[opp].acted_this_market = true;
+        st.players[hero].acted_this_market = false;
+        // Spendable Fame = 2 (< min market price 3): Hero can only Dismiss or Pass (no market hire/refill).
+        st.players[hero].spendable_fame = 2;
+        st.players[hero].actions_remaining = 1;
+
+        let cfg = SearchV3Config::regime_split_r4_w48();
+        let mut sess_det = SearchSessionV3::new(&st, &reg, &net, cfg, 5001);
+        assert_eq!(sess_det.regime(), SearchRegime::Regime1Early);
+        assert!(
+            sess_det.is_deterministic_no_reveals(),
+            "last actor with full market and no affordable hires must trigger W=1 shortcut"
+        );
+        assert_eq!(sess_det.effective_fast_worlds(), 1);
+        while !sess_det.is_done() {
+            sess_det.step_unit(&reg, &net);
+        }
+        assert_eq!(sess_det.fast_worlds_done, 1);
+        assert_eq!(sess_det.deep_worlds_done(), 0);
+
+        // Give Hero enough spendable Fame to hire from market -> unseen refill possible -> W = 16.
+        st.players[hero].spendable_fame = 20;
+        let sess_refill = SearchSessionV3::new(&st, &reg, &net, cfg, 5001);
+        assert_eq!(sess_refill.regime(), SearchRegime::Regime1Early);
+        assert!(!sess_refill.is_deterministic_no_reveals());
+        assert_eq!(sess_refill.effective_fast_worlds(), 16);
+    }
 }

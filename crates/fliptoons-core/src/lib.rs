@@ -1,6 +1,7 @@
 pub mod bot;
 pub mod card;
 pub mod deck;
+pub mod deck_summary;
 pub mod eval;
 pub mod flip;
 pub mod grid;

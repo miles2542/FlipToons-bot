@@ -1,5 +1,8 @@
 mod analyze_replays;
 mod diag_disagree;
+mod diag_f1;
+mod diag_f3;
+mod diag_f6;
 mod parity;
 
 use std::env;
@@ -49,6 +52,9 @@ fn main() -> ExitCode {
         "diag-b5" => run_diag_b5(&args[1..]),
         "diag-disagree" => diag_disagree::run_diag_disagree(&args[1..]),
         "analyze-replays" => analyze_replays::run_analyze_replays(&args[1..]),
+        "diag-f1" => run_wave0_diag("diag-f1", &args[1..]),
+        "diag-f3" => run_wave0_diag("diag-f3", &args[1..]),
+        "diag-f6" => run_wave0_diag("diag-f6", &args[1..]),
         other => {
             eprintln!("Unknown subcommand: {other}");
             print_usage();
@@ -275,6 +281,9 @@ pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Confi
         //   fast:   ~0.4s WASM (~130-160 ms native)
         //   mid:    ~2.5s WASM (~800-1000 ms native)
         //   deep:   ~10-15s WASM (~3.5-5.5 s native)
+        "regime-r4-w48" => Ok(("regime-r4-w48", SearchV3Config::regime_split_r4_w48())),
+        "regime-r4-w64" => Ok(("regime-r4-w64", SearchV3Config::regime_split_r4_w64())),
+        "regime-r3-w48" => Ok(("regime-r3-w48", SearchV3Config::regime_split_r3_w48())),
         "fast" => Ok((
             "fast",
             SearchV3Config {
@@ -2649,5 +2658,45 @@ mod tests {
             "expected non-revealing turn-plan cache hits during multi-action turns (search_calls={})",
             t.search_calls()
         );
+    }
+}
+
+fn run_wave0_diag(cmd: &str, args: &[String]) -> ExitCode {
+    let mut weights = ".scratch/kaggle/out_v3_stage2_gen2/fliptoons_v3_stage2_gen2/stage2_gen2_polished.bin".to_string();
+    let mut seed: u64 = 202601;
+    let mut games_per_seat: usize = 0;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--weights" if i + 1 < args.len() => {
+                weights = args[i + 1].clone();
+                i += 2;
+            }
+            "--seed" if i + 1 < args.len() => {
+                seed = args[i + 1].parse().unwrap_or(seed);
+                i += 2;
+            }
+            "--games-per-seat" if i + 1 < args.len() => {
+                games_per_seat = args[i + 1].parse().unwrap_or(games_per_seat);
+                i += 2;
+            }
+            other => {
+                eprintln!("{cmd}: unknown arg {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let res = match cmd {
+        "diag-f1" => diag_f1::run_diag_f1(&weights, seed),
+        "diag-f3" => diag_f3::run_diag_f3(&weights, seed),
+        "diag-f6" => diag_f6::run_diag_f6(&weights, seed, games_per_seat),
+        _ => Err(format!("unknown wave0 cmd: {cmd}")),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{cmd} error: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
