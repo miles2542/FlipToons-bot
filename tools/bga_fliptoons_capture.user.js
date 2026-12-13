@@ -1,13 +1,15 @@
 // ==UserScript==
 // @name         BGA FlipToons Lossless Capture
 // @namespace    https://github.com/miles2542/fliptoons-bot
-// @version      0.4.0
+// @version      0.4.1
 // @description  Read-only lossless logger & 1-click replay dumper for Board Game Arena FlipToons (gameplay, spectator, replay, tutorial, table metadata)
 // @author       miles2542
 // @match        https://boardgamearena.com/*/fliptoons*
 // @match        https://*.boardgamearena.com/*/fliptoons*
 // @match        https://boardgamearena.com/archive/replay/*
 // @match        https://*.boardgamearena.com/archive/replay/*
+// @match        https://boardgamearena.com/archive/archive/frame.html*
+// @match        https://*.boardgamearena.com/archive/archive/frame.html*
 // @match        https://boardgamearena.com/tablereplay*
 // @match        https://*.boardgamearena.com/tablereplay*
 // @match        https://boardgamearena.com/table?table=*
@@ -47,7 +49,7 @@ capture:
 (function () {
   "use strict";
 
-  const SCRIPT_VERSION = "0.4.0";
+  const SCRIPT_VERSION = "0.4.1";
   const INDEX_KEY = "ft_capture_index_v1";
   const LEGACY_TABLE_PREFIX = "ft_capture_table_v1_";
   const META_PREFIX = "ft_capture_meta_v2_";
@@ -238,6 +240,7 @@ capture:
       Boolean(pageWin.g_archive_mode) ||
       typeof pageWin.g_replayFrom !== "undefined" ||
       location.pathname.includes("/archive/replay/") ||
+      location.pathname.includes("/archive/archive/frame.html") ||
       Boolean(document.querySelector("#archive_restart"))
     ) {
       return "replay";
