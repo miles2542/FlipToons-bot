@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use fliptoons_core::bot::{McEvBotConfig, NnBotConfig};
+use fliptoons_core::bot::{Bot, McEvBotConfig, NnBot, NnBotConfig};
 use fliptoons_core::card::{CardId, CardRegistry, Season};
+use fliptoons_core::eval::play_game;
 use fliptoons_core::deck::CardInstance;
 use fliptoons_core::grid::{bga_slot_to_idx, GridCard};
 use fliptoons_core::nn::PolicyValueNet;
@@ -206,6 +207,53 @@ impl MetricAccum {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfScope {
+    Top,
+    All,
+}
+
+impl CfScope {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "top" => Ok(Self::Top),
+            "all" => Ok(Self::All),
+            other => Err(format!("invalid --cf-scope '{other}' (expected top or all)")),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CfConfig {
+    pub rollouts: u32,
+    pub scope: CfScope,
+    pub policy_label: String,
+    pub net: Arc<PolicyValueNet>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CounterfactualEval {
+    pub rollouts: u32,
+    pub human_cf_wr: f64,
+    pub bot_cf_wr: f64,
+    pub delta_wr: f64,
+    pub ci95: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClusterCfSummary {
+    pub cluster: String,
+    pub count: usize,
+    pub total_rollouts: u64,
+    pub mean_human_cf_wr: f64,
+    pub mean_bot_cf_wr: f64,
+    pub mean_delta_wr: f64,
+    pub ci95: f64,
+    pub genuine_blind_spots: usize,
+    pub human_mistakes: usize,
+    pub ties: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct BlindSpot {
     pub table_id: String,
@@ -225,6 +273,8 @@ pub struct BlindSpot {
     pub bot_rank: usize,
     pub num_legal: usize,
     pub nll: f64,
+    pub cluster: String,
+    pub cf: Option<CounterfactualEval>,
 }
 
 #[derive(Clone, Debug)]
@@ -236,6 +286,10 @@ pub struct BotEvaluationReport {
     pub by_round: BTreeMap<RoundBucket, MetricAccum>,
     pub by_action_class: BTreeMap<ActionClass, MetricAccum>,
     pub blind_spots: Vec<BlindSpot>,
+    pub cf_policy_label: Option<String>,
+    pub cf_rollouts: u32,
+    pub cf_overall: Option<ClusterCfSummary>,
+    pub cf_by_cluster: Vec<ClusterCfSummary>,
 }
 
 #[derive(Clone, Debug)]
@@ -960,8 +1014,16 @@ fn apply_action_preserving_toon_deck(
     action: Action,
 ) -> Result<(), fliptoons_core::state::IllegalActionReason> {
     let saved_toon = state.toon_deck;
+    let saved_market = if matches!(action, Action::PassMarketTurn) {
+        Some(state.market)
+    } else {
+        None
+    };
     let res = state.apply_action(registry, action);
     state.toon_deck = saved_toon;
+    if let Some(mkt) = saved_market {
+        state.market = mkt;
+    }
     res
 }
 
@@ -1052,6 +1114,84 @@ pub(crate) fn reconstruct_decisions(
                     remove_from_toon_deck(&mut state, inst_id, cid);
                 }
             }
+        }
+    }
+
+    // Some BGA replay dumps snapshot `gamedatas.display` after the first player's R1 market refill.
+    // Detect this deterministically: if non-undone R1 hire(s) before the first `marketRefilled` are
+    // missing from `state.market` while the first `marketRefilled` draws card(s) already present in
+    // `state.market`, swap them back and re-sort to recover the exact move-0 market.
+    {
+        let mut missing_hires: Vec<(u16, CardId)> = Vec::new();
+        let mut premature_refills: Vec<(u16, CardId)> = Vec::new();
+        for ev in &events {
+            if let NormalizedEvent::Notif { name, args } = ev {
+                match name.as_str() {
+                    "toonCardHired" => {
+                        if let Some(a) = args.as_object() {
+                            let src = a.get("source").and_then(|v| v.as_str()).unwrap_or("");
+                            if src == "RACCOON" {
+                                continue;
+                            }
+                            if parse_bool(a.get("isUndo")) {
+                                missing_hires.pop();
+                            } else if let Some(card_v) = a.get("toonCard") {
+                                if let Some((inst_id, cid)) = resolve_card_id(card_v, &mut id_cache) {
+                                    let in_mkt = state.market.iter().any(|m| {
+                                        m.map(|c| {
+                                            (inst_id != 0 && c.instance_id == inst_id)
+                                                || (inst_id == 0 && c.card == cid)
+                                        })
+                                        .unwrap_or(false)
+                                    });
+                                    if !in_mkt {
+                                        missing_hires.push((inst_id, cid));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "marketRefilled" => {
+                        if let Some(cards) = args
+                            .as_object()
+                            .and_then(|m| m.get("newCards"))
+                            .and_then(|v| v.as_array())
+                        {
+                            for c in cards {
+                                if let Some((inst_id, cid)) = resolve_card_id(c, &mut id_cache) {
+                                    let already_in_mkt = state.market.iter().any(|m| {
+                                        m.map(|x| inst_id != 0 && x.instance_id == inst_id)
+                                            .unwrap_or(false)
+                                    });
+                                    if already_in_mkt {
+                                        premature_refills.push((inst_id, cid));
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    "cardsCollected" => break,
+                    _ => {}
+                }
+            }
+        }
+        let swaps = missing_hires.len().min(premature_refills.len());
+        if swaps > 0 {
+            for i in 0..swaps {
+                let (h_inst, h_cid) = missing_hires[i];
+                let (r_inst, _r_cid) = premature_refills[i];
+                if let Some(slot) = state.market.iter().position(|m| {
+                    m.map(|x| x.instance_id == r_inst).unwrap_or(false)
+                }) {
+                    if let Some(old_c) = state.market[slot] {
+                        state.toon_deck.push(old_c);
+                    }
+                    state.market[slot] = Some(CardInstance::new(h_cid, h_inst));
+                    remove_from_toon_deck(&mut state, h_inst, h_cid);
+                }
+            }
+            state.sort_existing_market(registry);
         }
     }
 
@@ -1273,6 +1413,8 @@ pub(crate) fn reconstruct_decisions(
     };
 
     let mut round_fame_count: usize = 0;
+    let mut bga_checked_fame: [Option<i16>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+    let mut undo_snapshots: Vec<(GameState, [usize; MAX_PLAYERS])> = Vec::new();
     let mut in_after_flip = false;
     let mut seen_any_flip_card_this_round = false;
     let mut round_started = state.phase == Phase::Market;
@@ -1298,6 +1440,8 @@ pub(crate) fn reconstruct_decisions(
                         flush_turn_decisions(&mut turn_decisions, &mut committed_decisions);
                         in_after_flip = false;
                         round_fame_count = 0;
+                        bga_checked_fame = [None; MAX_PLAYERS];
+                        undo_snapshots.clear();
                         market_turn_seat = None;
                         state.pending_after_flip_crows = [0; MAX_PLAYERS];
                         if round_started {
@@ -1430,6 +1574,8 @@ pub(crate) fn reconstruct_decisions(
                             round_started = true;
                             seen_any_flip_card_this_round = true;
                             round_fame_count = 0;
+                            bga_checked_fame = [None; MAX_PLAYERS];
+                            undo_snapshots.clear();
                             market_turn_seat = None;
                             state.pending_after_flip_crows = [0; MAX_PLAYERS];
                             state.phase = if state.final_flip_triggered {
@@ -1522,7 +1668,10 @@ pub(crate) fn reconstruct_decisions(
                                             if let Some(gc) =
                                                 state.players[seat].grid.stacks[s_idx].get_mut(d_idx)
                                             {
-                                                gc.face_down = true;
+                                                gc.face_down = card_v
+                                                    .get("flipped")
+                                                    .map(|v| parse_bool(Some(v)))
+                                                    .unwrap_or(!gc.face_down);
                                             }
                                         }
                                     }
@@ -1680,7 +1829,8 @@ pub(crate) fn reconstruct_decisions(
                     "fameChecked" => {
                         if let Some(a) = a {
                             let pid = a.get("playerId").and_then(val_u64).unwrap_or(0);
-                            if pid_to_seat.contains_key(&pid) {
+                            if let Some(&seat) = pid_to_seat.get(&pid) {
+                                bga_checked_fame[seat] = a.get("fame").and_then(val_i16);
                                 round_fame_count += 1;
                                 if round_fame_count == num_players as usize && !state.is_final_flip
                                 {
@@ -1688,6 +1838,57 @@ pub(crate) fn reconstruct_decisions(
                                         state.players[s].spendable_fame = 0;
                                     }
                                     state.resolve_check_fame(registry);
+                                    let n = num_players as usize;
+                                    let fame_mismatch = (0..n).any(|s| {
+                                        bga_checked_fame[s]
+                                            .map(|bf| bf != state.players[s].fame)
+                                            .unwrap_or(false)
+                                    });
+                                    if fame_mismatch {
+                                        let mut min_fame = i16::MAX;
+                                        let mut min_count = 0usize;
+                                        let mut min_seat = 0usize;
+                                        let mut max_fame = i16::MIN;
+                                        let mut max_count = 0usize;
+                                        let mut max_seat = 0u8;
+                                        for s in 0..n {
+                                            if let Some(bf) = bga_checked_fame[s] {
+                                                state.players[s].fame = bf;
+                                            }
+                                            let f = state.players[s].fame;
+                                            state.players[s].spendable_fame = f;
+                                            if f < min_fame {
+                                                min_fame = f;
+                                                min_count = 1;
+                                                min_seat = s;
+                                            } else if f == min_fame {
+                                                min_count += 1;
+                                            }
+                                            if f > max_fame {
+                                                max_fame = f;
+                                                max_count = 1;
+                                                max_seat = s as u8;
+                                            } else if f == max_fame {
+                                                max_count += 1;
+                                            }
+                                        }
+                                        if min_count == 1 {
+                                            let fireflies = state.players[min_seat]
+                                                .grid
+                                                .count_face_up_card(CardId::FIREFLY) as i16;
+                                            if fireflies > 0 {
+                                                state.players[min_seat].spendable_fame += 2 * fireflies;
+                                            }
+                                        }
+                                        if max_fame >= 30 {
+                                            state.final_flip_triggered = true;
+                                            state.critics_choice = if max_count == 1 {
+                                                Some(max_seat)
+                                            } else {
+                                                None
+                                            };
+                                        }
+                                    }
                                     if state.phase == Phase::Market {
                                         market_turn_seat = Some(state.active_player as usize);
                                     }
@@ -1729,13 +1930,20 @@ pub(crate) fn reconstruct_decisions(
                             if is_undo {
                                 let _ = turn_decisions.pop();
                                 state.active_player = seat as u8;
-                                let _ = apply_action_preserving_toon_deck(
+                                if apply_action_preserving_toon_deck(
                                     &mut state,
                                     registry,
                                     Action::UndoLast,
-                                );
-                                deck_counts[seat] = deck_counts[seat].saturating_sub(1);
-                                sync_deck_len_preserving_cards(&mut state, seat, deck_counts[seat]);
+                                )
+                                .is_ok()
+                                {
+                                    let _ = undo_snapshots.pop();
+                                    deck_counts[seat] = deck_counts[seat].saturating_sub(1);
+                                    sync_deck_len_preserving_cards(&mut state, seat, deck_counts[seat]);
+                                } else if let Some((prev_state, prev_counts)) = undo_snapshots.pop() {
+                                    state = prev_state;
+                                    deck_counts = prev_counts;
+                                }
                                 continue;
                             }
 
@@ -1884,6 +2092,7 @@ pub(crate) fn reconstruct_decisions(
                                         } else {
                                             fidelity.trivial_skipped += 1;
                                         }
+                                        undo_snapshots.push((state, deck_counts));
                                         let prev_active = state.active_player;
                                         let _ = apply_action_preserving_toon_deck(
                                             &mut state, registry, act,
@@ -1951,11 +2160,18 @@ pub(crate) fn reconstruct_decisions(
                             if is_undo {
                                 let _ = turn_decisions.pop();
                                 state.active_player = seat as u8;
-                                let _ = apply_action_preserving_toon_deck(
+                                if apply_action_preserving_toon_deck(
                                     &mut state,
                                     registry,
                                     Action::UndoLast,
-                                );
+                                )
+                                .is_ok()
+                                {
+                                    let _ = undo_snapshots.pop();
+                                } else if let Some((prev_state, prev_counts)) = undo_snapshots.pop() {
+                                    state = prev_state;
+                                    deck_counts = prev_counts;
+                                }
                                 continue;
                             }
 
@@ -2040,11 +2256,13 @@ pub(crate) fn reconstruct_decisions(
                                         } else {
                                             fidelity.trivial_skipped += 1;
                                         }
+                                        undo_snapshots.push((state, deck_counts));
                                         let prev_active = state.active_player;
                                         let _ = apply_action_preserving_toon_deck(
                                             &mut state, registry, act,
                                         );
                                         if state.active_player != prev_active {
+                                            undo_snapshots.clear();
                                             flush_turn_decisions(
                                                 &mut turn_decisions,
                                                 &mut committed_decisions,
@@ -2063,15 +2281,52 @@ pub(crate) fn reconstruct_decisions(
                                     record_skip(&mut fidelity, "market_dismiss_card_not_in_grid");
                                 }
                             } else {
-                                // Automatic AfterMarket dismiss (Groundhog, Vulture, Donkey, etc.)
-                                if state.phase == Phase::Market {
-                                    advance_market_passes_until(
-                                        &mut state,
-                                        None,
-                                        &mut turn_decisions,
-                                        &mut committed_decisions,
-                                        &mut fidelity,
-                                    );
+                                // Automatic end-of-turn / AfterMarket dismiss (Vulture, Groundhog, Donkey, etc.).
+                                // In BGA, Vulture fires at the end of THAT player's Market turn before the next
+                                // player acts, so only close `seat`'s own turn instead of ending Market for all players.
+                                if state.phase == Phase::Market && state.active_player as usize == seat {
+                                    if state.subphase != SubPhase::MarketAction {
+                                        finish_optional_subphase(
+                                            &mut state,
+                                            &mut turn_decisions,
+                                            &mut fidelity,
+                                        );
+                                    }
+                                    if state.phase == Phase::Market
+                                        && state.active_player as usize == seat
+                                        && state.subphase == SubPhase::MarketAction
+                                        && state
+                                            .is_action_legal(registry, Action::PassMarketTurn)
+                                            .is_ok()
+                                    {
+                                        let n_can = count_canonical_legal(&state, registry);
+                                        fidelity.total_observed_actions += 1;
+                                        fidelity.exact_legal_matches += 1;
+                                        if n_can >= 2 {
+                                            turn_decisions.push(make_decision(
+                                                &state,
+                                                seat,
+                                                Action::PassMarketTurn,
+                                            ));
+                                        } else {
+                                            fidelity.trivial_skipped += 1;
+                                        }
+                                        flush_turn_decisions(
+                                            &mut turn_decisions,
+                                            &mut committed_decisions,
+                                        );
+                                        undo_snapshots.clear();
+                                        let _ = apply_action_preserving_toon_deck(
+                                            &mut state,
+                                            registry,
+                                            Action::PassMarketTurn,
+                                        );
+                                        market_turn_seat = if state.phase == Phase::Market {
+                                            Some(state.active_player as usize)
+                                        } else {
+                                            None
+                                        };
+                                    }
                                 }
                                 if let Some((_, _, gc)) =
                                     state.players[seat].grid.remove_by_instance_id(inst_id)
@@ -2622,23 +2877,296 @@ fn format_market_summary(state: &GameState, registry: &CardRegistry) -> String {
     parts.join(", ")
 }
 
+pub(crate) fn classify_blindspot_cluster(
+    state: &GameState,
+    registry: &CardRegistry,
+    human_action: Action,
+    bot_top_action: Action,
+) -> &'static str {
+    if matches!(human_action, Action::PassMarketTurn) {
+        return "Pass";
+    }
+    if let Action::HireMarketSlot(4) = human_action {
+        if let Some(c) = state.market[4] {
+            if c.card == CardId::SWORDFISH {
+                return "Hire@15c (SWORDFISH)";
+            }
+            if c.card == CardId::VULTURE {
+                return "Hire@15c (VULTURE)";
+            }
+        }
+        return "Hire@15c (Other)";
+    }
+    match (human_action, bot_top_action) {
+        (Action::DismissGridCard { .. }, Action::HireMarketSlot(_)) => {
+            if state.round >= 6 || state.final_flip_triggered {
+                "Late Dismiss vs Hire"
+            } else {
+                "Early/Mid Dismiss vs Hire"
+            }
+        }
+        (
+            Action::DismissGridCard {
+                slot_idx: hs,
+                depth: hd,
+            },
+            Action::DismissGridCard {
+                slot_idx: bs,
+                depth: bd,
+            },
+        ) => {
+            let g = &state.players[state.active_player as usize].grid;
+            let h_cost = g.dismiss_cost(registry, hs, hd).unwrap_or(5);
+            let b_cost = g.dismiss_cost(registry, bs, bd).unwrap_or(5);
+            if h_cost >= 5 && b_cost <= 3 {
+                "Dismiss@5c vs Dismiss@3c"
+            } else {
+                "Dismiss vs Dismiss (Other)"
+            }
+        }
+        (Action::HireMarketSlot(_), Action::DismissGridCard { .. }) => "Hire vs Dismiss",
+        (Action::HireMarketSlot(_), Action::HireMarketSlot(_)) => "Hire vs Hire (Slot)",
+        (
+            Action::CrowChoose(_)
+            | Action::RaccoonChoose(_)
+            | Action::TargetGridCard(_)
+            | Action::PigPlaceInDeck(_)
+            | Action::HorseDiscardSlot(_),
+            _,
+        ) => "Special (Crow/Raccoon/Panther/Pig)",
+        _ => "Other",
+    }
+}
+
+pub(crate) fn eval_counterfactual_decision(
+    state: &GameState,
+    registry: &CardRegistry,
+    seat: usize,
+    human_action: Action,
+    bot_top_action: Action,
+    rollouts: u32,
+    cf_seed: u64,
+    cf_net: &Arc<PolicyValueNet>,
+) -> CounterfactualEval {
+    if rollouts == 0 {
+        return CounterfactualEval {
+            rollouts: 0,
+            human_cf_wr: 0.0,
+            bot_cf_wr: 0.0,
+            delta_wr: 0.0,
+            ci95: 0.0,
+        };
+    }
+    let n = state.num_players as usize;
+    let mut cf_bots: Vec<Box<dyn Bot>> = (0..n)
+        .map(|_| {
+            Box::new(NnBot::new(
+                Arc::clone(cf_net),
+                NnBotConfig {
+                    temperature: 0.0,
+                    final_flip_solver: false,
+                    final_flip_rollouts: 0,
+                },
+                "cf-nn".to_string(),
+            )) as Box<dyn Bot>
+        })
+        .collect();
+
+    let mut human_wins = 0.0f64;
+    let mut bot_wins = 0.0f64;
+    let mut deltas: Vec<f64> = Vec::with_capacity(rollouts as usize);
+
+    for k in 0..rollouts {
+        let w_seed = splitmix64(cf_seed ^ ((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        let m_seed = splitmix64(w_seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+        let f_seed = splitmix64(w_seed ^ 0x5A5A_A5A5_0F0F_F0F0);
+
+        let mut base = *state;
+        base.toon_deck.shuffle_by_crn_key(w_seed, 0);
+        for s in 0..n {
+            let s_seed = splitmix64(w_seed ^ ((s as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)));
+            base.players[s].deck.shuffle_by_crn_key(s_seed, 0);
+        }
+        base.rng = SplitRng::new(m_seed, f_seed);
+
+        let make_bot_rngs = || -> Vec<Xoshiro256PlusPlus> {
+            (0..n)
+                .map(|s| {
+                    let bseed = splitmix64(w_seed ^ ((s as u64) << 8) ^ 0x3C6E_F372_FE94_F82B);
+                    Xoshiro256PlusPlus::seed_from_u64(bseed)
+                })
+                .collect()
+        };
+
+        let mut h_win = 0.0f64;
+        let mut s_human = base;
+        if s_human.apply_action(registry, human_action).is_ok() {
+            let mut rngs_h = make_bot_rngs();
+            let mut refs: Vec<&mut dyn Bot> = Vec::with_capacity(n);
+            for b in cf_bots.iter_mut() {
+                refs.push(b.as_mut());
+            }
+            let out_h = play_game(&mut s_human, registry, &mut refs, &mut rngs_h);
+            if out_h.winner as usize == seat {
+                h_win = 1.0;
+            }
+        }
+
+        let mut b_win = 0.0f64;
+        let mut s_bot = base;
+        if s_bot.apply_action(registry, bot_top_action).is_ok() {
+            let mut rngs_b = make_bot_rngs();
+            let mut refs: Vec<&mut dyn Bot> = Vec::with_capacity(n);
+            for b in cf_bots.iter_mut() {
+                refs.push(b.as_mut());
+            }
+            let out_b = play_game(&mut s_bot, registry, &mut refs, &mut rngs_b);
+            if out_b.winner as usize == seat {
+                b_win = 1.0;
+            }
+        }
+
+        human_wins += h_win;
+        bot_wins += b_win;
+        deltas.push(h_win - b_win);
+    }
+
+    let k_f = rollouts as f64;
+    let human_cf_wr = human_wins / k_f;
+    let bot_cf_wr = bot_wins / k_f;
+    let delta_wr = human_cf_wr - bot_cf_wr;
+    let ci95 = if rollouts >= 2 {
+        let var: f64 = deltas
+            .iter()
+            .map(|&d| {
+                let diff = d - delta_wr;
+                diff * diff
+            })
+            .sum::<f64>()
+            / ((rollouts - 1) as f64);
+        1.96 * (var / k_f).sqrt()
+    } else {
+        0.0
+    };
+
+    CounterfactualEval {
+        rollouts,
+        human_cf_wr,
+        bot_cf_wr,
+        delta_wr,
+        ci95,
+    }
+}
+
+fn summarize_cf_group(cluster: &str, items: &[&CounterfactualEval]) -> ClusterCfSummary {
+    if items.is_empty() {
+        return ClusterCfSummary {
+            cluster: cluster.to_string(),
+            ..Default::default()
+        };
+    }
+    let m = items.len();
+    let m_f = m as f64;
+    let total_rollouts: u64 = items.iter().map(|c| c.rollouts as u64).sum();
+    let mean_human_cf_wr = items.iter().map(|c| c.human_cf_wr).sum::<f64>() / m_f;
+    let mean_bot_cf_wr = items.iter().map(|c| c.bot_cf_wr).sum::<f64>() / m_f;
+    let mean_delta_wr = items.iter().map(|c| c.delta_wr).sum::<f64>() / m_f;
+    let ci95 = if m >= 2 {
+        let var: f64 = items
+            .iter()
+            .map(|c| {
+                let diff = c.delta_wr - mean_delta_wr;
+                diff * diff
+            })
+            .sum::<f64>()
+            / ((m - 1) as f64);
+        1.96 * (var / m_f).sqrt()
+    } else {
+        items[0].ci95
+    };
+    let mut genuine_blind_spots = 0usize;
+    let mut human_mistakes = 0usize;
+    let mut ties = 0usize;
+    for c in items {
+        if c.delta_wr > 1e-9 {
+            genuine_blind_spots += 1;
+        } else if c.delta_wr < -1e-9 {
+            human_mistakes += 1;
+        } else {
+            ties += 1;
+        }
+    }
+    ClusterCfSummary {
+        cluster: cluster.to_string(),
+        count: m,
+        total_rollouts,
+        mean_human_cf_wr,
+        mean_bot_cf_wr,
+        mean_delta_wr,
+        ci95,
+        genuine_blind_spots,
+        human_mistakes,
+        ties,
+    }
+}
+
+struct DisagreementRecord {
+    dec_idx: usize,
+    bot_top_action: Action,
+    spot: BlindSpot,
+}
+
 pub(crate) fn evaluate_bot_on_decisions(
     bot: &BotSpec,
     decisions: &[ReconstructedDecision],
     registry: &CardRegistry,
     top_blindspots: usize,
     base_seed: u64,
+    threads: usize,
+    cf_cfg: Option<&CfConfig>,
 ) -> BotEvaluationReport {
+    let n_threads = threads.max(1).min(decisions.len().max(1));
+
+    // Evaluate policy distributions in parallel (deterministic per-index seeds).
+    let mut per_dec_dists: Vec<Vec<(Action, f64)>> = vec![Vec::new(); decisions.len()];
+    if n_threads <= 1 {
+        for (idx, dec) in decisions.iter().enumerate() {
+            let seed = splitmix64(base_seed ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+            per_dec_dists[idx] = evaluate_bot_policy(bot, &dec.state, registry, seed);
+        }
+    } else {
+        let mut worker_out: Vec<Vec<(usize, Vec<(Action, f64)>)>> =
+            (0..n_threads).map(|_| Vec::new()).collect();
+        std::thread::scope(|scope| {
+            for (tid, slot) in worker_out.iter_mut().enumerate() {
+                scope.spawn(move || {
+                    for idx in (tid..decisions.len()).step_by(n_threads) {
+                        let dec = &decisions[idx];
+                        let seed = splitmix64(
+                            base_seed ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                        );
+                        let dist = evaluate_bot_policy(bot, &dec.state, registry, seed);
+                        slot.push((idx, dist));
+                    }
+                });
+            }
+        });
+        for chunk in worker_out {
+            for (idx, dist) in chunk {
+                per_dec_dists[idx] = dist;
+            }
+        }
+    }
+
     let mut overall = MetricAccum::default();
     let mut by_elo: BTreeMap<EloBucket, MetricAccum> = BTreeMap::new();
     let mut by_players: BTreeMap<u8, MetricAccum> = BTreeMap::new();
     let mut by_round: BTreeMap<RoundBucket, MetricAccum> = BTreeMap::new();
     let mut by_action_class: BTreeMap<ActionClass, MetricAccum> = BTreeMap::new();
-    let mut all_spots: Vec<BlindSpot> = Vec::new();
+    let mut all_disagreements: Vec<DisagreementRecord> = Vec::new();
 
     for (idx, dec) in decisions.iter().enumerate() {
-        let seed = splitmix64(base_seed ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
-        let dist = evaluate_bot_policy(bot, &dec.state, registry, seed);
+        let dist = &per_dec_dists[idx];
         if dist.is_empty() {
             continue;
         }
@@ -2677,46 +3205,165 @@ pub(crate) fn evaluate_bot_on_decisions(
             let (top_act, top_prob) = dist[0];
             let pstate = &dec.state.players[dec.seat];
             let nll = -(human_prob.clamp(PROB_FLOOR, 1.0)).ln();
-            all_spots.push(BlindSpot {
-                table_id: dec.table_id.clone(),
-                round: dec.round,
-                num_players: dec.num_players,
-                player_name: dec.player_name.clone(),
-                elo: dec.acting_elo.or(dec.table_mean_elo),
-                is_winner: dec.is_winner,
-                fame: pstate.fame,
-                spendable_fame: pstate.spendable_fame,
-                actions_remaining: pstate.actions_remaining,
-                market_summary: format_market_summary(&dec.state, registry),
-                human_action: format_action(&dec.state, registry, dec.human_action),
-                bot_top_action: format_action(&dec.state, registry, top_act),
-                bot_top_prob: top_prob,
-                bot_prob: human_prob,
-                bot_rank: human_rank,
-                num_legal: dist.len(),
-                nll,
+            let cluster =
+                classify_blindspot_cluster(&dec.state, registry, dec.human_action, top_act)
+                    .to_string();
+            all_disagreements.push(DisagreementRecord {
+                dec_idx: idx,
+                bot_top_action: top_act,
+                spot: BlindSpot {
+                    table_id: dec.table_id.clone(),
+                    round: dec.round,
+                    num_players: dec.num_players,
+                    player_name: dec.player_name.clone(),
+                    elo: dec.acting_elo.or(dec.table_mean_elo),
+                    is_winner: dec.is_winner,
+                    fame: pstate.fame,
+                    spendable_fame: pstate.spendable_fame,
+                    actions_remaining: pstate.actions_remaining,
+                    market_summary: format_market_summary(&dec.state, registry),
+                    human_action: format_action(&dec.state, registry, dec.human_action),
+                    bot_top_action: format_action(&dec.state, registry, top_act),
+                    bot_top_prob: top_prob,
+                    bot_prob: human_prob,
+                    bot_rank: human_rank,
+                    num_legal: dist.len(),
+                    nll,
+                    cluster,
+                    cf: None,
+                },
             });
         }
     }
 
-    // Prioritize winning high-Elo human blind spots; fall back to all blind spots if no winner info exists.
-    let has_winner_spots = all_spots.iter().any(|b| b.is_winner);
-    let mut ranked: Vec<BlindSpot> = if has_winner_spots {
-        all_spots.into_iter().filter(|b| b.is_winner).collect()
-    } else {
-        all_spots
-    };
-    ranked.sort_by(|a, b| {
+    // Rank blind spots: prioritize winning high-Elo human blind spots; fall back to all if no winner info exists.
+    let has_winner_spots = all_disagreements.iter().any(|r| r.spot.is_winner);
+    let mut ranked_indices: Vec<usize> = (0..all_disagreements.len())
+        .filter(|&i| !has_winner_spots || all_disagreements[i].spot.is_winner)
+        .collect();
+    ranked_indices.sort_by(|&ia, &ib| {
+        let a = &all_disagreements[ia].spot;
+        let b = &all_disagreements[ib].spot;
         a.bot_prob
             .total_cmp(&b.bot_prob)
             .then_with(|| b.bot_rank.cmp(&a.bot_rank))
-            .then_with(|| {
-                b.elo
-                    .unwrap_or(0.0)
-                    .total_cmp(&a.elo.unwrap_or(0.0))
-            })
+            .then_with(|| b.elo.unwrap_or(0.0).total_cmp(&a.elo.unwrap_or(0.0)))
     });
-    ranked.truncate(top_blindspots);
+    ranked_indices.truncate(top_blindspots);
+
+    // Optional CRN Counterfactual Evaluation.
+    let mut cf_policy_label: Option<String> = None;
+    let mut cf_rollouts: u32 = 0;
+    let mut cf_overall: Option<ClusterCfSummary> = None;
+    let mut cf_by_cluster: Vec<ClusterCfSummary> = Vec::new();
+
+    if let Some(cf) = cf_cfg {
+        if cf.rollouts > 0 && !all_disagreements.is_empty() {
+            cf_policy_label = Some(cf.policy_label.clone());
+            cf_rollouts = cf.rollouts;
+
+            let target_dis_indices: Vec<usize> = match cf.scope {
+                CfScope::Top => ranked_indices.clone(),
+                CfScope::All => (0..all_disagreements.len()).collect(),
+            };
+
+            let cf_threads = threads.max(1).min(target_dis_indices.len().max(1));
+            let mut cf_results: Vec<(usize, CounterfactualEval)> = Vec::new();
+
+            if cf_threads <= 1 {
+                for &dis_i in &target_dis_indices {
+                    let rec = &all_disagreements[dis_i];
+                    let dec = &decisions[rec.dec_idx];
+                    let cf_seed = splitmix64(
+                        base_seed
+                            ^ ((rec.dec_idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95))
+                            ^ 0xCF00_CAFE_BABE_1234,
+                    );
+                    let res = eval_counterfactual_decision(
+                        &dec.state,
+                        registry,
+                        dec.seat,
+                        dec.human_action,
+                        rec.bot_top_action,
+                        cf.rollouts,
+                        cf_seed,
+                        &cf.net,
+                    );
+                    cf_results.push((dis_i, res));
+                }
+            } else {
+                let mut worker_out: Vec<Vec<(usize, CounterfactualEval)>> =
+                    (0..cf_threads).map(|_| Vec::new()).collect();
+                std::thread::scope(|scope| {
+                    for (tid, slot) in worker_out.iter_mut().enumerate() {
+                        let target_ref = &target_dis_indices;
+                        let dis_ref = &all_disagreements;
+                        scope.spawn(move || {
+                            for pos in (tid..target_ref.len()).step_by(cf_threads) {
+                                let dis_i = target_ref[pos];
+                                let rec = &dis_ref[dis_i];
+                                let dec = &decisions[rec.dec_idx];
+                                let cf_seed = splitmix64(
+                                    base_seed
+                                        ^ ((rec.dec_idx as u64)
+                                            .wrapping_mul(0x517C_C1B7_2722_0A95))
+                                        ^ 0xCF00_CAFE_BABE_1234,
+                                );
+                                let res = eval_counterfactual_decision(
+                                    &dec.state,
+                                    registry,
+                                    dec.seat,
+                                    dec.human_action,
+                                    rec.bot_top_action,
+                                    cf.rollouts,
+                                    cf_seed,
+                                    &cf.net,
+                                );
+                                slot.push((dis_i, res));
+                            }
+                        });
+                    }
+                });
+                for chunk in worker_out {
+                    cf_results.extend(chunk);
+                }
+            }
+
+            for (dis_i, res) in cf_results {
+                all_disagreements[dis_i].spot.cf = Some(res);
+            }
+
+            let mut all_cf_refs: Vec<&CounterfactualEval> = Vec::new();
+            let mut by_cluster_map: BTreeMap<String, Vec<&CounterfactualEval>> = BTreeMap::new();
+            for &dis_i in &target_dis_indices {
+                if let Some(ref cfe) = all_disagreements[dis_i].spot.cf {
+                    all_cf_refs.push(cfe);
+                    by_cluster_map
+                        .entry(all_disagreements[dis_i].spot.cluster.clone())
+                        .or_default()
+                        .push(cfe);
+                }
+            }
+            if !all_cf_refs.is_empty() {
+                cf_overall = Some(summarize_cf_group("ALL_EVALUATED", &all_cf_refs));
+                let mut clusters: Vec<ClusterCfSummary> = by_cluster_map
+                    .iter()
+                    .map(|(k, v)| summarize_cf_group(k, v))
+                    .collect();
+                clusters.sort_by(|a, b| {
+                    b.count
+                        .cmp(&a.count)
+                        .then_with(|| b.mean_delta_wr.total_cmp(&a.mean_delta_wr))
+                });
+                cf_by_cluster = clusters;
+            }
+        }
+    }
+
+    let ranked: Vec<BlindSpot> = ranked_indices
+        .into_iter()
+        .map(|i| all_disagreements[i].spot.clone())
+        .collect();
 
     BotEvaluationReport {
         label: bot.label().to_string(),
@@ -2726,6 +3373,10 @@ pub(crate) fn evaluate_bot_on_decisions(
         by_round,
         by_action_class,
         blind_spots: ranked,
+        cf_policy_label,
+        cf_rollouts,
+        cf_overall,
+        cf_by_cluster,
     }
 }
 
@@ -2775,6 +3426,21 @@ pub fn run_analyze_replays(args: &[String]) -> ExitCode {
     let base_seed: u64 = parse_flag(flag_args, "--seed")
         .and_then(|s| s.parse().ok())
         .unwrap_or(2026_1213);
+    let threads: usize = parse_flag(flag_args, "--threads")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let cf_rollouts: u32 = parse_flag(flag_args, "--cf-rollouts")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let cf_scope = match CfScope::parse(parse_flag(flag_args, "--cf-scope").unwrap_or("top")) {
+        Ok(sc) => sc,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cf_policy_path = parse_flag(flag_args, "--cf-policy");
     let json_out = parse_flag(flag_args, "--json-out");
 
     let bots_raw = parse_flag(flag_args, "--bots").unwrap_or("random");
@@ -2790,6 +3456,44 @@ pub fn run_analyze_replays(args: &[String]) -> ExitCode {
         }
     }
 
+    let cf_cfg: Option<CfConfig> = if cf_rollouts > 0 {
+        if let Some(path) = cf_policy_path {
+            match fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| PolicyValueNet::from_f16_bytes(&bytes)) {
+                Ok(net) => Some(CfConfig {
+                    rollouts: cf_rollouts,
+                    scope: cf_scope,
+                    policy_label: path.to_string(),
+                    net: Arc::new(net),
+                }),
+                Err(e) => {
+                    eprintln!("Error loading --cf-policy '{path}': {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            let inferred = bots.iter().find_map(|b| match b {
+                BotSpec::Nn { label, net, .. }
+                | BotSpec::V3Search { label, net, .. }
+                | BotSpec::Expectimax { label, net, .. } => Some((label.clone(), Arc::clone(net))),
+                _ => None,
+            });
+            match inferred {
+                Some((label, net)) => Some(CfConfig {
+                    rollouts: cf_rollouts,
+                    scope: cf_scope,
+                    policy_label: label,
+                    net,
+                }),
+                None => {
+                    eprintln!("Error: --cf-rollouts requires --cf-policy <model.bin> or at least one NN/search bot in --bots");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    } else {
+        None
+    };
+
     let (replay_paths, skipped_non_replay_files) = match collect_replay_paths(Path::new(dir_arg)) {
         Ok(v) => v,
         Err(e) => {
@@ -2798,7 +3502,9 @@ pub fn run_analyze_replays(args: &[String]) -> ExitCode {
         }
     };
 
-    let registry = CardRegistry::default();
+    let mut registry = CardRegistry::default();
+    // BGA Season 2 Vulture has verified base fame = 6 (unverified/None in default registry).
+    registry.set_base_fame(CardId::VULTURE, 6);
     let mut table_summaries: Vec<TableSummary> = Vec::new();
     let mut all_decisions: Vec<ReconstructedDecision> = Vec::new();
     let mut total_fidelity = ReconstructionFidelity::default();
@@ -2993,6 +3699,8 @@ pub fn run_analyze_replays(args: &[String]) -> ExitCode {
             &registry,
             top_blindspots,
             base_seed,
+            threads,
+            cf_cfg.as_ref(),
         );
         print_bot_report(&rep);
         bot_reports.push(rep);
@@ -3102,6 +3810,45 @@ fn print_bot_report(rep: &BotEvaluationReport) {
         }
     }
 
+    if let Some(ref ov) = rep.cf_overall {
+        println!(
+            "  Counterfactual Rollouts (policy={}, K={}/dec, N={} disagreements):",
+            rep.cf_policy_label.as_deref().unwrap_or("?"),
+            rep.cf_rollouts,
+            ov.count
+        );
+        println!(
+            "    {:34} {:>4} | {:>8} {:>8} | {:>15} | {:>5}/{:>5}/{:>3}",
+            "Cluster", "N", "HumWR", "BotWR", "DeltaWR (±95%)", "Blind", "Mistk", "Tie"
+        );
+        println!(
+            "    {:34} {:>4} | {:>7.2}% {:>7.2}% | {:>+6.2}% ± {:>5.2}% | {:>5}/{:>5}/{:>3}",
+            "ALL_EVALUATED",
+            ov.count,
+            ov.mean_human_cf_wr * 100.0,
+            ov.mean_bot_cf_wr * 100.0,
+            ov.mean_delta_wr * 100.0,
+            ov.ci95 * 100.0,
+            ov.genuine_blind_spots,
+            ov.human_mistakes,
+            ov.ties
+        );
+        for c in &rep.cf_by_cluster {
+            println!(
+                "    {:34} {:>4} | {:>7.2}% {:>7.2}% | {:>+6.2}% ± {:>5.2}% | {:>5}/{:>5}/{:>3}",
+                c.cluster,
+                c.count,
+                c.mean_human_cf_wr * 100.0,
+                c.mean_bot_cf_wr * 100.0,
+                c.mean_delta_wr * 100.0,
+                c.ci95 * 100.0,
+                c.genuine_blind_spots,
+                c.human_mistakes,
+                c.ties
+            );
+        }
+    }
+
     if !rep.blind_spots.is_empty() {
         println!("  Top-{} Blind Spots:", rep.blind_spots.len());
         for (i, bs) in rep.blind_spots.iter().enumerate() {
@@ -3110,9 +3857,21 @@ fn print_bot_report(rep: &BotEvaluationReport) {
                 .map(|e| format!("{e:.0}"))
                 .unwrap_or_else(|| "?".to_string());
             let win_tag = if bs.is_winner { "W" } else { "-" };
+            let cf_str = match &bs.cf {
+                Some(cf) => format!(
+                    " | CF(K={}): hum={:.1}% bot={:.1}% d={:+.1}%±{:.1}%",
+                    cf.rollouts,
+                    cf.human_cf_wr * 100.0,
+                    cf.bot_cf_wr * 100.0,
+                    cf.delta_wr * 100.0,
+                    cf.ci95 * 100.0
+                ),
+                None => String::new(),
+            };
             println!(
-                "    #{:02} table={} {}P R{} elo={}({}) fame={}/{}c act={} | human={} vs bot={}({:.1}%) | bot_p={:.2}% rank={}/{} | mkt=[{}]",
+                "    #{:02} [{}] table={} {}P R{} elo={}({}) fame={}/{}c act={} | human={} vs bot={}({:.1}%) | bot_p={:.2}% rank={}/{}{} | mkt=[{}]",
                 i + 1,
+                bs.cluster,
                 bs.table_id,
                 bs.num_players,
                 bs.round,
@@ -3127,6 +3886,7 @@ fn print_bot_report(rep: &BotEvaluationReport) {
                 bs.bot_prob * 100.0,
                 bs.bot_rank,
                 bs.num_legal,
+                cf_str,
                 bs.market_summary
             );
         }
@@ -3206,9 +3966,31 @@ fn build_json_report(
                         "bot_rank": bs.bot_rank,
                         "num_legal": bs.num_legal,
                         "nll": bs.nll,
+                        "cluster": bs.cluster,
+                        "cf": bs.cf.as_ref().map(|c| json!({
+                            "rollouts": c.rollouts,
+                            "human_cf_wr": c.human_cf_wr,
+                            "bot_cf_wr": c.bot_cf_wr,
+                            "delta_wr": c.delta_wr,
+                            "ci95": c.ci95,
+                        })),
                     })
                 })
                 .collect();
+            let cluster_to_json = |c: &ClusterCfSummary| -> Value {
+                json!({
+                    "cluster": c.cluster,
+                    "n": c.count,
+                    "total_rollouts": c.total_rollouts,
+                    "human_cf_wr": c.mean_human_cf_wr,
+                    "bot_cf_wr": c.mean_bot_cf_wr,
+                    "delta_wr": c.mean_delta_wr,
+                    "ci95": c.ci95,
+                    "genuine_blind_spots": c.genuine_blind_spots,
+                    "human_mistakes": c.human_mistakes,
+                    "ties": c.ties,
+                })
+            };
             json!({
                 "label": b.label,
                 "overall": b.overall.to_json(),
@@ -3216,6 +3998,10 @@ fn build_json_report(
                 "by_players": players_map,
                 "by_round": round_map,
                 "by_action_class": action_map,
+                "cf_policy": b.cf_policy_label,
+                "cf_rollouts": b.cf_rollouts,
+                "cf_overall": b.cf_overall.as_ref().map(&cluster_to_json),
+                "cf_by_cluster": b.cf_by_cluster.iter().map(&cluster_to_json).collect::<Vec<_>>(),
                 "blind_spots": spots,
             })
         })
@@ -3249,7 +4035,7 @@ fn build_json_report(
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  fliptoons-cli analyze-replays <dir> [--min-elo <u32>] [--players 2|3|4|all] [--mode s2|combined|all] [--bots <comma-separated BotSpecs>] [--top-blindspots <N>] [--seed <u64>] [--json-out <path>]"
+        "Usage:\n  fliptoons-cli analyze-replays <dir> [--min-elo <u32>] [--players 2|3|4|all] [--mode s2|combined|all] [--bots <comma-separated BotSpecs>] [--top-blindspots <N>] [--cf-rollouts <K>] [--cf-policy <model.bin>] [--cf-scope top|all] [--threads <T>] [--seed <u64>] [--json-out <path>]"
     );
 }
 
@@ -3462,7 +4248,7 @@ mod tests {
             telemetry: Arc::new(Mutex::new(SearchTelemetry::default())),
         };
 
-        let nn_rep = evaluate_bot_on_decisions(&nn_bot, &decisions, &registry, 10, 123);
+        let nn_rep = evaluate_bot_on_decisions(&nn_bot, &decisions, &registry, 10, 123, 1, None);
         assert_eq!(nn_rep.overall.count, 4);
         assert!(nn_rep.overall.mean_nll().is_finite() && nn_rep.overall.mean_nll() >= 0.0);
         assert_eq!(
@@ -3491,11 +4277,11 @@ mod tests {
             4
         );
 
-        let v3_rep = evaluate_bot_on_decisions(&v3_bot, &decisions, &registry, 10, 123);
+        let v3_rep = evaluate_bot_on_decisions(&v3_bot, &decisions, &registry, 10, 123, 1, None);
         assert_eq!(v3_rep.overall.count, 4);
         assert!(v3_rep.overall.mean_nll().is_finite());
 
-        let rnd_rep = evaluate_bot_on_decisions(&BotSpec::Random, &decisions, &registry, 10, 123);
+        let rnd_rep = evaluate_bot_on_decisions(&BotSpec::Random, &decisions, &registry, 10, 123, 1, None);
         assert_eq!(rnd_rep.overall.count, 4);
         assert!(rnd_rep.overall.mean_nll() > 0.0);
     }
@@ -3552,5 +4338,255 @@ mod tests {
         assert_eq!(report["bots"][0]["overall"]["n"].as_u64(), Some(2));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn back_reconstructs_premature_r1_gamedatas_display_snapshot() {
+        let registry = CardRegistry::default();
+        // gamedatas.display already has GROUNDHOG(506) which is actually drawn in m6 marketRefilled,
+        // while p1 hires MOLE(599) in m4 before m6 marketRefilled.
+        let bundle = json!({
+            "schemaVersion": 2,
+            "meta": { "tableId": "900000001", "isCombiningGames": false, "playerCount": 2 },
+            "gamedatas": {
+                "baseGame": "fliptoons2",
+                "isCombiningGames": false,
+                "playerorder": ["1001", "1002"],
+                "display": [
+                    { "id": "506", "typeArg": 107, "name": "GROUNDHOG", "location": "market", "locationArg": 0 },
+                    { "id": "502", "typeArg": 111, "name": "HEN", "location": "market", "locationArg": 1 },
+                    { "id": "503", "typeArg": 121, "name": "FOX", "location": "market", "locationArg": 2 },
+                    { "id": "504", "typeArg": 124, "name": "GORILLA", "location": "market", "locationArg": 3 },
+                    { "id": "505", "typeArg": 126, "name": "ZEBRA", "location": "market", "locationArg": 4 }
+                ],
+                "players": {
+                    "1001": { "name": "P1", "playerNo": 1, "firstPlayer": true, "deck": 6, "display": [], "dismiss": [] },
+                    "1002": { "name": "P2", "playerNo": 2, "firstPlayer": false, "deck": 6, "display": [], "dismiss": [] }
+                }
+            },
+            "g_gamelogs": [
+                {
+                    "move_id": 1,
+                    "data": [
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "101", "typeArg": 101, "name": "LADYBUG", "location": "display-1001-0", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "102", "typeArg": 102, "name": "MOSQUITO", "location": "display-1001-1", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "103", "typeArg": 102, "name": "MOSQUITO", "location": "display-1001-2", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "104", "typeArg": 103, "name": "GRASSHOPPER", "location": "display-1001-3", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "105", "typeArg": 104, "name": "SPIDER", "location": "display-1001-4", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "106", "typeArg": 105, "name": "FIREFLY", "location": "display-1001-5", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "201", "typeArg": 101, "name": "LADYBUG", "location": "display-1002-0", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "202", "typeArg": 102, "name": "MOSQUITO", "location": "display-1002-1", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "203", "typeArg": 102, "name": "MOSQUITO", "location": "display-1002-2", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "204", "typeArg": 103, "name": "GRASSHOPPER", "location": "display-1002-3", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "205", "typeArg": 104, "name": "SPIDER", "location": "display-1002-4", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "206", "typeArg": 105, "name": "FIREFLY", "location": "display-1002-5", "flipped": false } } },
+                        { "type": "fameChecked", "args": { "playerId": "1001", "fame": 6 } },
+                        { "type": "fameChecked", "args": { "playerId": "1002", "fame": 6 } }
+                    ]
+                },
+                {
+                    "move_id": 4,
+                    "data": [
+                        { "type": "toonCardHired", "args": { "playerId": "1001", "isUndo": false, "source": "MARKET ACTION", "toonCard": { "id": "599", "typeArg": 110, "name": "MOLE" } } }
+                    ]
+                },
+                {
+                    "move_id": 6,
+                    "data": [
+                        { "type": "marketRefilled", "args": { "newCards": [ { "id": "506", "typeArg": 107, "name": "GROUNDHOG", "location": "market", "locationArg": 0 } ] } },
+                        { "type": "marketRearranged", "args": { "updatedCards": [
+                            { "id": "506", "typeArg": 107, "name": "GROUNDHOG", "locationArg": 0 },
+                            { "id": "502", "typeArg": 111, "name": "HEN", "locationArg": 1 },
+                            { "id": "503", "typeArg": 121, "name": "FOX", "locationArg": 2 },
+                            { "id": "504", "typeArg": 124, "name": "GORILLA", "locationArg": 3 },
+                            { "id": "505", "typeArg": 126, "name": "ZEBRA", "locationArg": 4 }
+                        ] } },
+                        { "type": "toonCardHired", "args": { "playerId": "1002", "isUndo": false, "source": "MARKET ACTION", "toonCard": { "id": "502", "typeArg": 111, "name": "HEN" } } }
+                    ]
+                }
+            ]
+        });
+
+        let (_, decisions, fidelity) =
+            reconstruct_decisions(&bundle, Path::new("premature_mkt.json"), &registry).unwrap();
+        assert_eq!(fidelity.exact_legal_matches, fidelity.total_observed_actions);
+        assert!(fidelity.skipped_reasons.is_empty());
+        assert!(decisions.iter().any(|d| d.seat == 0 && d.human_action == Action::HireMarketSlot(0)));
+        assert!(decisions.iter().any(|d| d.seat == 1 && d.human_action == Action::HireMarketSlot(1)));
+    }
+
+    #[test]
+    fn vulture_end_of_turn_dismiss_and_fame_checked_sync_keep_second_player_market_legal() {
+        // Uses default CardRegistry (where VULTURE base_fame is None/0) to verify BOTH:
+        // 1) fameChecked authoritative fame sync (+ Firefly lowest-fame bonus),
+        // 2) VULTURE end-of-turn dismiss only closes P1's turn, leaving Phase::Market open for P2.
+        let registry = CardRegistry::default();
+        let bundle = json!({
+            "schemaVersion": 2,
+            "meta": { "tableId": "900000002", "isCombiningGames": false, "playerCount": 2 },
+            "gamedatas": {
+                "baseGame": "fliptoons2",
+                "isCombiningGames": false,
+                "playerorder": ["1001", "1002"],
+                "display": [
+                    { "id": "501", "typeArg": 106, "name": "SALAMANDER", "location": "market", "locationArg": 0 },
+                    { "id": "502", "typeArg": 108, "name": "RAT", "location": "market", "locationArg": 1 },
+                    { "id": "503", "typeArg": 109, "name": "GOLDFISH", "location": "market", "locationArg": 2 },
+                    { "id": "504", "typeArg": 111, "name": "HEN", "location": "market", "locationArg": 3 },
+                    { "id": "505", "typeArg": 127, "name": "SHARK", "location": "market", "locationArg": 4 }
+                ],
+                "players": {
+                    "1001": { "name": "P1", "playerNo": 1, "firstPlayer": true, "deck": 6, "display": [], "dismiss": [] },
+                    "1002": { "name": "P2", "playerNo": 2, "firstPlayer": false, "deck": 6, "display": [], "dismiss": [] }
+                }
+            },
+            "g_gamelogs": [
+                {
+                    "move_id": 1,
+                    "data": [
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "101", "typeArg": 101, "name": "LADYBUG", "location": "display-1001-0", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "102", "typeArg": 102, "name": "MOSQUITO", "location": "display-1001-1", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "103", "typeArg": 103, "name": "GRASSHOPPER", "location": "display-1001-2", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "104", "typeArg": 104, "name": "SPIDER", "location": "display-1001-3", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "105", "typeArg": 105, "name": "FIREFLY", "location": "display-1001-4", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "106", "typeArg": 125, "name": "VULTURE", "location": "display-1001-5", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "201", "typeArg": 101, "name": "LADYBUG", "location": "display-1002-0", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "202", "typeArg": 102, "name": "MOSQUITO", "location": "display-1002-1", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "203", "typeArg": 103, "name": "GRASSHOPPER", "location": "display-1002-2", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "204", "typeArg": 104, "name": "SPIDER", "location": "display-1002-3", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "205", "typeArg": 105, "name": "FIREFLY", "location": "display-1002-4", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "206", "typeArg": 102, "name": "MOSQUITO", "location": "display-1002-5", "flipped": false } } },
+                        // P1 has VULTURE (+6 on BGA -> 12), P2 has 7 (+2 Firefly -> 9 spendable)
+                        { "type": "fameChecked", "args": { "playerId": "1001", "fame": 12 } },
+                        { "type": "fameChecked", "args": { "playerId": "1002", "fame": 7 } }
+                    ]
+                },
+                {
+                    "move_id": 2,
+                    "data": [
+                        // P1 spends 10c (only legal if fameChecked synced P1 to 12) then Vulture auto-dismisses
+                        { "type": "toonCardHired", "args": { "playerId": "1001", "isUndo": false, "source": "MARKET ACTION", "toonCard": { "id": "504", "typeArg": 111, "name": "HEN" } } },
+                        { "type": "toonCardDismissed", "args": { "playerId": "1001", "isUndo": false, "source": "VULTURE", "toonCard": { "id": "102", "typeArg": 102, "name": "MOSQUITO" } } },
+                        { "type": "marketRefilled", "args": { "newCards": [ { "id": "506", "typeArg": 110, "name": "MOLE", "location": "market", "locationArg": 3 } ] } },
+                        { "type": "marketRearranged", "args": { "updatedCards": [
+                            { "id": "501", "typeArg": 106, "name": "SALAMANDER", "locationArg": 0 },
+                            { "id": "502", "typeArg": 108, "name": "RAT", "locationArg": 1 },
+                            { "id": "503", "typeArg": 109, "name": "GOLDFISH", "locationArg": 2 },
+                            { "id": "506", "typeArg": 110, "name": "MOLE", "locationArg": 3 },
+                            { "id": "505", "typeArg": 127, "name": "SHARK", "locationArg": 4 }
+                        ] } },
+                        // P2 must still be in Phase::Market and have 7 + 2 (Firefly) = 9c spendable (4c + 5c)
+                        { "type": "toonCardHired", "args": { "playerId": "1002", "isUndo": false, "source": "MARKET ACTION", "toonCard": { "id": "502", "typeArg": 108, "name": "RAT" } } },
+                        { "type": "toonCardDismissed", "args": { "playerId": "1002", "isUndo": false, "source": "MARKET ACTION", "toonCard": { "id": "206", "typeArg": 102, "name": "MOSQUITO" } } }
+                    ]
+                }
+            ]
+        });
+
+        let (_, decisions, fidelity) =
+            reconstruct_decisions(&bundle, Path::new("vulture_fame.json"), &registry).unwrap();
+        assert_eq!(fidelity.exact_legal_matches, fidelity.total_observed_actions);
+        assert!(fidelity.skipped_reasons.is_empty());
+        assert!(decisions.iter().any(|d| d.seat == 0 && d.human_action == Action::HireMarketSlot(3)));
+        assert!(decisions.iter().any(|d| d.seat == 1 && matches!(d.human_action, Action::DismissGridCard { .. })));
+    }
+
+    #[test]
+    fn undo_after_panther_hire_and_starfish_unflip_are_reconstructed_legally() {
+        let registry = CardRegistry::default();
+        let bundle = json!({
+            "schemaVersion": 2,
+            "meta": { "tableId": "900000003", "isCombiningGames": false, "playerCount": 2 },
+            "gamedatas": {
+                "baseGame": "fliptoons2",
+                "isCombiningGames": false,
+                "playerorder": ["1001", "1002"],
+                "display": [
+                    { "id": "501", "typeArg": 114, "name": "PANTHER", "location": "market", "locationArg": 0 },
+                    { "id": "502", "typeArg": 108, "name": "RAT", "location": "market", "locationArg": 1 },
+                    { "id": "503", "typeArg": 109, "name": "GOLDFISH", "location": "market", "locationArg": 2 },
+                    { "id": "504", "typeArg": 111, "name": "HEN", "location": "market", "locationArg": 3 },
+                    { "id": "505", "typeArg": 127, "name": "SHARK", "location": "market", "locationArg": 4 }
+                ],
+                "players": {
+                    "1001": { "name": "P1", "playerNo": 1, "firstPlayer": true, "deck": 6, "display": [], "dismiss": [] },
+                    "1002": { "name": "P2", "playerNo": 2, "firstPlayer": false, "deck": 6, "display": [], "dismiss": [] }
+                }
+            },
+            "g_gamelogs": [
+                {
+                    "move_id": 1,
+                    "data": [
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "101", "typeArg": 101, "name": "LADYBUG", "location": "display-1001-0", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "102", "typeArg": 102, "name": "MOSQUITO", "location": "display-1001-1", "flipped": false } } },
+                        // Flip MOSQUITO(102) face-down, then Starfish flips it back face-up (flipped=false)
+                        { "type": "cardFlipped", "args": { "playerId": "1001", "toonCard1": { "id": "102", "typeArg": 102, "name": "MOSQUITO", "flipped": true } } },
+                        { "type": "cardFlipped", "args": { "playerId": "1001", "toonCard1": { "id": "102", "typeArg": 102, "name": "MOSQUITO", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "103", "typeArg": 103, "name": "GRASSHOPPER", "location": "display-1001-2", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "104", "typeArg": 104, "name": "SPIDER", "location": "display-1001-3", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "105", "typeArg": 105, "name": "FIREFLY", "location": "display-1001-4", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1001", "toonCard": { "id": "106", "typeArg": 127, "name": "SHARK", "location": "display-1001-5", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "201", "typeArg": 101, "name": "LADYBUG", "location": "display-1002-0", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "202", "typeArg": 102, "name": "MOSQUITO", "location": "display-1002-1", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "203", "typeArg": 103, "name": "GRASSHOPPER", "location": "display-1002-2", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "204", "typeArg": 104, "name": "SPIDER", "location": "display-1002-3", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "205", "typeArg": 105, "name": "FIREFLY", "location": "display-1002-4", "flipped": false } } },
+                        { "type": "cardRevealed", "args": { "playerId": "1002", "toonCard": { "id": "206", "typeArg": 127, "name": "SHARK", "location": "display-1002-5", "flipped": false } } },
+                        { "type": "fameChecked", "args": { "playerId": "1001", "fame": 10 } },
+                        { "type": "fameChecked", "args": { "playerId": "1002", "fame": 10 } }
+                    ]
+                },
+                {
+                    "move_id": 2,
+                    "data": [
+                        // Hire PANTHER (triggers PantherDismiss & clears core undo_stack), then undo it, then dismiss unflipped MOSQUITO(102)
+                        { "type": "toonCardHired", "args": { "playerId": "1001", "isUndo": false, "source": "MARKET ACTION", "toonCard": { "id": "501", "typeArg": 114, "name": "PANTHER" } } },
+                        { "type": "toonCardHired", "args": { "playerId": "1001", "isUndo": true, "toonCard": { "id": "501", "typeArg": 114, "name": "PANTHER" } } },
+                        { "type": "toonCardDismissed", "args": { "playerId": "1001", "isUndo": false, "source": "MARKET ACTION", "toonCard": { "id": "102", "typeArg": 102, "name": "MOSQUITO" } } }
+                    ]
+                }
+            ]
+        });
+
+        let (_, decisions, fidelity) =
+            reconstruct_decisions(&bundle, Path::new("panther_undo_unflip.json"), &registry).unwrap();
+        assert_eq!(fidelity.exact_legal_matches, fidelity.total_observed_actions);
+        assert!(fidelity.skipped_reasons.is_empty());
+        assert!(decisions.iter().any(|d| d.seat == 0 && matches!(d.human_action, Action::DismissGridCard { .. })));
+    }
+
+    #[test]
+    fn counterfactual_rollouts_populate_blindspot_and_cluster_summaries() {
+        let registry = CardRegistry::default();
+        let bundle = synthetic_s2_replay_bundle(false, 1680.0, 1320.0);
+        let (_, decisions, _) =
+            reconstruct_decisions(&bundle, Path::new("synthetic_cf.json"), &registry).unwrap();
+
+        let net = Arc::new(PolicyValueNet::new_deterministic(7));
+        let nn_bot = BotSpec::Nn {
+            label: "nn:det".to_string(),
+            net: Arc::clone(&net),
+            cfg: NnBotConfig::default(),
+        };
+        let cf_cfg = CfConfig {
+            rollouts: 4,
+            scope: CfScope::All,
+            policy_label: "nn:det".to_string(),
+            net: Arc::clone(&net),
+        };
+        let rep = evaluate_bot_on_decisions(&nn_bot, &decisions, &registry, 10, 99, 2, Some(&cf_cfg));
+        assert_eq!(rep.cf_rollouts, 4);
+        assert!(rep.cf_overall.is_some());
+        let ov = rep.cf_overall.as_ref().unwrap();
+        assert!(ov.count >= 1);
+        assert!((0.0..=1.0).contains(&ov.mean_human_cf_wr));
+        assert!((0.0..=1.0).contains(&ov.mean_bot_cf_wr));
+        assert!(ov.ci95.is_finite() && ov.ci95 >= 0.0);
+        assert!(!rep.cf_by_cluster.is_empty());
+        for bs in &rep.blind_spots {
+            let cf = bs.cf.as_ref().expect("blind spot should carry CF eval");
+            assert_eq!(cf.rollouts, 4);
+            assert!((cf.delta_wr - (cf.human_cf_wr - cf.bot_cf_wr)).abs() < 1e-9);
+        }
     }
 }
