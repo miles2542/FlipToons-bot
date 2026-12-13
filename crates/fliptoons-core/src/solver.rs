@@ -284,7 +284,7 @@ fn build_post_cleanup_snapshot(
 
 /// Returns a private search clone with hidden `toon_deck`, all players' hidden `deck`
 /// orders, and live `SplitRng` sanitized so BFS/MC search cannot leak hidden order.
-pub(crate) fn sanitize_search_state(state: &GameState, seed: u64) -> GameState {
+pub fn sanitize_search_state(state: &GameState, seed: u64) -> GameState {
     let mut search_state = *state;
     search_state.toon_deck.canonicalize();
     let mut toon_rng =

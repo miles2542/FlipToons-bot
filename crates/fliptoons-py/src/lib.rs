@@ -1,3 +1,4 @@
+mod vec_env_v4;
 use fliptoons_core::card::{CardRegistry, Season};
 use fliptoons_core::nn::PolicyValueNet;
 use fliptoons_core::rl::{
@@ -1153,5 +1154,8 @@ fn fliptoons_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NUM_ACTIONS", NUM_ACTIONS)?;
     m.add("MAX_PLAYERS", MAX_PLAYERS)?;
     m.add("CARD_BINS", CARD_BINS)?;
+    m.add_class::<vec_env_v4::VecEnvV4>()?;
+    m.add_function(wrap_pyfunction!(vec_env_v4::eval_ftn4_bin_parity, m)?)?;
+    m.add_function(wrap_pyfunction!(vec_env_v4::get_static_card_props_v4, m)?)?;
     Ok(())
 }
