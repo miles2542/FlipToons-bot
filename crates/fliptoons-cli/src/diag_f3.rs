@@ -5,9 +5,15 @@ use fliptoons_core::card::{CardId, CardRegistry, Season, StarterMode, NUM_CARDS}
 use fliptoons_core::deck::{CardInstance, DeckBuf};
 use fliptoons_core::deck_summary::{DeckEvalContext, DeckSummary};
 use fliptoons_core::nn::PolicyValueNet;
+use fliptoons_core::nn_v4::{NnScratchV4, PolicyValueNetV4, FTN4_MAGIC};
 use fliptoons_core::rl::{
-    encode_observation_from_seat, evaluate_terminal_win_probs, RlState, RlSubphase, F_GLOBAL,
-    F_SEAT, NUM_ACTIONS,
+    advance_phases_capturing_afterstate, encode_observation_from_seat, evaluate_terminal_win_probs,
+    rl_subphase_of, RlState, RlSubphase, F_GLOBAL, F_SEAT, NUM_ACTIONS,
+};
+use fliptoons_core::rl_v4::{
+    encode_afterstate_observation_v4_into, encode_observation_v4_with_raccoon_into,
+    fill_legal_action_mask_v4, index_to_action_v4_with_raccoon, ObsV4, ACT_PASS_V4,
+    ACT_RACCOON_PILE_START_V4, NUM_ACTIONS_V4,
 };
 use fliptoons_core::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
 use fliptoons_core::solver::evaluate_deck_flip_ev;
@@ -127,30 +133,123 @@ fn sample_policy_action(
     last_legal
 }
 
+enum DiagNet {
+    V23(PolicyValueNet),
+    V4 {
+        net: PolicyValueNetV4,
+        structural_only: bool,
+    },
+}
+
+fn sample_policy_action_v4(
+    logits: &[f32; NUM_ACTIONS_V4],
+    mask: &[bool; NUM_ACTIONS_V4],
+    temp: f32,
+    rng: &mut Xoshiro256PlusPlus,
+) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] && logits[i] > best_val {
+            best_val = logits[i];
+            best_idx = i;
+        }
+    }
+    if temp <= 0.0 {
+        return best_idx;
+    }
+    let inv_t = 1.0f32 / temp;
+    let mut probs = [0.0f32; NUM_ACTIONS_V4];
+    let mut sum = 0.0f32;
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] {
+            let p = ((logits[i] - best_val) * inv_t).exp();
+            probs[i] = p;
+            sum += p;
+        }
+    }
+    if !sum.is_finite() || sum <= 0.0 {
+        return best_idx;
+    }
+    let u = ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let mut target = (u as f32) * sum;
+    let mut last_legal = best_idx;
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] {
+            last_legal = i;
+            target -= probs[i];
+            if target <= 0.0 {
+                return i;
+            }
+        }
+    }
+    last_legal
+}
+
+fn rotate_state_seats(state: &GameState, shift: usize) -> GameState {
+    let mut rot = *state;
+    let n = state.num_players as usize;
+    let shift = shift % n;
+    for s in 0..n {
+        rot.players[(s + shift) % n] = state.players[s];
+    }
+    rot.first_player = (((state.first_player as usize) + shift) % n) as u8;
+    rot.active_player = (((state.active_player as usize) + shift) % n) as u8;
+    rot.critics_choice = state
+        .critics_choice
+        .map(|c| (((c as usize) + shift) % n) as u8);
+    rot
+}
+
 fn eval_v_after_from_seat(
-    net: &PolicyValueNet,
+    net: &DiagNet,
     registry: &CardRegistry,
     state: &GameState,
     perspective_seat: usize,
 ) -> [f64; MAX_PLAYERS] {
-    let mut x_seat = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-    let mut x_global = [0.0f32; F_GLOBAL];
-    let mut seat_mask = [false; MAX_PLAYERS];
-    encode_observation_from_seat(
-        state,
-        registry,
-        perspective_seat,
-        None,
-        &mut x_seat,
-        &mut x_global,
-        &mut seat_mask,
-    );
-    let rel_v = net.forward_v_after(&x_seat, &x_global, &seat_mask);
     let mut abs_v = [0.0f64; MAX_PLAYERS];
     let n = state.num_players as usize;
-    let p = perspective_seat % n;
-    for k in 0..n {
-        abs_v[(p + k) % n] = rel_v[k] as f64;
+    match net {
+        DiagNet::V23(v23) => {
+            let mut x_seat = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+            let mut x_global = [0.0f32; F_GLOBAL];
+            let mut seat_mask = [false; MAX_PLAYERS];
+            encode_observation_from_seat(
+                state,
+                registry,
+                perspective_seat,
+                None,
+                &mut x_seat,
+                &mut x_global,
+                &mut seat_mask,
+            );
+            let rel_v = v23.forward_v_after(&x_seat, &x_global, &seat_mask);
+            let p = perspective_seat % n;
+            for k in 0..n {
+                abs_v[(p + k) % n] = rel_v[k] as f64;
+            }
+        }
+        DiagNet::V4 {
+            net: v4,
+            structural_only,
+        } => {
+            let shift = perspective_seat % n;
+            let eval_state = if shift == 0 {
+                *state
+            } else {
+                rotate_state_seats(state, shift)
+            };
+            let mut obs = ObsV4::zeroed();
+            let mut scratch = NnScratchV4::new(1);
+            encode_afterstate_observation_v4_into(&eval_state, registry, *structural_only, &mut obs);
+            let rel_v = v4.forward_v_after(&obs, &mut scratch);
+            // `rel_v[r]` corresponds to seat `(eval_state.first_player + r) % n` in `eval_state`,
+            // which holds original seat `(state.first_player + r) % n`.
+            let orig_first = (state.first_player as usize) % n;
+            for r in 0..n {
+                abs_v[(orig_first + r) % n] = rel_v[r] as f64;
+            }
+        }
     }
     abs_v
 }
@@ -158,7 +257,7 @@ fn eval_v_after_from_seat(
 /// Samples `S2_AFTERSTATES_PER_N` regular pre-Flip afterstates per player count (`2P/3P/4P`, 300 total)
 /// by rolling out `net` self-play games and sampling across rounds R1–R7.
 fn sample_s2_afterstates(
-    net: &PolicyValueNet,
+    net: &DiagNet,
     registry: &CardRegistry,
     seed: u64,
 ) -> Vec<SampledAfterstate> {
@@ -179,45 +278,131 @@ fn sample_s2_afterstates(
             let f_seed = splitmix64(g_seed ^ 0x5A5A_A5A5_0F0F_F0F0);
             let mut p_rng = Xoshiro256PlusPlus::seed_from_u64(splitmix64(g_seed ^ 0x1357_2468));
 
-            let mut rl = RlState::new(GameState::new(
-                registry,
-                Season::Season2,
-                n_u8,
-                m_seed,
-                f_seed,
-            ));
-            rl.advance_to_decision_or_terminal(registry);
-
             let mut game_afterstates: Vec<SampledAfterstate> = Vec::new();
-            let mut x_seat = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-            let mut x_global = [0.0f32; F_GLOBAL];
-            let mut seat_mask = [false; MAX_PLAYERS];
-            let mut mask = [false; NUM_ACTIONS];
-            let mut logits = [0.0f32; NUM_ACTIONS];
-            let mut v_dec = [0.0f32; MAX_PLAYERS];
+            match net {
+                DiagNet::V23(v23) => {
+                    let mut rl = RlState::new(GameState::new(
+                        registry,
+                        Season::Season2,
+                        n_u8,
+                        m_seed,
+                        f_seed,
+                    ));
+                    rl.advance_to_decision_or_terminal(registry);
 
-            while !rl.is_terminal() && rl.game.round <= 12 {
-                rl.encode_observation(registry, &mut x_seat, &mut x_global, &mut seat_mask);
-                rl.fill_action_mask(registry, &mut mask);
-                net.forward_one(
-                    &x_seat,
-                    &x_global,
-                    &seat_mask,
-                    rl.rl_subphase(),
-                    &mut logits,
-                    &mut v_dec,
-                );
-                let act = sample_policy_action(&logits, &mask, 0.5, &mut p_rng);
-                match rl.step_with_afterstate(registry, act) {
-                    Ok((_, Some(after))) if after.phase == Phase::Flip => {
-                        game_afterstates.push(SampledAfterstate {
-                            state: after,
-                            num_players: n,
-                            round: after.round,
-                        });
+                    let mut x_seat = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                    let mut x_global = [0.0f32; F_GLOBAL];
+                    let mut seat_mask = [false; MAX_PLAYERS];
+                    let mut mask = [false; NUM_ACTIONS];
+                    let mut logits = [0.0f32; NUM_ACTIONS];
+                    let mut v_dec = [0.0f32; MAX_PLAYERS];
+
+                    while !rl.is_terminal() && rl.game.round <= 12 {
+                        rl.encode_observation(registry, &mut x_seat, &mut x_global, &mut seat_mask);
+                        rl.fill_action_mask(registry, &mut mask);
+                        v23.forward_one(
+                            &x_seat,
+                            &x_global,
+                            &seat_mask,
+                            rl.rl_subphase(),
+                            &mut logits,
+                            &mut v_dec,
+                        );
+                        let act = sample_policy_action(&logits, &mask, 0.5, &mut p_rng);
+                        match rl.step_with_afterstate(registry, act) {
+                            Ok((_, Some(after))) if after.phase == Phase::Flip => {
+                                game_afterstates.push(SampledAfterstate {
+                                    state: after,
+                                    num_players: n,
+                                    round: after.round,
+                                });
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
+                }
+                DiagNet::V4 {
+                    net: v4,
+                    structural_only,
+                } => {
+                    let mut g = GameState::new(registry, Season::Season2, n_u8, m_seed, f_seed);
+                    let _ = advance_phases_capturing_afterstate(&mut g, registry);
+                    let mut obs = ObsV4::zeroed();
+                    let mut scratch = NnScratchV4::new(1);
+                    let mut mask = [false; NUM_ACTIONS_V4];
+
+                    while !matches!(g.phase, Phase::GameOver | Phase::FinalFlip) && g.round <= 12 {
+                        let persp = g.active_player as usize;
+                        let action_opt = if rl_subphase_of(&g, None) == RlSubphase::RaccoonPile {
+                            fill_legal_action_mask_v4(&g, None, registry, &mut mask);
+                            encode_observation_v4_with_raccoon_into(
+                                &g,
+                                persp,
+                                None,
+                                registry,
+                                *structural_only,
+                                &mut obs,
+                            );
+                            let (logits, _) = v4.forward(&obs, &mut scratch);
+                            let pile_act = sample_policy_action_v4(&logits, &mask, 0.5, &mut p_rng);
+                            if pile_act == ACT_PASS_V4 {
+                                Some(Action::RaccoonChoose(None))
+                            } else {
+                                let rel_seat = pile_act - ACT_RACCOON_PILE_START_V4;
+                                let abs_pile = ((persp + rel_seat) % n) as u8;
+                                fill_legal_action_mask_v4(&g, Some(abs_pile), registry, &mut mask);
+                                encode_observation_v4_with_raccoon_into(
+                                    &g,
+                                    persp,
+                                    Some(abs_pile),
+                                    registry,
+                                    *structural_only,
+                                    &mut obs,
+                                );
+                                let (logits2, _) = v4.forward(&obs, &mut scratch);
+                                let card_act =
+                                    sample_policy_action_v4(&logits2, &mask, 0.5, &mut p_rng);
+                                index_to_action_v4_with_raccoon(
+                                    &g,
+                                    card_act,
+                                    persp,
+                                    Some(abs_pile),
+                                    registry,
+                                )
+                            }
+                        } else {
+                            fill_legal_action_mask_v4(&g, None, registry, &mut mask);
+                            encode_observation_v4_with_raccoon_into(
+                                &g,
+                                persp,
+                                None,
+                                registry,
+                                *structural_only,
+                                &mut obs,
+                            );
+                            let (logits, _) = v4.forward(&obs, &mut scratch);
+                            let act_idx = sample_policy_action_v4(&logits, &mask, 0.5, &mut p_rng);
+                            index_to_action_v4_with_raccoon(&g, act_idx, persp, None, registry)
+                        };
+
+                        let Some(act) = action_opt else {
+                            break;
+                        };
+                        if g.apply_action(registry, act).is_err() {
+                            break;
+                        }
+                        let (_, _, after_opt) = advance_phases_capturing_afterstate(&mut g, registry);
+                        if let Some(after) = after_opt {
+                            if after.phase == Phase::Flip {
+                                game_afterstates.push(SampledAfterstate {
+                                    state: after,
+                                    num_players: n,
+                                    round: after.round,
+                                });
+                            }
+                        }
+                    }
                 }
             }
 
@@ -234,7 +419,7 @@ fn sample_s2_afterstates(
 
 /// Evaluates `k` independent post-Flip `V_dec` vectors from `afterstate` using batched NN forward passes.
 fn eval_post_flip_v_dec_mean(
-    net: &PolicyValueNet,
+    net: &DiagNet,
     registry: &CardRegistry,
     afterstate: &GameState,
     k_flips: usize,
@@ -243,64 +428,129 @@ fn eval_post_flip_v_dec_mean(
     let n = afterstate.num_players as usize;
     let mut sum_v = [0.0f64; MAX_PLAYERS];
 
-    // Collect non-terminal post-Flip states for batched NN evaluation.
-    let mut dec_x_seat: Vec<f32> = Vec::with_capacity(k_flips * MAX_PLAYERS * F_SEAT);
-    let mut dec_x_global: Vec<f32> = Vec::with_capacity(k_flips * F_GLOBAL);
-    let mut dec_seat_mask: Vec<bool> = Vec::with_capacity(k_flips * MAX_PLAYERS);
-    let mut dec_subphases: Vec<RlSubphase> = Vec::with_capacity(k_flips);
-    let mut dec_active: Vec<usize> = Vec::with_capacity(k_flips);
+    match net {
+        DiagNet::V23(v23) => {
+            let mut dec_x_seat: Vec<f32> = Vec::with_capacity(k_flips * MAX_PLAYERS * F_SEAT);
+            let mut dec_x_global: Vec<f32> = Vec::with_capacity(k_flips * F_GLOBAL);
+            let mut dec_seat_mask: Vec<bool> = Vec::with_capacity(k_flips * MAX_PLAYERS);
+            let mut dec_subphases: Vec<RlSubphase> = Vec::with_capacity(k_flips);
+            let mut dec_active: Vec<usize> = Vec::with_capacity(k_flips);
 
-    let mut xs_buf = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-    let mut xg_buf = [0.0f32; F_GLOBAL];
-    let mut sm_buf = [false; MAX_PLAYERS];
+            let mut xs_buf = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+            let mut xg_buf = [0.0f32; F_GLOBAL];
+            let mut sm_buf = [false; MAX_PLAYERS];
 
-    for j in 0..k_flips {
-        let f_seed = splitmix64(base_seed ^ (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let m_seed = splitmix64(f_seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+            for j in 0..k_flips {
+                let f_seed = splitmix64(base_seed ^ (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let m_seed = splitmix64(f_seed ^ 0xA5A5_5A5A_F0F0_0F0F);
 
-        let mut g = *afterstate;
-        g.rng = SplitRng::new(m_seed, f_seed);
-        g.toon_deck.shuffle(&mut g.rng.market_rng);
+                let mut g = *afterstate;
+                g.rng = SplitRng::new(m_seed, f_seed);
+                g.toon_deck.shuffle(&mut g.rng.market_rng);
 
-        let mut rl_post = RlState::new(g);
-        rl_post.advance_to_decision_or_terminal(registry);
+                let mut rl_post = RlState::new(g);
+                rl_post.advance_to_decision_or_terminal(registry);
 
-        if rl_post.is_terminal() {
-            let (p_term, _) =
-                evaluate_terminal_win_probs(&rl_post.game, registry, 64, splitmix64(f_seed ^ 0xCAFE));
-            for s in 0..n {
-                sum_v[s] += p_term[s] as f64;
+                if rl_post.is_terminal() {
+                    let (p_term, _) = evaluate_terminal_win_probs(
+                        &rl_post.game,
+                        registry,
+                        64,
+                        splitmix64(f_seed ^ 0xCAFE),
+                    );
+                    for s in 0..n {
+                        sum_v[s] += p_term[s] as f64;
+                    }
+                } else {
+                    rl_post.encode_observation(registry, &mut xs_buf, &mut xg_buf, &mut sm_buf);
+                    for seat_row in &xs_buf {
+                        dec_x_seat.extend_from_slice(seat_row);
+                    }
+                    dec_x_global.extend_from_slice(&xg_buf);
+                    dec_seat_mask.extend_from_slice(&sm_buf);
+                    dec_subphases.push(rl_post.rl_subphase());
+                    dec_active.push(rl_post.game.active_player as usize);
+                }
             }
-        } else {
-            rl_post.encode_observation(registry, &mut xs_buf, &mut xg_buf, &mut sm_buf);
-            for seat_row in &xs_buf {
-                dec_x_seat.extend_from_slice(seat_row);
+
+            let b = dec_subphases.len();
+            if b > 0 {
+                let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+                let mut out_v_dec = vec![0.0f32; b * MAX_PLAYERS];
+                v23.forward_batch(
+                    &dec_x_seat,
+                    &dec_x_global,
+                    &dec_seat_mask,
+                    &dec_subphases,
+                    b,
+                    &mut out_logits,
+                    &mut out_v_dec,
+                );
+                for i in 0..b {
+                    let active = dec_active[i];
+                    let v_slice = &out_v_dec[i * MAX_PLAYERS..(i + 1) * MAX_PLAYERS];
+                    for rel in 0..n {
+                        sum_v[(active + rel) % n] += v_slice[rel] as f64;
+                    }
+                }
             }
-            dec_x_global.extend_from_slice(&xg_buf);
-            dec_seat_mask.extend_from_slice(&sm_buf);
-            dec_subphases.push(rl_post.rl_subphase());
-            dec_active.push(rl_post.game.active_player as usize);
         }
-    }
+        DiagNet::V4 {
+            net: v4,
+            structural_only,
+        } => {
+            let mut dec_obs: Vec<ObsV4> = Vec::with_capacity(k_flips);
+            let mut dec_active: Vec<usize> = Vec::with_capacity(k_flips);
 
-    let b = dec_subphases.len();
-    if b > 0 {
-        let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
-        let mut out_v_dec = vec![0.0f32; b * MAX_PLAYERS];
-        net.forward_batch(
-            &dec_x_seat,
-            &dec_x_global,
-            &dec_seat_mask,
-            &dec_subphases,
-            b,
-            &mut out_logits,
-            &mut out_v_dec,
-        );
-        for i in 0..b {
-            let active = dec_active[i];
-            let v_slice = &out_v_dec[i * MAX_PLAYERS..(i + 1) * MAX_PLAYERS];
-            for rel in 0..n {
-                sum_v[(active + rel) % n] += v_slice[rel] as f64;
+            for j in 0..k_flips {
+                let f_seed = splitmix64(base_seed ^ (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let m_seed = splitmix64(f_seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+
+                let mut g = *afterstate;
+                g.rng = SplitRng::new(m_seed, f_seed);
+                g.toon_deck.shuffle(&mut g.rng.market_rng);
+
+                let mut rl_post = RlState::new(g);
+                rl_post.advance_to_decision_or_terminal(registry);
+
+                if rl_post.is_terminal() {
+                    let (p_term, _) = evaluate_terminal_win_probs(
+                        &rl_post.game,
+                        registry,
+                        64,
+                        splitmix64(f_seed ^ 0xCAFE),
+                    );
+                    for s in 0..n {
+                        sum_v[s] += p_term[s] as f64;
+                    }
+                } else {
+                    let active = rl_post.game.active_player as usize;
+                    let mut obs = ObsV4::zeroed();
+                    encode_observation_v4_with_raccoon_into(
+                        &rl_post.game,
+                        active,
+                        None,
+                        registry,
+                        *structural_only,
+                        &mut obs,
+                    );
+                    dec_obs.push(obs);
+                    dec_active.push(active);
+                }
+            }
+
+            let b = dec_obs.len();
+            if b > 0 {
+                let mut scratch = NnScratchV4::new(b);
+                let mut out_logits = vec![[0.0f32; NUM_ACTIONS_V4]; b];
+                let mut out_v_dec = vec![[0.0f32; MAX_PLAYERS]; b];
+                v4.forward_batch(&dec_obs, &mut scratch, &mut out_logits, &mut out_v_dec);
+                for i in 0..b {
+                    let active = dec_active[i];
+                    for rel in 0..n {
+                        sum_v[(active + rel) % n] += out_v_dec[i][rel] as f64;
+                    }
+                }
             }
         }
     }
@@ -408,19 +658,33 @@ fn sample_calibration_states(
     states
 }
 
-pub fn run_diag_f3(weights_path: &str, seed: u64) -> Result<(), String> {
+pub fn run_diag_f3(weights_path: &str, seed: u64, structural_only: bool) -> Result<(), String> {
     let t_total = Instant::now();
     let bytes = fs::read(weights_path)
         .map_err(|e| format!("Failed to read weights '{weights_path}': {e}"))?;
-    let net = PolicyValueNet::from_f16_bytes(&bytes)
-        .map_err(|e| format!("Failed to parse weights '{weights_path}': {e}"))?;
+    let net = if bytes.len() >= 4 && bytes[..4] == FTN4_MAGIC {
+        let v4 = PolicyValueNetV4::from_bytes(&bytes)
+            .map_err(|e| format!("Failed to parse FTN4 weights '{weights_path}': {e}"))?;
+        println!(
+            "=== F3 DIAGNOSTIC SUITE === weights={weights_path} format=FTN4 arch_variant={} structural_only={structural_only} params={} seed={seed}",
+            v4.arch_variant(),
+            v4.param_count()
+        );
+        DiagNet::V4 {
+            net: v4,
+            structural_only,
+        }
+    } else {
+        let v23 = PolicyValueNet::from_f16_bytes(&bytes)
+            .map_err(|e| format!("Failed to parse weights '{weights_path}': {e}"))?;
+        println!(
+            "=== F3 DIAGNOSTIC SUITE === weights={weights_path} format=FTN2/3 is_v3={} params={} seed={seed}",
+            v23.is_v3(),
+            v23.param_count()
+        );
+        DiagNet::V23(v23)
+    };
     let registry = CardRegistry::default();
-
-    println!(
-        "=== F3 DIAGNOSTIC SUITE === weights={weights_path} is_v3={} params={} seed={seed}",
-        net.is_v3(),
-        net.param_count()
-    );
 
     // ------------------------------------------------------------------------
     // Collect 300 S2 afterstates (100 each 2P/3P/4P) for Diagnostics 1, 2, 3
@@ -818,4 +1082,65 @@ pub fn run_diag_f3(weights_path: &str, seed: u64) -> Result<(), String> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ftn4_diag_f3_v_after_is_rotation_invariant_and_rb_finite() {
+        let registry = CardRegistry::default();
+        for &arch in &[0u32, 1u32] {
+            let v4 = PolicyValueNetV4::new_deterministic(55 + arch as u64, arch).unwrap();
+            let net = DiagNet::V4 {
+                net: v4,
+                structural_only: arch == 0,
+            };
+            let mut g = GameState::new(&registry, Season::Season2, 3, 101, 202);
+            let _ = advance_phases_capturing_afterstate(&mut g, &registry);
+            // Force a pre-Flip afterstate snapshot by applying pass until Flip.
+            let mut after_opt = None;
+            for _ in 0..30 {
+                if matches!(g.phase, Phase::GameOver | Phase::FinalFlip) {
+                    break;
+                }
+                let legal = g.legal_actions(&registry, false);
+                if legal.is_empty() {
+                    break;
+                }
+                let act = legal
+                    .iter()
+                    .copied()
+                    .find(|a| matches!(a, Action::PassMarketTurn))
+                    .unwrap_or(legal[0]);
+                if g.apply_action(&registry, act).is_err() {
+                    break;
+                }
+                let (_, _, after) = advance_phases_capturing_afterstate(&mut g, &registry);
+                if let Some(a) = after {
+                    if a.phase == Phase::Flip {
+                        after_opt = Some(a);
+                        break;
+                    }
+                }
+            }
+            let after = after_opt.expect("expected to reach a pre-Flip afterstate");
+            let v0 = eval_v_after_from_seat(&net, &registry, &after, 0);
+            for k in 1..3 {
+                let vk = eval_v_after_from_seat(&net, &registry, &after, k);
+                for s in 0..3 {
+                    assert!(
+                        (vk[s] - v0[s]).abs() < 1e-6,
+                        "arch={arch} rot={k} seat={s}: vk={} vs v0={}",
+                        vk[s],
+                        v0[s]
+                    );
+                }
+            }
+            let v_rb = eval_post_flip_v_dec_mean(&net, &registry, &after, 4, 999);
+            let sum: f64 = v_rb[0..3].iter().sum();
+            assert!((sum - 1.0).abs() < 1e-4, "RB mean must sum to ~1.0, got {sum}");
+        }
+    }
 }

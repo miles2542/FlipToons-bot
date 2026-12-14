@@ -10,9 +10,15 @@ use fliptoons_core::eval::play_game;
 use fliptoons_core::deck::CardInstance;
 use fliptoons_core::grid::{bga_slot_to_idx, GridCard};
 use fliptoons_core::nn::PolicyValueNet;
+use fliptoons_core::nn_v4::{NnScratchV4, PolicyValueNetV4, FTN4_MAGIC};
 use fliptoons_core::rl::{
     decode_canonical_action, encode_observation_with_raccoon, fill_action_mask_with_raccoon,
     rl_subphase_of, RlSubphase, ACT_PASS, ACT_RACCOON_PILE_START, F_GLOBAL, F_SEAT, NUM_ACTIONS,
+};
+use fliptoons_core::rl_v4::{
+    encode_observation_v4_with_raccoon_into, fill_legal_action_mask_v4,
+    index_to_action_v4_with_raccoon, ObsV4, ACT_PASS_V4, ACT_RACCOON_PILE_START_V4,
+    NUM_ACTIONS_V4,
 };
 use fliptoons_core::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
 use fliptoons_core::search::{advise_search, is_final_market_turn, SearchConfig};
@@ -26,7 +32,7 @@ use serde_json::{json, Value};
 use crate::diag_disagree::{
     actions_canonically_equal, classify_action, classify_round_bucket, ActionClass, RoundBucket,
 };
-use crate::{parse_flag, parse_search_preset, parse_v3_preset, BotSpec, SearchTelemetry};
+use crate::{parse_flag, parse_search_preset, parse_v3_preset, BotSpec, NnV4Bot, SearchTelemetry};
 
 const PROB_FLOOR: f64 = 1e-6;
 const SEARCH_POLICY_TAU: f64 = 0.030;
@@ -227,12 +233,97 @@ impl CfScope {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ValueMetricAccum {
+    pub count: usize,
+    pub brier_sum: f64,
+    pub logloss_sum: f64,
+    pub win_v_sum: f64,
+    pub win_count: usize,
+    pub loss_v_sum: f64,
+    pub loss_count: usize,
+}
+
+impl ValueMetricAccum {
+    fn record(&mut self, pred_win_prob: f64, is_winner: bool) {
+        if !pred_win_prob.is_finite() {
+            return;
+        }
+        let p = pred_win_prob.clamp(PROB_FLOOR, 1.0 - PROB_FLOOR);
+        let y = if is_winner { 1.0 } else { 0.0 };
+        self.count += 1;
+        let diff = p - y;
+        self.brier_sum += diff * diff;
+        self.logloss_sum += -(y * p.ln() + (1.0 - y) * (1.0 - p).ln());
+        if is_winner {
+            self.win_v_sum += pred_win_prob;
+            self.win_count += 1;
+        } else {
+            self.loss_v_sum += pred_win_prob;
+            self.loss_count += 1;
+        }
+    }
+
+    pub fn mean_brier(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.brier_sum / (self.count as f64)
+        }
+    }
+
+    pub fn mean_logloss(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.logloss_sum / (self.count as f64)
+        }
+    }
+
+    pub fn mean_win_v(&self) -> f64 {
+        if self.win_count == 0 {
+            0.0
+        } else {
+            self.win_v_sum / (self.win_count as f64)
+        }
+    }
+
+    pub fn mean_loss_v(&self) -> f64 {
+        if self.loss_count == 0 {
+            0.0
+        } else {
+            self.loss_v_sum / (self.loss_count as f64)
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "n": self.count,
+            "brier": self.mean_brier(),
+            "logloss": self.mean_logloss(),
+            "mean_win_v": self.mean_win_v(),
+            "mean_loss_v": self.mean_loss_v(),
+            "win_n": self.win_count,
+            "loss_n": self.loss_count,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum CfPolicyNet {
+    V23(Arc<PolicyValueNet>),
+    V4 {
+        net: Arc<PolicyValueNetV4>,
+        structural_only: bool,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct CfConfig {
     pub rollouts: u32,
     pub scope: CfScope,
     pub policy_label: String,
-    pub net: Arc<PolicyValueNet>,
+    pub net: CfPolicyNet,
 }
 
 #[derive(Clone, Debug)]
@@ -285,6 +376,7 @@ pub struct BlindSpot {
 pub struct BotEvaluationReport {
     pub label: String,
     pub overall: MetricAccum,
+    pub value_metrics: ValueMetricAccum,
     pub by_elo: BTreeMap<EloBucket, MetricAccum>,
     pub by_players: BTreeMap<u8, MetricAccum>,
     pub by_round: BTreeMap<RoundBucket, MetricAccum>,
@@ -2689,12 +2781,23 @@ fn find_face_up_card_in_grid(
 
 /// Evaluates a single bot's canonicalized probability distribution `Vec<(Action, f64)>` sorted
 /// descending by probability (summing to 1.0 over distinct canonical legal actions).
+#[allow(dead_code)]
 pub(crate) fn evaluate_bot_policy(
     bot: &BotSpec,
     state: &GameState,
     registry: &CardRegistry,
     seed: u64,
 ) -> Vec<(Action, f64)> {
+    evaluate_bot_policy_and_value(bot, state, registry, seed).0
+}
+
+/// Evaluates both policy distribution and acting-seat value prediction `v_dec[0]` (when available).
+pub(crate) fn evaluate_bot_policy_and_value(
+    bot: &BotSpec,
+    state: &GameState,
+    registry: &CardRegistry,
+    seed: u64,
+) -> (Vec<(Action, f64)>, Option<f64>) {
     let legal = state.legal_actions(registry, false);
     let mut canonical_actions: Vec<Action> = Vec::new();
     for a in legal {
@@ -2706,43 +2809,68 @@ pub(crate) fn evaluate_bot_policy(
         }
     }
     if canonical_actions.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     if canonical_actions.len() == 1 {
-        return vec![(canonical_actions[0], 1.0)];
+        let val = match bot {
+            BotSpec::Nn { net, .. }
+            | BotSpec::V3Search { net, .. }
+            | BotSpec::Expectimax { net, .. } => Some(nn_step_probs_and_value(net, state, registry, None).2),
+            BotSpec::NnV4 {
+                net,
+                structural_only,
+                ..
+            } => Some(nn_v4_step_probs_and_value(net, *structural_only, state, registry, None).2),
+            _ => None,
+        };
+        return (vec![(canonical_actions[0], 1.0)], val);
     }
 
     match bot {
         BotSpec::Random => {
             let p = 1.0 / (canonical_actions.len() as f64);
-            canonical_actions.into_iter().map(|a| (a, p)).collect()
+            (canonical_actions.into_iter().map(|a| (a, p)).collect(), None)
         }
-        BotSpec::Nn { net, .. } => nn_policy_distribution(net, state, registry, &canonical_actions),
+        BotSpec::Nn { net, .. } => {
+            let (dist, val) = nn_policy_and_value(net, state, registry, &canonical_actions);
+            (dist, Some(val))
+        }
+        BotSpec::NnV4 {
+            net,
+            structural_only,
+            ..
+        } => {
+            let (dist, val) =
+                nn_v4_policy_and_value(net, *structural_only, state, registry, &canonical_actions);
+            (dist, Some(val))
+        }
         BotSpec::V3Search { net, cfg, .. } => {
             let sanitized = sanitize_state_for_eval(state, seed);
             let advice = advise_search_v3(&sanitized, registry, net, cfg, seed);
-            let prior = nn_policy_distribution(net, state, registry, &canonical_actions);
-            combine_search_candidates_to_policy(
+            let (prior, val) = nn_policy_and_value(net, state, registry, &canonical_actions);
+            let dist = combine_search_candidates_to_policy(
                 state,
                 registry,
                 &canonical_actions,
                 &advice.candidates,
                 &prior,
                 SEARCH_POLICY_TAU,
-            )
+            );
+            (dist, Some(val))
         }
         BotSpec::Expectimax { net, cfg, .. } => {
             let sanitized = sanitize_state_for_eval(state, seed);
             let advice = advise_search(&sanitized, registry, net, cfg, seed, None);
-            let prior = nn_policy_distribution(net, state, registry, &canonical_actions);
-            combine_search_candidates_to_policy(
+            let (prior, val) = nn_policy_and_value(net, state, registry, &canonical_actions);
+            let dist = combine_search_candidates_to_policy(
                 state,
                 registry,
                 &canonical_actions,
                 &advice.candidates,
                 &prior,
                 SEARCH_POLICY_TAU,
-            )
+            );
+            (dist, Some(val))
         }
         BotSpec::McEv(cfg) => {
             let sanitized = sanitize_state_for_eval(state, seed);
@@ -2782,19 +2910,22 @@ pub(crate) fn evaluate_bot_policy(
             }
             if scored.is_empty() {
                 let p = 1.0 / (canonical_actions.len() as f64);
-                return canonical_actions.into_iter().map(|a| (a, p)).collect();
+                return (canonical_actions.into_iter().map(|a| (a, p)).collect(), None);
             }
             let uniform_prior: Vec<(Action, f64)> = canonical_actions
                 .iter()
                 .map(|&a| (a, 1.0 / (canonical_actions.len() as f64)))
                 .collect();
-            scores_to_policy(
-                state,
-                registry,
-                &canonical_actions,
-                &scored,
-                &uniform_prior,
-                0.05,
+            (
+                scores_to_policy(
+                    state,
+                    registry,
+                    &canonical_actions,
+                    &scored,
+                    &uniform_prior,
+                    0.05,
+                ),
+                None,
             )
         }
     }
@@ -2827,12 +2958,12 @@ fn masked_softmax(logits: &[f32; NUM_ACTIONS], mask: &[bool; NUM_ACTIONS]) -> [f
     probs
 }
 
-fn nn_step_probs(
+fn nn_step_probs_and_value(
     net: &PolicyValueNet,
     state: &GameState,
     registry: &CardRegistry,
     raccoon_pile: Option<u8>,
-) -> ([f64; NUM_ACTIONS], [bool; NUM_ACTIONS]) {
+) -> ([f64; NUM_ACTIONS], [bool; NUM_ACTIONS], f64) {
     let mut mask = [false; NUM_ACTIONS];
     fill_action_mask_with_raccoon(state, registry, raccoon_pile, &mut mask);
     let mut x_seat = [[0.0f32; F_SEAT]; MAX_PLAYERS];
@@ -2850,19 +2981,21 @@ fn nn_step_probs(
     let mut logits = [0.0f32; NUM_ACTIONS];
     let mut v_vec = [0.0f32; MAX_PLAYERS];
     net.forward_one(&x_seat, &x_global, &seat_mask, subphase, &mut logits, &mut v_vec);
-    (masked_softmax(&logits, &mask), mask)
+    (masked_softmax(&logits, &mask), mask, v_vec[0] as f64)
 }
 
-fn nn_policy_distribution(
+fn nn_policy_and_value(
     net: &PolicyValueNet,
     state: &GameState,
     registry: &CardRegistry,
     canonical_actions: &[Action],
-) -> Vec<(Action, f64)> {
+) -> (Vec<(Action, f64)>, f64) {
     let mut dist: Vec<(Action, f64)> = canonical_actions.iter().map(|&a| (a, 0.0)).collect();
+    let v_pred;
 
     if rl_subphase_of(state, None) == RlSubphase::RaccoonPile {
-        let (pile_probs, pile_mask) = nn_step_probs(net, state, registry, None);
+        let (pile_probs, pile_mask, v0) = nn_step_probs_and_value(net, state, registry, None);
+        v_pred = v0;
         for a_id in 0..NUM_ACTIONS {
             if !pile_mask[a_id] {
                 continue;
@@ -2875,7 +3008,8 @@ fn nn_policy_distribution(
                 let rel_seat = a_id - ACT_RACCOON_PILE_START;
                 let abs_pile = (((state.active_player as usize) + rel_seat)
                     % (state.num_players as usize)) as u8;
-                let (card_probs, card_mask) = nn_step_probs(net, state, registry, Some(abs_pile));
+                let (card_probs, card_mask, _) =
+                    nn_step_probs_and_value(net, state, registry, Some(abs_pile));
                 for c_id in 0..NUM_ACTIONS {
                     if !card_mask[c_id] {
                         continue;
@@ -2889,7 +3023,8 @@ fn nn_policy_distribution(
             }
         }
     } else {
-        let (probs, mask) = nn_step_probs(net, state, registry, None);
+        let (probs, mask, v0) = nn_step_probs_and_value(net, state, registry, None);
+        v_pred = v0;
         for a_id in 0..NUM_ACTIONS {
             if !mask[a_id] {
                 continue;
@@ -2901,7 +3036,130 @@ fn nn_policy_distribution(
     }
 
     normalize_and_sort_dist(&mut dist);
-    dist
+    (dist, v_pred)
+}
+
+fn masked_softmax_v4(
+    logits: &[f32; NUM_ACTIONS_V4],
+    mask: &[bool; NUM_ACTIONS_V4],
+) -> [f64; NUM_ACTIONS_V4] {
+    let mut max_l = f32::NEG_INFINITY;
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] && logits[i] > max_l {
+            max_l = logits[i];
+        }
+    }
+    let mut probs = [0.0f64; NUM_ACTIONS_V4];
+    if !max_l.is_finite() {
+        return probs;
+    }
+    let mut sum = 0.0f64;
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] {
+            let p = ((logits[i] - max_l) as f64).exp();
+            probs[i] = p;
+            sum += p;
+        }
+    }
+    if sum > 0.0 && sum.is_finite() {
+        for i in 0..NUM_ACTIONS_V4 {
+            probs[i] /= sum;
+        }
+    }
+    probs
+}
+
+fn nn_v4_step_probs_and_value(
+    net: &PolicyValueNetV4,
+    structural_only: bool,
+    state: &GameState,
+    registry: &CardRegistry,
+    raccoon_pile: Option<u8>,
+) -> ([f64; NUM_ACTIONS_V4], [bool; NUM_ACTIONS_V4], f64) {
+    let mut mask = [false; NUM_ACTIONS_V4];
+    fill_legal_action_mask_v4(state, raccoon_pile, registry, &mut mask);
+    let mut obs = ObsV4::zeroed();
+    encode_observation_v4_with_raccoon_into(
+        state,
+        state.active_player as usize,
+        raccoon_pile,
+        registry,
+        structural_only,
+        &mut obs,
+    );
+    let mut scratch = NnScratchV4::new(1);
+    let (logits, v_dec) = net.forward(&obs, &mut scratch);
+    (masked_softmax_v4(&logits, &mask), mask, v_dec[0] as f64)
+}
+
+fn nn_v4_policy_and_value(
+    net: &PolicyValueNetV4,
+    structural_only: bool,
+    state: &GameState,
+    registry: &CardRegistry,
+    canonical_actions: &[Action],
+) -> (Vec<(Action, f64)>, f64) {
+    let mut dist: Vec<(Action, f64)> = canonical_actions.iter().map(|&a| (a, 0.0)).collect();
+    let persp = state.active_player as usize;
+    let v_pred;
+
+    if rl_subphase_of(state, None) == RlSubphase::RaccoonPile {
+        let (pile_probs, pile_mask, v0) =
+            nn_v4_step_probs_and_value(net, structural_only, state, registry, None);
+        v_pred = v0;
+        for a_id in 0..NUM_ACTIONS_V4 {
+            if !pile_mask[a_id] {
+                continue;
+            }
+            let p_pile = pile_probs[a_id];
+            if a_id == ACT_PASS_V4 {
+                add_prob(&mut dist, state, registry, Action::RaccoonChoose(None), p_pile);
+            } else if a_id >= ACT_RACCOON_PILE_START_V4
+                && a_id < ACT_RACCOON_PILE_START_V4 + MAX_PLAYERS
+            {
+                let rel_seat = a_id - ACT_RACCOON_PILE_START_V4;
+                let abs_pile = ((persp + rel_seat) % (state.num_players as usize)) as u8;
+                let (card_probs, card_mask, _) = nn_v4_step_probs_and_value(
+                    net,
+                    structural_only,
+                    state,
+                    registry,
+                    Some(abs_pile),
+                );
+                for c_id in 0..NUM_ACTIONS_V4 {
+                    if !card_mask[c_id] {
+                        continue;
+                    }
+                    if let Some(act) = index_to_action_v4_with_raccoon(
+                        state,
+                        c_id,
+                        persp,
+                        Some(abs_pile),
+                        registry,
+                    ) {
+                        add_prob(&mut dist, state, registry, act, p_pile * card_probs[c_id]);
+                    }
+                }
+            }
+        }
+    } else {
+        let (probs, mask, v0) =
+            nn_v4_step_probs_and_value(net, structural_only, state, registry, None);
+        v_pred = v0;
+        for a_id in 0..NUM_ACTIONS_V4 {
+            if !mask[a_id] {
+                continue;
+            }
+            if let Some(act) =
+                index_to_action_v4_with_raccoon(state, a_id, persp, None, registry)
+            {
+                add_prob(&mut dist, state, registry, act, probs[a_id]);
+            }
+        }
+    }
+
+    normalize_and_sort_dist(&mut dist);
+    (dist, v_pred)
 }
 
 fn add_prob(
@@ -3148,7 +3406,7 @@ pub(crate) fn eval_counterfactual_decision(
     bot_top_action: Action,
     rollouts: u32,
     cf_seed: u64,
-    cf_net: &Arc<PolicyValueNet>,
+    cf_net: &CfPolicyNet,
 ) -> CounterfactualEval {
     if rollouts == 0 {
         return CounterfactualEval {
@@ -3160,17 +3418,26 @@ pub(crate) fn eval_counterfactual_decision(
         };
     }
     let n = state.num_players as usize;
+    let cf_bot_cfg = NnBotConfig {
+        temperature: 0.0,
+        final_flip_solver: false,
+        final_flip_rollouts: 0,
+    };
     let mut cf_bots: Vec<Box<dyn Bot>> = (0..n)
-        .map(|_| {
-            Box::new(NnBot::new(
-                Arc::clone(cf_net),
-                NnBotConfig {
-                    temperature: 0.0,
-                    final_flip_solver: false,
-                    final_flip_rollouts: 0,
-                },
-                "cf-nn".to_string(),
-            )) as Box<dyn Bot>
+        .map(|_| match cf_net {
+            CfPolicyNet::V23(net) => {
+                Box::new(NnBot::new(Arc::clone(net), cf_bot_cfg, "cf-nn".to_string()))
+                    as Box<dyn Bot>
+            }
+            CfPolicyNet::V4 {
+                net,
+                structural_only,
+            } => Box::new(NnV4Bot::new(
+                Arc::clone(net),
+                cf_bot_cfg,
+                *structural_only,
+                "cf-nnv4".to_string(),
+            )) as Box<dyn Bot>,
         })
         .collect();
 
@@ -3329,15 +3596,18 @@ pub(crate) fn evaluate_bot_on_decisions(
 ) -> BotEvaluationReport {
     let n_threads = threads.max(1).min(decisions.len().max(1));
 
-    // Evaluate policy distributions in parallel (deterministic per-index seeds).
+    // Evaluate policy distributions and value predictions in parallel (deterministic per-index seeds).
     let mut per_dec_dists: Vec<Vec<(Action, f64)>> = vec![Vec::new(); decisions.len()];
+    let mut per_dec_vals: Vec<Option<f64>> = vec![None; decisions.len()];
     if n_threads <= 1 {
         for (idx, dec) in decisions.iter().enumerate() {
             let seed = splitmix64(base_seed ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
-            per_dec_dists[idx] = evaluate_bot_policy(bot, &dec.state, registry, seed);
+            let (dist, val) = evaluate_bot_policy_and_value(bot, &dec.state, registry, seed);
+            per_dec_dists[idx] = dist;
+            per_dec_vals[idx] = val;
         }
     } else {
-        let mut worker_out: Vec<Vec<(usize, Vec<(Action, f64)>)>> =
+        let mut worker_out: Vec<Vec<(usize, Vec<(Action, f64)>, Option<f64>)>> =
             (0..n_threads).map(|_| Vec::new()).collect();
         std::thread::scope(|scope| {
             for (tid, slot) in worker_out.iter_mut().enumerate() {
@@ -3347,20 +3617,23 @@ pub(crate) fn evaluate_bot_on_decisions(
                         let seed = splitmix64(
                             base_seed ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                         );
-                        let dist = evaluate_bot_policy(bot, &dec.state, registry, seed);
-                        slot.push((idx, dist));
+                        let (dist, val) =
+                            evaluate_bot_policy_and_value(bot, &dec.state, registry, seed);
+                        slot.push((idx, dist, val));
                     }
                 });
             }
         });
         for chunk in worker_out {
-            for (idx, dist) in chunk {
+            for (idx, dist, val) in chunk {
                 per_dec_dists[idx] = dist;
+                per_dec_vals[idx] = val;
             }
         }
     }
 
     let mut overall = MetricAccum::default();
+    let mut value_metrics = ValueMetricAccum::default();
     let mut by_elo: BTreeMap<EloBucket, MetricAccum> = BTreeMap::new();
     let mut by_players: BTreeMap<u8, MetricAccum> = BTreeMap::new();
     let mut by_round: BTreeMap<RoundBucket, MetricAccum> = BTreeMap::new();
@@ -3386,6 +3659,9 @@ pub(crate) fn evaluate_bot_on_decisions(
         let top3 = human_rank <= 3;
 
         overall.record(top1, top3, human_prob);
+        if let Some(v_pred) = per_dec_vals[idx] {
+            value_metrics.record(v_pred, dec.is_winner);
+        }
         by_elo
             .entry(EloBucket::from_elo(dec.acting_elo.or(dec.table_mean_elo)))
             .or_default()
@@ -3570,6 +3846,7 @@ pub(crate) fn evaluate_bot_on_decisions(
     BotEvaluationReport {
         label: bot.label().to_string(),
         overall,
+        value_metrics,
         by_elo,
         by_players,
         by_round,
@@ -3660,12 +3937,23 @@ pub fn run_analyze_replays(args: &[String]) -> ExitCode {
 
     let cf_cfg: Option<CfConfig> = if cf_rollouts > 0 {
         if let Some(path) = cf_policy_path {
-            match fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| PolicyValueNet::from_f16_bytes(&bytes)) {
+            let loaded = fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
+                if bytes.len() >= 4 && bytes[..4] == FTN4_MAGIC {
+                    PolicyValueNetV4::from_bytes(&bytes).map(|net| CfPolicyNet::V4 {
+                        net: Arc::new(net),
+                        structural_only: false,
+                    })
+                } else {
+                    PolicyValueNet::from_f16_bytes(&bytes)
+                        .map(|net| CfPolicyNet::V23(Arc::new(net)))
+                }
+            });
+            match loaded {
                 Ok(net) => Some(CfConfig {
                     rollouts: cf_rollouts,
                     scope: cf_scope,
                     policy_label: path.to_string(),
-                    net: Arc::new(net),
+                    net,
                 }),
                 Err(e) => {
                     eprintln!("Error loading --cf-policy '{path}': {e}");
@@ -3676,7 +3964,21 @@ pub fn run_analyze_replays(args: &[String]) -> ExitCode {
             let inferred = bots.iter().find_map(|b| match b {
                 BotSpec::Nn { label, net, .. }
                 | BotSpec::V3Search { label, net, .. }
-                | BotSpec::Expectimax { label, net, .. } => Some((label.clone(), Arc::clone(net))),
+                | BotSpec::Expectimax { label, net, .. } => {
+                    Some((label.clone(), CfPolicyNet::V23(Arc::clone(net))))
+                }
+                BotSpec::NnV4 {
+                    label,
+                    net,
+                    structural_only,
+                    ..
+                } => Some((
+                    label.clone(),
+                    CfPolicyNet::V4 {
+                        net: Arc::clone(net),
+                        structural_only: *structural_only,
+                    },
+                )),
                 _ => None,
             });
             match inferred {
@@ -3971,6 +4273,18 @@ fn print_bot_report(rep: &BotEvaluationReport) {
         rep.overall.top3_rate() * 100.0,
         rep.overall.mean_nll()
     );
+    if rep.value_metrics.count > 0 {
+        println!(
+            "  Value:   N={} | Brier={:.4} | LogLoss={:.4} | MeanV(W)={:.3} (n={}) | MeanV(L)={:.3} (n={})",
+            rep.value_metrics.count,
+            rep.value_metrics.mean_brier(),
+            rep.value_metrics.mean_logloss(),
+            rep.value_metrics.mean_win_v(),
+            rep.value_metrics.win_count,
+            rep.value_metrics.mean_loss_v(),
+            rep.value_metrics.loss_count,
+        );
+    }
 
     println!("  By Elo bucket:");
     for b in EloBucket::ALL {
@@ -4218,6 +4532,7 @@ fn build_json_report(
             json!({
                 "label": b.label,
                 "overall": b.overall.to_json(),
+                "value_metrics": b.value_metrics.to_json(),
                 "by_elo": elo_map,
                 "by_players": players_map,
                 "by_round": round_map,
@@ -4796,7 +5111,7 @@ mod tests {
             rollouts: 4,
             scope: CfScope::All,
             policy_label: "nn:det".to_string(),
-            net: Arc::clone(&net),
+            net: CfPolicyNet::V23(Arc::clone(&net)),
         };
         let rep = evaluate_bot_on_decisions(&nn_bot, &decisions, &registry, 10, 99, 2, Some(&cf_cfg));
         assert_eq!(rep.cf_rollouts, 4);
@@ -4812,5 +5127,38 @@ mod tests {
             assert_eq!(cf.rollouts, 4);
             assert!((cf.delta_wr - (cf.human_cf_wr - cf.bot_cf_wr)).abs() < 1e-9);
         }
+    }
+    #[test]
+    fn ftn4_evaluates_combined_replays_with_policy_and_value_metrics() {
+        let registry = CardRegistry::default();
+        let bundle = synthetic_s2_replay_bundle(true, 1680.0, 1320.0);
+        let (summary, decisions, _) =
+            reconstruct_decisions(&bundle, Path::new("synthetic_combined_v4.json"), &registry)
+                .unwrap();
+        assert_eq!(summary.season, Season::Combined);
+        assert!(!decisions.is_empty());
+
+        let net = Arc::new(PolicyValueNetV4::new_deterministic(19, 0).unwrap());
+        let bot = BotSpec::NnV4 {
+            label: "nn:v4-test".to_string(),
+            net: Arc::clone(&net),
+            cfg: NnBotConfig::default(),
+            structural_only: false,
+        };
+        let cf_cfg = CfConfig {
+            rollouts: 2,
+            scope: CfScope::Top,
+            policy_label: "nn:v4-test".to_string(),
+            net: CfPolicyNet::V4 {
+                net: Arc::clone(&net),
+                structural_only: false,
+            },
+        };
+        let rep = evaluate_bot_on_decisions(&bot, &decisions, &registry, 5, 77, 1, Some(&cf_cfg));
+        assert_eq!(rep.overall.count, decisions.len());
+        assert!(rep.overall.mean_nll().is_finite() && rep.overall.mean_nll() >= 0.0);
+        assert_eq!(rep.value_metrics.count, decisions.len());
+        assert!(rep.value_metrics.mean_brier().is_finite());
+        assert!(rep.value_metrics.mean_logloss().is_finite());
     }
 }

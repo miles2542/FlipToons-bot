@@ -19,18 +19,24 @@ use fliptoons_core::eval::{elo_delta, run_crn_tournament, run_fuzz_suite, CrnTou
 use fliptoons_core::flip::simulate_single_player_flip;
 use fliptoons_core::grid::{GridCard, MAIN_SLOT_START};
 use fliptoons_core::nn::PolicyValueNet;
+use fliptoons_core::nn_v4::{NnScratchV4, PolicyValueNetV4, FTN4_MAGIC};
 use fliptoons_core::rl::{
-    evaluate_terminal_win_probs, RlState, F_GLOBAL, F_SEAT, NUM_ACTIONS,
+    encode_afterstate_observation, evaluate_terminal_win_probs, rl_subphase_of, RlState,
+    RlSubphase, F_GLOBAL, F_SEAT, NUM_ACTIONS,
+};
+use fliptoons_core::rl_v4::{
+    encode_observation_v4_with_raccoon_into, fill_legal_action_mask_v4,
+    index_to_action_v4_with_raccoon, ObsV4, ACT_PASS_V4, ACT_RACCOON_PILE_START_V4,
+    NUM_ACTIONS_V4,
 };
 use fliptoons_core::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
 use fliptoons_core::state::MAX_PLAYERS;
-use fliptoons_core::rl::encode_afterstate_observation;
 use fliptoons_core::search::{advise_search, SearchConfig};
 use fliptoons_core::search_v3::{
     advise_search_v3, run_flip_phase_priority_key, DeepAlgo, SearchV3Config,
 };
 use fliptoons_core::solver::{
-    enumerate_market_turn_candidates, evaluate_final_flip_candidates,
+    enumerate_market_turn_candidates, evaluate_final_flip_candidates, solve_final_flip,
     DEFAULT_FINAL_FLIP_ROLLOUTS,
 };
 use fliptoons_core::state::{Action, GameState, Phase, SubPhase, MAX_MARKET_SLOTS};
@@ -823,6 +829,235 @@ impl Bot for TelemetryV3Bot {
     }
 }
 
+pub(crate) struct NnV4Bot {
+    net: Arc<PolicyValueNetV4>,
+    config: NnBotConfig,
+    structural_only: bool,
+    label: String,
+    scratch: NnScratchV4,
+    obs: ObsV4,
+    cached_plan: Vec<Action>,
+    plan_cursor: usize,
+    plan_round: u32,
+    plan_seat: u8,
+    expected_market: [Option<CardId>; MAX_MARKET_SLOTS],
+}
+
+impl NnV4Bot {
+    pub(crate) fn new(
+        net: Arc<PolicyValueNetV4>,
+        config: NnBotConfig,
+        structural_only: bool,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            net,
+            config,
+            structural_only,
+            label: label.into(),
+            scratch: NnScratchV4::new(1),
+            obs: ObsV4::zeroed(),
+            cached_plan: Vec::new(),
+            plan_cursor: 0,
+            plan_round: 0,
+            plan_seat: 255,
+            expected_market: [None; MAX_MARKET_SLOTS],
+        }
+    }
+
+    fn market_ids(state: &GameState) -> [Option<CardId>; MAX_MARKET_SLOTS] {
+        let mut ids = [None; MAX_MARKET_SLOTS];
+        for (i, slot) in state.market.iter().enumerate() {
+            ids[i] = slot.map(|c| c.card);
+        }
+        ids
+    }
+
+    fn select_from_logits(
+        &self,
+        logits: &[f32; NUM_ACTIONS_V4],
+        mask: &[bool; NUM_ACTIONS_V4],
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> usize {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for i in 0..NUM_ACTIONS_V4 {
+            if mask[i] && logits[i] > best_val {
+                best_val = logits[i];
+                best_idx = i;
+            }
+        }
+        if self.config.temperature <= 0.0 {
+            return best_idx;
+        }
+        let inv_t = 1.0f32 / self.config.temperature;
+        let mut probs = [0.0f32; NUM_ACTIONS_V4];
+        let mut sum = 0.0f32;
+        for i in 0..NUM_ACTIONS_V4 {
+            if mask[i] {
+                let p = ((logits[i] - best_val) * inv_t).exp();
+                probs[i] = p;
+                sum += p;
+            }
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            return best_idx;
+        }
+        let u = ((rng.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32)) * sum;
+        let mut acc = 0.0f32;
+        for i in 0..NUM_ACTIONS_V4 {
+            if mask[i] {
+                acc += probs[i];
+                if acc >= u {
+                    return i;
+                }
+            }
+        }
+        best_idx
+    }
+
+    fn choose_canonical_step(
+        &mut self,
+        state: &GameState,
+        registry: &CardRegistry,
+        raccoon_pile: Option<u8>,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> usize {
+        let mut mask = [false; NUM_ACTIONS_V4];
+        fill_legal_action_mask_v4(state, raccoon_pile, registry, &mut mask);
+
+        let mut legal_count = 0usize;
+        let mut sole = 0usize;
+        for (i, &ok) in mask.iter().enumerate() {
+            if ok {
+                legal_count += 1;
+                sole = i;
+            }
+        }
+        if legal_count == 1 {
+            return sole;
+        }
+
+        encode_observation_v4_with_raccoon_into(
+            state,
+            state.active_player as usize,
+            raccoon_pile,
+            registry,
+            self.structural_only,
+            &mut self.obs,
+        );
+        let (logits, _v_dec) = self.net.forward(&self.obs, &mut self.scratch);
+        self.select_from_logits(&logits, &mask, rng)
+    }
+}
+
+impl Bot for NnV4Bot {
+    fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn reset_for_game(&mut self) {
+        self.cached_plan.clear();
+        self.plan_cursor = 0;
+        self.plan_round = 0;
+        self.plan_seat = 255;
+        self.expected_market = [None; MAX_MARKET_SLOTS];
+    }
+
+    fn choose_action(
+        &mut self,
+        state: &GameState,
+        registry: &CardRegistry,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> Action {
+        if self.config.final_flip_solver {
+            if self.plan_cursor < self.cached_plan.len()
+                && self.plan_round == state.round
+                && self.plan_seat == state.active_player
+                && Self::market_ids(state) == self.expected_market
+            {
+                let next_act = self.cached_plan[self.plan_cursor];
+                if state.is_action_legal(registry, next_act).is_ok() {
+                    self.plan_cursor += 1;
+                    let mut probe = *state;
+                    probe.toon_deck.clear();
+                    if probe.apply_action(registry, next_act).is_ok() {
+                        if probe.market_count() != state.market_count()
+                            && matches!(
+                                next_act,
+                                Action::CrowChoose(Some(_)) | Action::HorseDiscardSlot(_)
+                            )
+                        {
+                            self.cached_plan.clear();
+                            self.plan_cursor = 0;
+                        } else {
+                            self.expected_market = Self::market_ids(&probe);
+                        }
+                    }
+                    return next_act;
+                }
+            }
+            self.cached_plan.clear();
+            self.plan_cursor = 0;
+
+            let is_final_market_turn = state.phase == Phase::Market
+                && (state.final_flip_triggered || state.market_count() == 0);
+            if is_final_market_turn {
+                let eval_seed = splitmix64(
+                    rng.next_u64() ^ ((state.round as u64) << 16) ^ (state.active_player as u64),
+                );
+                let search_state = fliptoons_core::solver::sanitize_search_state(state, eval_seed);
+                let sol = solve_final_flip(
+                    &search_state,
+                    registry,
+                    self.config.final_flip_rollouts,
+                    eval_seed,
+                );
+                if let Some(best) = sol.candidates.first() {
+                    let first = best.actions[0];
+                    if best.actions.len() > 1 {
+                        let mut probe = search_state;
+                        let pre_toon_len = probe.toon_deck.len();
+                        if probe.apply_action(registry, first).is_ok()
+                            && probe.toon_deck.len() == pre_toon_len
+                        {
+                            self.cached_plan = best.actions.clone();
+                            self.plan_cursor = 1;
+                            self.plan_round = state.round;
+                            self.plan_seat = state.active_player;
+                            self.expected_market = Self::market_ids(&probe);
+                        }
+                    }
+                    return first;
+                }
+            }
+        }
+
+        let persp = state.active_player as usize;
+        if rl_subphase_of(state, None) == RlSubphase::RaccoonPile {
+            let pile_act = self.choose_canonical_step(state, registry, None, rng);
+            if pile_act == ACT_PASS_V4 {
+                return Action::RaccoonChoose(None);
+            }
+            let rel_seat = pile_act - ACT_RACCOON_PILE_START_V4;
+            let abs_pile = ((persp + rel_seat) % (state.num_players as usize)) as u8;
+            let card_act = self.choose_canonical_step(state, registry, Some(abs_pile), rng);
+            return index_to_action_v4_with_raccoon(
+                state,
+                card_act,
+                persp,
+                Some(abs_pile),
+                registry,
+            )
+            .expect("NnV4Bot RaccoonCard canonical action must decode cleanly");
+        }
+
+        let act_id = self.choose_canonical_step(state, registry, None, rng);
+        index_to_action_v4_with_raccoon(state, act_id, persp, None, registry)
+            .expect("NnV4Bot canonical action must decode cleanly")
+    }
+}
+
 pub(crate) enum BotSpec {
     Random,
     McEv(McEvBotConfig),
@@ -830,6 +1065,12 @@ pub(crate) enum BotSpec {
         label: String,
         net: Arc<PolicyValueNet>,
         cfg: NnBotConfig,
+    },
+    NnV4 {
+        label: String,
+        net: Arc<PolicyValueNetV4>,
+        cfg: NnBotConfig,
+        structural_only: bool,
     },
     Expectimax {
         label: String,
@@ -861,12 +1102,39 @@ impl BotSpec {
         } else if let Some(path) = spec.strip_prefix("nn:") {
             let bytes = fs::read(path)
                 .map_err(|e| format!("failed to read NN weights '{path}': {e}"))?;
-            let net = PolicyValueNet::from_f16_bytes(&bytes)
-                .map_err(|e| format!("failed to parse FTN2 weights '{path}': {e}"))?;
-            Ok(Self::Nn {
+            if bytes.len() >= 4 && bytes[..4] == FTN4_MAGIC {
+                let net = PolicyValueNetV4::from_bytes(&bytes)
+                    .map_err(|e| format!("failed to parse FTN4 weights '{path}': {e}"))?;
+                Ok(Self::NnV4 {
+                    label: spec.to_string(),
+                    net: Arc::new(net),
+                    cfg: nn_cfg,
+                    structural_only: false,
+                })
+            } else {
+                let net = PolicyValueNet::from_f16_bytes(&bytes)
+                    .map_err(|e| format!("failed to parse FTN2/FTN3 weights '{path}': {e}"))?;
+                Ok(Self::Nn {
+                    label: spec.to_string(),
+                    net: Arc::new(net),
+                    cfg: nn_cfg,
+                })
+            }
+        } else if let Some(path) = spec.strip_prefix("nn-structural:") {
+            let bytes = fs::read(path)
+                .map_err(|e| format!("failed to read NN weights '{path}': {e}"))?;
+            if bytes.len() < 4 || bytes[..4] != FTN4_MAGIC {
+                return Err(format!(
+                    "nn-structural: requires FTN4 weights, but '{path}' does not start with FTN4 magic"
+                ));
+            }
+            let net = PolicyValueNetV4::from_bytes(&bytes)
+                .map_err(|e| format!("failed to parse FTN4 weights '{path}': {e}"))?;
+            Ok(Self::NnV4 {
                 label: spec.to_string(),
                 net: Arc::new(net),
                 cfg: nn_cfg,
+                structural_only: true,
             })
         } else if let Some(path) = spec.strip_prefix("expectimax:") {
             let bytes = fs::read(path)
@@ -928,7 +1196,10 @@ impl BotSpec {
         match self {
             Self::Random => "random",
             Self::McEv(_) => "mc-ev",
-            Self::Nn { label, .. } | Self::Expectimax { label, .. } | Self::V3Search { label, .. } => label.as_str(),
+            Self::Nn { label, .. }
+            | Self::NnV4 { label, .. }
+            | Self::Expectimax { label, .. }
+            | Self::V3Search { label, .. } => label.as_str(),
         }
     }
 
@@ -957,6 +1228,17 @@ impl BotSpec {
             Self::Random => Box::new(RandomBot::new()),
             Self::McEv(cfg) => Box::new(McEvBot::with_config(*cfg)),
             Self::Nn { label, net, cfg } => Box::new(NnBot::new(Arc::clone(net), *cfg, label.clone())),
+            Self::NnV4 {
+                label,
+                net,
+                cfg,
+                structural_only,
+            } => Box::new(NnV4Bot::new(
+                Arc::clone(net),
+                *cfg,
+                *structural_only,
+                label.clone(),
+            )),
             Self::Expectimax { label, net, cfg, telemetry } => Box::new(TelemetryExpectimaxBot::new(
                 Arc::clone(net),
                 *cfg,
@@ -2659,12 +2941,100 @@ mod tests {
             t.search_calls()
         );
     }
+    #[test]
+    fn nn_v4_bot_plays_complete_games_across_all_seasons_and_player_counts() {
+        let registry = CardRegistry::default();
+        for &arch in &[0u32, 1u32] {
+            let net = Arc::new(PolicyValueNetV4::new_deterministic(42 + arch as u64, arch).unwrap());
+            for &(season, n_players, temp, structural_only) in &[
+                (Season::Season1, 2u8, 0.0f32, false),
+                (Season::Season2, 3u8, 0.5f32, true),
+                (Season::Combined, 4u8, 0.0f32, false),
+            ] {
+                let cfg = CrnTournamentConfig {
+                    num_players: n_players,
+                    season,
+                    verified_only: false,
+                    num_seeds: 1,
+                    base_seed: 900 + n_players as u64,
+                };
+                let res = run_crn_tournament(
+                    cfg,
+                    &registry,
+                    || {
+                        Box::new(NnV4Bot::new(
+                            Arc::clone(&net),
+                            NnBotConfig {
+                                temperature: temp,
+                                final_flip_solver: false,
+                                final_flip_rollouts: 0,
+                            },
+                            structural_only,
+                            "nn:v4-test",
+                        )) as Box<dyn Bot>
+                    },
+                    || Box::new(RandomBot::new()) as Box<dyn Bot>,
+                );
+                assert_eq!(res.total_games, n_players as u64);
+                assert!(res.total_rounds >= n_players as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn bot_spec_parse_autodetects_ftn4_magic() {
+        let net = PolicyValueNetV4::new_deterministic(123, 1).unwrap();
+        let bytes = net.to_bytes();
+        let tmp_path = std::env::temp_dir().join("fliptoons_cli_test_ftn4_v1.bin");
+        fs::write(&tmp_path, &bytes).unwrap();
+        let path_str = tmp_path.to_str().unwrap();
+
+        let parsed = BotSpec::parse(
+            &format!("nn:{path_str}"),
+            McEvBotConfig::default(),
+            NnBotConfig::default(),
+            "fast",
+            SearchConfig::fast_bench(),
+            SearchV3Config::default(),
+        )
+        .unwrap();
+        match parsed {
+            BotSpec::NnV4 {
+                net: loaded,
+                structural_only,
+                ..
+            } => {
+                assert_eq!(loaded.arch_variant(), 1);
+                assert!(!structural_only);
+            }
+            _ => panic!("expected BotSpec::NnV4 for FTN4 bytes"),
+        }
+
+        let parsed_struct = BotSpec::parse(
+            &format!("nn-structural:{path_str}"),
+            McEvBotConfig::default(),
+            NnBotConfig::default(),
+            "fast",
+            SearchConfig::fast_bench(),
+            SearchV3Config::default(),
+        )
+        .unwrap();
+        match parsed_struct {
+            BotSpec::NnV4 {
+                structural_only, ..
+            } => assert!(structural_only),
+            _ => panic!("expected BotSpec::NnV4 for nn-structural:"),
+        }
+
+        let _ = fs::remove_file(&tmp_path);
+    }
 }
 
 fn run_wave0_diag(cmd: &str, args: &[String]) -> ExitCode {
     let mut weights = ".scratch/kaggle/out_v3_stage2_gen2/fliptoons_v3_stage2_gen2/stage2_gen2_polished.bin".to_string();
     let mut seed: u64 = 202601;
     let mut games_per_seat: usize = 0;
+    let mut structural_only = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -2680,6 +3050,10 @@ fn run_wave0_diag(cmd: &str, args: &[String]) -> ExitCode {
                 games_per_seat = args[i + 1].parse().unwrap_or(games_per_seat);
                 i += 2;
             }
+            "--structural-only" => {
+                structural_only = true;
+                i += 1;
+            }
             other => {
                 eprintln!("{cmd}: unknown arg {other}");
                 return ExitCode::FAILURE;
@@ -2688,7 +3062,7 @@ fn run_wave0_diag(cmd: &str, args: &[String]) -> ExitCode {
     }
     let res = match cmd {
         "diag-f1" => diag_f1::run_diag_f1(&weights, seed),
-        "diag-f3" => diag_f3::run_diag_f3(&weights, seed),
+        "diag-f3" => diag_f3::run_diag_f3(&weights, seed, structural_only),
         "diag-f6" => diag_f6::run_diag_f6(&weights, seed, games_per_seat),
         _ => Err(format!("unknown wave0 cmd: {cmd}")),
     };
