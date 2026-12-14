@@ -2,20 +2,67 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use fliptoons_core::card::{CardId, CardRegistry, Season};
-use fliptoons_core::deck::CardInstance;
+use fliptoons_core::deck::{CardInstance, DeckBuf};
 use fliptoons_core::grid::{bga_slot_to_idx, idx_to_bga_slot, GridCard};
 use fliptoons_core::nn::PolicyValueNet;
-use fliptoons_core::search::{advise_instant as core_advise_instant, advise_search as core_advise_search, SearchAdvice, SearchConfig, SearchMode};
+use fliptoons_core::nn_v4::{NnScratchV4, PolicyValueNetV4, FTN4_MAGIC};
+use fliptoons_core::rl_v4::{
+    encode_observation_v4_into, encode_observation_v4_with_raccoon_into,
+    fill_legal_action_mask_v4, index_to_action_v4_with_raccoon, ObsV4, ACT_HORSE_KEEP_V4,
+    ACT_PASS_V4, ACT_RACCOON_PILE_START_V4, NUM_ACTIONS_V4,
+};
+use fliptoons_core::rng::splitmix64;
+use fliptoons_core::search::{
+    advise_instant as core_advise_instant, advise_search as core_advise_search,
+    is_final_market_turn, InstantActionAdvice, InstantAdvice, SearchAdvice, SearchConfig,
+    SearchMode,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use fliptoons_core::search_v3::advise_search_v3_v4;
 use fliptoons_core::search_v3::{SearchSessionV3, SearchV3Config};
+use fliptoons_core::solver::evaluate_deck_flip_ev;
 use fliptoons_core::state::{Action, GameState, Phase, SubPhase, MAX_MARKET_SLOTS, MAX_PLAYERS};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 static DEFAULT_WEIGHTS: &[u8] = include_bytes!("../weights/default.bin");
 
+enum WasmNet {
+    V23(PolicyValueNet),
+    V4 {
+        net: PolicyValueNetV4,
+        scratch: RefCell<NnScratchV4>,
+        obs_buf: RefCell<ObsV4>,
+    },
+}
+
+impl WasmNet {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() >= 4 && bytes[..4] == FTN4_MAGIC {
+            let net = PolicyValueNetV4::from_bytes(bytes)?;
+            let scratch = NnScratchV4::new_for_net(&net, 1);
+            Ok(Self::V4 {
+                net,
+                scratch: RefCell::new(scratch),
+                obs_buf: RefCell::new(ObsV4::zeroed()),
+            })
+        } else {
+            let net = PolicyValueNet::from_f16_bytes(bytes)?;
+            Ok(Self::V23(net))
+        }
+    }
+
+    fn param_count(&self) -> usize {
+        match self {
+            Self::V23(net) => net.param_count(),
+            Self::V4 { net, .. } => net.param_count(),
+        }
+    }
+}
+
 struct EngineRuntime {
     registry: CardRegistry,
-    net: PolicyValueNet,
+    net: WasmNet,
 }
 
 struct ActiveSearchSession {
@@ -584,11 +631,170 @@ fn format_sequence(state: &GameState, registry: &CardRegistry, actions: &[Action
     (out, labels.join(" -> "))
 }
 
+#[inline]
+fn build_owned_deck(state: &GameState, seat: usize) -> DeckBuf {
+    let mut d = state.players[seat].deck;
+    for stack in &state.players[seat].grid.stacks {
+        for gc in stack.as_slice() {
+            d.push_bottom(gc.to_instance());
+        }
+    }
+    d.canonicalize();
+    d
+}
+
+#[inline]
+fn rotate_v_vec_to_absolute(
+    rel_v: &[f32; MAX_PLAYERS],
+    active_player: u8,
+    num_players: u8,
+) -> [f32; MAX_PLAYERS] {
+    let mut abs_v = [0.0f32; MAX_PLAYERS];
+    let n = num_players as usize;
+    let active = active_player as usize;
+    for k in 0..n {
+        abs_v[(active + k) % n] = rel_v[k];
+    }
+    abs_v
+}
+
+#[inline]
+fn legal_softmax_v4(
+    logits: &[f32; NUM_ACTIONS_V4],
+    mask: &[bool; NUM_ACTIONS_V4],
+) -> [f32; NUM_ACTIONS_V4] {
+    let mut max_l = f32::NEG_INFINITY;
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] && logits[i] > max_l {
+            max_l = logits[i];
+        }
+    }
+    let mut probs = [0.0f32; NUM_ACTIONS_V4];
+    if !max_l.is_finite() {
+        return probs;
+    }
+    let mut sum = 0.0f32;
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] {
+            let e = (logits[i] - max_l).exp();
+            probs[i] = e;
+            sum += e;
+        }
+    }
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for i in 0..NUM_ACTIONS_V4 {
+            if mask[i] {
+                probs[i] *= inv;
+            }
+        }
+    }
+    probs
+}
+
+fn advise_instant_v4(
+    state: &GameState,
+    registry: &CardRegistry,
+    net: &PolicyValueNetV4,
+    scratch: &mut NnScratchV4,
+    obs: &mut ObsV4,
+    config: &SearchConfig,
+    top_k: usize,
+    seed: u64,
+) -> InstantAdvice {
+    let hero = state.active_player as usize;
+    let n = state.num_players;
+
+    encode_observation_v4_into(state, hero, registry, false, obs);
+    let (logits, rel_v) = net.forward_with_scratch(obs, scratch);
+    let v_vec = rotate_v_vec_to_absolute(&rel_v, state.active_player, n);
+
+    let mut mask = [false; NUM_ACTIONS_V4];
+    fill_legal_action_mask_v4(state, None, registry, &mut mask);
+    let probs = legal_softmax_v4(&logits, &mask);
+
+    let mut scored: Vec<(usize, f32, f32)> = Vec::new();
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] {
+            scored.push((i, probs[i], logits[i]));
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let is_raccoon_hire = matches!(state.subphase, SubPhase::RaccoonHire { .. });
+    let mut top_actions = Vec::with_capacity(top_k.min(scored.len()));
+    for (act_id, prob, logit) in scored.into_iter().take(top_k.max(1)) {
+        let engine_act = if is_raccoon_hire
+            && (ACT_RACCOON_PILE_START_V4..ACT_HORSE_KEEP_V4).contains(&act_id)
+        {
+            let rel_seat = act_id - ACT_RACCOON_PILE_START_V4;
+            let abs_pile = ((hero + rel_seat) % (n as usize)) as u8;
+            let mut cmask = [false; NUM_ACTIONS_V4];
+            fill_legal_action_mask_v4(state, Some(abs_pile), registry, &mut cmask);
+            encode_observation_v4_with_raccoon_into(
+                state,
+                hero,
+                Some(abs_pile),
+                registry,
+                false,
+                obs,
+            );
+            let (clogits, _cv) = net.forward_with_scratch(obs, scratch);
+            let mut best_c = ACT_PASS_V4;
+            let mut best_cl = f32::NEG_INFINITY;
+            for i in 0..NUM_ACTIONS_V4 {
+                if cmask[i] && clogits[i] > best_cl {
+                    best_cl = clogits[i];
+                    best_c = i;
+                }
+            }
+            index_to_action_v4_with_raccoon(state, best_c, hero, Some(abs_pile), registry)
+        } else {
+            index_to_action_v4_with_raccoon(state, act_id, hero, None, registry)
+        };
+        if let Some(action) = engine_act {
+            top_actions.push(InstantActionAdvice {
+                canonical_action: act_id,
+                action,
+                policy_prob: prob,
+                logit,
+            });
+        }
+    }
+
+    let owned_deck = build_owned_deck(state, hero);
+    let mut toon_copy = state.toon_deck;
+    toon_copy.canonicalize();
+    let flip_stats = evaluate_deck_flip_ev(
+        registry,
+        &owned_deck,
+        &state.players[hero].dismissed,
+        &state.market,
+        Some(&toon_copy),
+        config.instant_flip_rollouts,
+        splitmix64(seed ^ 0xF11D_E000_0000_0001 ^ (hero as u64)),
+    );
+
+    InstantAdvice {
+        active_player: state.active_player,
+        num_players: n,
+        is_final_market_turn: is_final_market_turn(state),
+        v_vec,
+        hero_win_prob: v_vec[hero],
+        flip_stats,
+        top_actions,
+    }
+}
+
 fn with_runtime<T>(f: impl FnOnce(&EngineRuntime) -> Result<T, String>) -> Result<T, String> {
     RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if borrow.is_none() {
-            let net = PolicyValueNet::from_f16_bytes(DEFAULT_WEIGHTS)?;
+            let net = WasmNet::from_bytes(DEFAULT_WEIGHTS)?;
             *borrow = Some(EngineRuntime {
                 registry: CardRegistry::new(),
                 net,
@@ -598,18 +804,14 @@ fn with_runtime<T>(f: impl FnOnce(&EngineRuntime) -> Result<T, String>) -> Resul
     })
 }
 
-/// Unpacks embedded `f16` weights once to `f32` at Worker init.
-#[wasm_bindgen]
-pub fn init() -> Result<String, JsValue> {
-    init_with_weights(DEFAULT_WEIGHTS)
-}
-
-/// Optional entry point to load custom `FTN2` `f16` weight bytes dynamically.
-#[wasm_bindgen]
-pub fn init_with_weights(bytes: &[u8]) -> Result<String, JsValue> {
-    let net = PolicyValueNet::from_f16_bytes(bytes).map_err(|e| JsValue::from_str(&e))?;
+fn init_with_weights_inner(bytes: &[u8]) -> Result<String, String> {
+    let net = WasmNet::from_bytes(bytes)?;
     let params = net.param_count();
     let weights_bytes = bytes.len();
+    // Clear active search sessions so no stale session mismatches the newly loaded architecture.
+    SESSIONS.with(|map| {
+        map.borrow_mut().clear();
+    });
     RUNTIME.with(|cell| {
         *cell.borrow_mut() = Some(EngineRuntime {
             registry: CardRegistry::new(),
@@ -622,20 +824,50 @@ pub fn init_with_weights(bytes: &[u8]) -> Result<String, JsValue> {
         weights_bytes,
         simd128: cfg!(target_feature = "simd128"),
     };
-    serde_json::to_string(&info).map_err(|e| JsValue::from_str(&e.to_string()))
+    serde_json::to_string(&info).map_err(|e| e.to_string())
 }
 
-/// Instant pass (`< 20 ms`): single-pass NN policy top-K + `V_vec` + current deck Flip EV.
+/// Unpacks embedded `f16` weights once to `f32` at Worker init.
 #[wasm_bindgen]
-pub fn advise_instant(state_json: &str) -> Result<String, JsValue> {
+pub fn init() -> Result<String, JsValue> {
+    init_with_weights(DEFAULT_WEIGHTS)
+}
+
+/// Optional entry point to load custom `FTN2`/`FTN3`/`FTN4` `f16` weight bytes dynamically.
+#[wasm_bindgen]
+pub fn init_with_weights(bytes: &[u8]) -> Result<String, JsValue> {
+    init_with_weights_inner(bytes).map_err(|e| JsValue::from_str(&e))
+}
+
+fn advise_instant_inner(state_json: &str) -> Result<String, String> {
     let t0 = perf_now();
     let input: AdvisorStateInput =
-        serde_json::from_str(state_json).map_err(|e| JsValue::from_str(&format!("invalid state JSON: {e}")))?;
+        serde_json::from_str(state_json).map_err(|e| format!("invalid state JSON: {e}"))?;
 
     let resp = with_runtime(|rt| {
         let state = build_game_state(&input, &rt.registry)?;
         let cfg = SearchConfig::default();
-        let adv = core_advise_instant(&state, &rt.registry, &rt.net, &cfg, 5, input.seed);
+        let adv = match &rt.net {
+            WasmNet::V23(net) => core_advise_instant(&state, &rt.registry, net, &cfg, 5, input.seed),
+            WasmNet::V4 {
+                net,
+                scratch,
+                obs_buf,
+            } => {
+                let mut scratch = scratch.borrow_mut();
+                let mut obs = obs_buf.borrow_mut();
+                advise_instant_v4(
+                    &state,
+                    &rt.registry,
+                    net,
+                    &mut scratch,
+                    &mut obs,
+                    &cfg,
+                    5,
+                    input.seed,
+                )
+            }
+        };
         let top_actions: Vec<InstantRecOut> = adv
             .top_actions
             .iter()
@@ -659,15 +891,18 @@ pub fn advise_instant(state_json: &str) -> Result<String, JsValue> {
             top_actions,
             elapsed_ms: (perf_now() - t0).max(0.0),
         })
-    })
-    .map_err(|e| JsValue::from_str(&e))?;
+    })?;
 
-    serde_json::to_string(&resp).map_err(|e| JsValue::from_str(&e.to_string()))
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
 }
 
-/// Full Expectimax / Final-Flip search pass bounded by `budget_ms` (default 350 ms).
+/// Instant pass (`< 20 ms`): single-pass NN policy top-K + `V_vec` + current deck Flip EV.
 #[wasm_bindgen]
-pub fn advise_search(state_json: &str, budget_ms: f64) -> Result<String, JsValue> {
+pub fn advise_instant(state_json: &str) -> Result<String, JsValue> {
+    advise_instant_inner(state_json).map_err(|e| JsValue::from_str(&e))
+}
+
+fn advise_search_inner(state_json: &str, budget_ms: f64) -> Result<String, String> {
     let t0 = perf_now();
     let budget = if budget_ms.is_finite() && budget_ms > 0.0 {
         budget_ms
@@ -676,73 +911,74 @@ pub fn advise_search(state_json: &str, budget_ms: f64) -> Result<String, JsValue
     };
     let deadline = t0 + budget;
     let input: AdvisorStateInput =
-        serde_json::from_str(state_json).map_err(|e| JsValue::from_str(&format!("invalid state JSON: {e}")))?;
+        serde_json::from_str(state_json).map_err(|e| format!("invalid state JSON: {e}"))?;
 
     let resp = with_runtime(|rt| {
         let state = build_game_state(&input, &rt.registry)?;
-        let cfg = SearchConfig::default();
-        let stop_fn = || perf_now() >= deadline;
-        let stop_ref: Option<&dyn Fn() -> bool> = if cfg!(target_arch = "wasm32") {
-            Some(&stop_fn)
-        } else {
-            None
-        };
-        let adv = core_advise_search(&state, &rt.registry, &rt.net, &cfg, input.seed, stop_ref);
-        let mode_str = match adv.mode {
-            SearchMode::FinalMarketExactPmf => "final_market_exact_pmf",
-            SearchMode::FinalMarketOpponentRollout => "final_market_opponent_rollout",
-            SearchMode::Expectimax1Ply => "expectimax_1ply",
-            SearchMode::SingleLegalAction => "single_legal_action",
-        };
-        let candidates: Vec<SearchCandidateOut> = adv
-            .candidates
-            .iter()
-            .take(5)
-            .map(|c| {
-                let (actions, summary) = format_sequence(&state, &rt.registry, &c.actions);
-                SearchCandidateOut {
-                    actions,
-                    summary,
-                    win_prob: c.win_prob,
-                    score: c.score,
-                    log_prior: c.log_prior,
-                    rollouts: c.rollouts,
-                    truncated_at_reveal: c.truncated_at_reveal,
-                    flip_ev: c.flip_stats.map(|fs| FlipEvOut {
-                        mean_fame: fs.mean_fame,
-                        std_fame: fs.std_fame,
-                        p_ge_30: fs.p_ge_30,
-                    }),
+        let adv = match &rt.net {
+            WasmNet::V23(net) => {
+                let cfg = SearchConfig::default();
+                let stop_fn = || perf_now() >= deadline;
+                let stop_ref: Option<&dyn Fn() -> bool> = if cfg!(target_arch = "wasm32") {
+                    Some(&stop_fn)
+                } else {
+                    None
+                };
+                core_advise_search(&state, &rt.registry, net, &cfg, input.seed, stop_ref)
+            }
+            WasmNet::V4 { net, .. } => {
+                let v3_cfg = if budget <= 400.0 {
+                    SearchV3Config {
+                        fast_budget_ms: budget,
+                        max_budget_ms: budget,
+                        ..SearchV3Config::fast_only(16)
+                    }
+                } else {
+                    SearchV3Config {
+                        fast_budget_ms: 400.0,
+                        max_budget_ms: budget,
+                        ..SearchV3Config::regime_split_r4_w48()
+                    }
+                };
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let mut sess =
+                        SearchSessionV3::new_v4(&state, &rt.registry, net, v3_cfg, input.seed);
+                    while !sess.is_done() {
+                        sess.step_with_budget_v4(&rt.registry, net, perf_now, budget, t0);
+                        if perf_now() >= deadline {
+                            break;
+                        }
+                    }
+                    sess.snapshot()
                 }
-            })
-            .collect();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    advise_search_v3_v4(&state, &rt.registry, net, &v3_cfg, input.seed)
+                }
+            }
+        };
+        Ok(build_search_response(
+            &state,
+            &rt.registry,
+            &adv,
+            (perf_now() - t0).max(0.0),
+        ))
+    })?;
 
-        Ok(SearchResponse {
-            mode: mode_str,
-            active_player: adv.active_player,
-            num_players: adv.num_players,
-            is_final_market_turn: adv.is_final_market_turn,
-            num_opponents_yet_to_act: adv.num_opponents_yet_to_act,
-            v_vec: adv.v_vec[..adv.num_players as usize].to_vec(),
-            current_flip_ev: FlipEvOut {
-                mean_fame: adv.current_flip_stats.mean_fame,
-                std_fame: adv.current_flip_stats.std_fame,
-                p_ge_30: adv.current_flip_stats.p_ge_30,
-            },
-            total_rollouts: adv.total_rollouts,
-            nn_evals: adv.nn_evals,
-            stopped_early: adv.stopped_early,
-            candidates,
-            elapsed_ms: (perf_now() - t0).max(0.0),
-        })
-    })
-    .map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
 
-    serde_json::to_string(&resp).map_err(|e| JsValue::from_str(&e.to_string()))
+/// Full Expectimax / Final-Flip search pass bounded by `budget_ms` (default 350 ms).
+#[wasm_bindgen]
+pub fn advise_search(state_json: &str, budget_ms: f64) -> Result<String, JsValue> {
+    advise_search_inner(state_json, budget_ms).map_err(|e| JsValue::from_str(&e))
 }
 
 #[derive(Deserialize, Default)]
 struct SearchStartConfigInput {
+    #[serde(default)]
+    preset: Option<String>,
     #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
@@ -832,6 +1068,42 @@ fn build_search_response(
     }
 }
 
+fn preset_v3_config(name: &str) -> Option<SearchV3Config> {
+    match name.to_ascii_lowercase().as_str() {
+        "regime-r4-w48" => Some(SearchV3Config::regime_split_r4_w48()),
+        "regime-r4-w64" => Some(SearchV3Config::regime_split_r4_w64()),
+        "regime-r3-w48" => Some(SearchV3Config::regime_split_r3_w48()),
+        "fast" => Some(SearchV3Config {
+            fast_budget_ms: 400.0,
+            max_budget_ms: 400.0,
+            fast_worlds: 24,
+            max_deep_worlds: 0,
+            m0_crn: 8.0,
+            tau_phase: 0.005,
+            ..SearchV3Config::default()
+        }),
+        "mid" => Some(SearchV3Config {
+            fast_budget_ms: 400.0,
+            max_budget_ms: 2_500.0,
+            fast_worlds: 16,
+            max_deep_worlds: 64,
+            m0_crn: 8.0,
+            tau_phase: 0.005,
+            ..SearchV3Config::default()
+        }),
+        "deep" => Some(SearchV3Config {
+            fast_budget_ms: 400.0,
+            max_budget_ms: 15_000.0,
+            fast_worlds: 24,
+            max_deep_worlds: 256,
+            m0_crn: 8.0,
+            tau_phase: 0.005,
+            ..SearchV3Config::default()
+        }),
+        _ => None,
+    }
+}
+
 fn parse_v3_config(config_json: &str) -> Result<SearchV3Config, String> {
     let trimmed = config_json.trim();
     let inp: SearchStartConfigInput = if trimmed.is_empty() {
@@ -840,7 +1112,13 @@ fn parse_v3_config(config_json: &str) -> Result<SearchV3Config, String> {
         serde_json::from_str(trimmed).map_err(|e| format!("invalid config JSON: {e}"))?
     };
 
-    let mut cfg = SearchV3Config::default();
+    let mut cfg = inp
+        .preset
+        .as_deref()
+        .or(inp.mode.as_deref())
+        .and_then(preset_v3_config)
+        .unwrap_or_default();
+
     if let Some(fb) = inp.fast_budget_ms {
         if fb.is_finite() && fb > 0.0 {
             cfg.fast_budget_ms = fb;
@@ -855,22 +1133,35 @@ fn parse_v3_config(config_json: &str) -> Result<SearchV3Config, String> {
             if db <= 0.0 {
                 cfg.max_budget_ms = cfg.fast_budget_ms;
                 cfg.max_deep_worlds = 0;
+                cfg.regime_split = false;
             } else {
                 cfg.max_budget_ms = cfg.fast_budget_ms.max(db);
             }
         }
     }
     if let Some(mode) = inp.mode.as_deref() {
-        if mode.eq_ignore_ascii_case("instant") || mode.eq_ignore_ascii_case("fast") {
+        if mode.eq_ignore_ascii_case("instant")
+            || (mode.eq_ignore_ascii_case("fast") && inp.preset.is_none())
+        {
             cfg.max_budget_ms = cfg.fast_budget_ms;
             cfg.max_deep_worlds = 0;
+            cfg.regime_split = false;
         }
     }
     if let Some(fw) = inp.fast_worlds {
-        cfg.fast_worlds = fw.max(1);
+        let fw = fw.max(1);
+        cfg.fast_worlds = fw;
+        if cfg.regime_split {
+            cfg.regime1_worlds = fw;
+        }
     }
     if let Some(mdw) = inp.max_deep_worlds {
         cfg.max_deep_worlds = mdw;
+        if cfg.regime_split {
+            cfg.regime2_2p_worlds = cfg.regime2_2p_worlds.min(mdw);
+            cfg.regime2_mp_puct_worlds = cfg.regime2_mp_puct_worlds.min(mdw);
+            cfg.final_opp_worlds = cfg.final_opp_worlds.min(mdw);
+        }
     }
     if let Some(m0) = inp.m0_crn {
         if m0.is_finite() && m0 >= 0.0 {
@@ -897,7 +1188,12 @@ fn search_start_inner(state_json: &str, config_json: &str) -> Result<u32, String
 
     let (state, session) = with_runtime(|rt| {
         let state = build_game_state(&input, &rt.registry)?;
-        let session = SearchSessionV3::new(&state, &rt.registry, &rt.net, cfg, input.seed);
+        let session = match &rt.net {
+            WasmNet::V23(net) => SearchSessionV3::new(&state, &rt.registry, net, cfg, input.seed),
+            WasmNet::V4 { net, .. } => {
+                SearchSessionV3::new_v4(&state, &rt.registry, net, cfg, input.seed)
+            }
+        };
         Ok((state, session))
     })?;
 
@@ -930,13 +1226,22 @@ fn search_step_inner(session_id: u32, slice_ms: f64) -> Result<String, String> {
                 .get_mut(&session_id)
                 .ok_or_else(|| format!("unknown search session_id {session_id}"))?;
 
-            let out = active.session.step_with_budget(
-                &rt.registry,
-                &rt.net,
-                perf_now,
-                slice_ms,
-                active.started_at_ms,
-            );
+            let out = match &rt.net {
+                WasmNet::V23(net) => active.session.step_with_budget(
+                    &rt.registry,
+                    net,
+                    perf_now,
+                    slice_ms,
+                    active.started_at_ms,
+                ),
+                WasmNet::V4 { net, .. } => active.session.step_with_budget_v4(
+                    &rt.registry,
+                    net,
+                    perf_now,
+                    slice_ms,
+                    active.started_at_ms,
+                ),
+            };
 
             let should_emit = out.done
                 || (out.fast_just_finished && !active.emitted_fast)
@@ -1010,13 +1315,11 @@ struct ActionVerifyInput {
     discard: Option<bool>,
 }
 
-/// Independently verifies that a recommended action sequence is 100% legal in `GameState`.
-#[wasm_bindgen]
-pub fn verify_actions_legal(state_json: &str, actions_json: &str) -> Result<String, JsValue> {
+fn verify_actions_legal_inner(state_json: &str, actions_json: &str) -> Result<String, String> {
     let input: AdvisorStateInput =
-        serde_json::from_str(state_json).map_err(|e| JsValue::from_str(&format!("invalid state JSON: {e}")))?;
+        serde_json::from_str(state_json).map_err(|e| format!("invalid state JSON: {e}"))?;
     let actions: Vec<ActionVerifyInput> =
-        serde_json::from_str(actions_json).map_err(|e| JsValue::from_str(&format!("invalid actions JSON: {e}")))?;
+        serde_json::from_str(actions_json).map_err(|e| format!("invalid actions JSON: {e}"))?;
 
     let resp = with_runtime(|rt| {
         let mut state = build_game_state(&input, &rt.registry)?;
@@ -1083,10 +1386,15 @@ pub fn verify_actions_legal(state_json: &str, actions_json: &str) -> Result<Stri
             checked,
             illegal_reason: None,
         })
-    })
-    .map_err(|e| JsValue::from_str(&e))?;
+    })?;
 
-    serde_json::to_string(&resp).map_err(|e| JsValue::from_str(&e.to_string()))
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
+
+/// Independently verifies that a recommended action sequence is 100% legal in `GameState`.
+#[wasm_bindgen]
+pub fn verify_actions_legal(state_json: &str, actions_json: &str) -> Result<String, JsValue> {
+    verify_actions_legal_inner(state_json, actions_json).map_err(|e| JsValue::from_str(&e))
 }
 
 #[cfg(test)]
@@ -1313,5 +1621,333 @@ mod tests {
         assert_eq!(v["phase"], "fast");
         assert_eq!(v["done"], true);
         assert!(v.get("response").is_some());
+    }
+
+    struct ResetRuntimeGuard;
+
+    impl Drop for ResetRuntimeGuard {
+        fn drop(&mut self) {
+            SESSIONS.with(|map| map.borrow_mut().clear());
+            RUNTIME.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    fn season_state_json(season: &str, round: u32) -> String {
+        match season {
+            "s1" => serde_json::json!({
+                "season": "s1",
+                "round": round,
+                "phase": "market",
+                "subphase": "market_action",
+                "active_player": 0,
+                "first_player": 0,
+                "critics_choice": null,
+                "final_flip_triggered": false,
+                "market": [
+                    {"type_arg": 6, "id": 10},
+                    {"type_arg": 7, "id": 11},
+                    {"type_arg": 8, "id": 12},
+                    {"type_arg": 9, "id": 13},
+                    {"type_arg": 10, "id": 14}
+                ],
+                "toon_deck": [11, 12, 13, 14, 15, 16, 17, 18],
+                "players": [
+                    {
+                        "fame": 15,
+                        "spendable_fame": 15,
+                        "actions_remaining": 2,
+                        "total_actions": 2,
+                        "acted_this_market": false,
+                        "deck": [1, 1, 2, 3, 4, 5],
+                        "dismissed": [],
+                        "grid": [
+                            {"bga_slot": 0, "depth": 1, "type_arg": 1, "id": 201},
+                            {"bga_slot": 1, "depth": 1, "type_arg": 1, "id": 202},
+                            {"bga_slot": 2, "depth": 1, "type_arg": 2, "id": 203},
+                            {"bga_slot": 3, "depth": 1, "type_arg": 3, "id": 204},
+                            {"bga_slot": 4, "depth": 1, "type_arg": 4, "id": 205},
+                            {"bga_slot": 5, "depth": 1, "type_arg": 5, "id": 206}
+                        ]
+                    },
+                    {
+                        "fame": 12,
+                        "spendable_fame": 12,
+                        "actions_remaining": 2,
+                        "total_actions": 2,
+                        "acted_this_market": false,
+                        "deck": [1, 1, 2, 3, 4, 5],
+                        "dismissed": [],
+                        "grid": []
+                    }
+                ],
+                "seed": 101
+            })
+            .to_string(),
+            "combined" => serde_json::json!({
+                "season": "combined",
+                "round": round,
+                "phase": "market",
+                "subphase": "market_action",
+                "active_player": 0,
+                "first_player": 0,
+                "critics_choice": null,
+                "final_flip_triggered": false,
+                "market": [
+                    {"type_arg": 6, "id": 10},
+                    {"type_arg": 114, "id": 11},
+                    {"type_arg": 8, "id": 12},
+                    {"type_arg": 116, "id": 13},
+                    {"type_arg": 10, "id": 14},
+                    {"type_arg": 118, "id": 15},
+                    {"type_arg": 12, "id": 16}
+                ],
+                "toon_deck": [13, 14, 119, 120, 15, 16, 121, 122],
+                "players": [
+                    {
+                        "fame": 22,
+                        "spendable_fame": 22,
+                        "actions_remaining": 2,
+                        "total_actions": 2,
+                        "acted_this_market": false,
+                        "deck": [101, 102, 102, 103, 104, 105],
+                        "dismissed": [],
+                        "grid": [
+                            {"bga_slot": 0, "depth": 1, "type_arg": 101, "id": 201},
+                            {"bga_slot": 1, "depth": 1, "type_arg": 102, "id": 202},
+                            {"bga_slot": 2, "depth": 1, "type_arg": 102, "id": 203},
+                            {"bga_slot": 3, "depth": 1, "type_arg": 103, "id": 204},
+                            {"bga_slot": 4, "depth": 1, "type_arg": 104, "id": 205},
+                            {"bga_slot": 5, "depth": 1, "type_arg": 105, "id": 206}
+                        ]
+                    },
+                    {
+                        "fame": 14,
+                        "spendable_fame": 14,
+                        "actions_remaining": 2,
+                        "total_actions": 2,
+                        "acted_this_market": false,
+                        "deck": [101, 102, 102, 103, 104, 105],
+                        "dismissed": [],
+                        "grid": []
+                    }
+                ],
+                "seed": 303
+            })
+            .to_string(),
+            _ => sample_state_json(),
+        }
+    }
+
+    #[test]
+    fn ftn4_loads_base_and_large_weights_via_magic() {
+        use fliptoons_core::nn_v4::{Ftn4Config, FTN4_ARCH_STANDARD, FTN4_EXPECTED_PARAMS_V0};
+
+        let _guard = ResetRuntimeGuard;
+
+        let base_net =
+            PolicyValueNetV4::new_deterministic_with_config(7, FTN4_ARCH_STANDARD, Ftn4Config::base())
+                .expect("base FTN4");
+        let base_bytes = base_net.to_bytes();
+        assert_eq!(&base_bytes[..4], &FTN4_MAGIC);
+
+        let raw_base = init_with_weights_inner(&base_bytes).expect("load FTN4 base");
+        let info_base: serde_json::Value = serde_json::from_str(&raw_base).unwrap();
+        assert_eq!(info_base["ok"], true);
+        assert_eq!(info_base["params"].as_u64().unwrap() as usize, FTN4_EXPECTED_PARAMS_V0);
+        assert_eq!(info_base["weights_bytes"].as_u64().unwrap() as usize, base_bytes.len());
+        with_runtime(|rt| {
+            assert!(matches!(rt.net, WasmNet::V4 { .. }));
+            Ok(())
+        })
+        .unwrap();
+
+        let large_net =
+            PolicyValueNetV4::new_deterministic_with_config(11, FTN4_ARCH_STANDARD, Ftn4Config::large())
+                .expect("large FTN4");
+        let large_params = large_net.param_count();
+        assert!(large_params > 2_500_000, "expected ~2.64M params, got {large_params}");
+        let large_bytes = large_net.to_bytes();
+        assert_eq!(&large_bytes[..4], &FTN4_MAGIC);
+
+        let raw_large = init_with_weights_inner(&large_bytes).expect("load FTN4 large");
+        let info_large: serde_json::Value = serde_json::from_str(&raw_large).unwrap();
+        assert_eq!(info_large["ok"], true);
+        assert_eq!(info_large["params"].as_u64().unwrap() as usize, large_params);
+        assert_eq!(info_large["weights_bytes"].as_u64().unwrap() as usize, large_bytes.len());
+        with_runtime(|rt| {
+            assert!(matches!(rt.net, WasmNet::V4 { .. }));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn ftn4_advise_instant_and_chunked_search_across_s1_s2_combined_7slot() {
+        use fliptoons_core::nn_v4::{Ftn4Config, FTN4_ARCH_STANDARD};
+
+        let _guard = ResetRuntimeGuard;
+
+        let base_net =
+            PolicyValueNetV4::new_deterministic_with_config(42, FTN4_ARCH_STANDARD, Ftn4Config::base())
+                .expect("base FTN4");
+        let base_bytes = base_net.to_bytes();
+        init_with_weights_inner(&base_bytes).expect("init FTN4 base");
+
+        let cfg_json = r#"{"preset":"regime-r4-w48","fast_worlds":2,"max_deep_worlds":2}"#;
+
+        for season in ["s1", "s2", "combined"] {
+            let state_json = season_state_json(season, 4);
+
+            // 1) advise_instant
+            let raw_inst = advise_instant_inner(&state_json).expect("advise_instant V4");
+            let inst: serde_json::Value = serde_json::from_str(&raw_inst).unwrap();
+            assert_eq!(inst["num_players"], 2);
+            assert_eq!(inst["v_vec"].as_array().unwrap().len(), 2);
+            let top = inst["top_actions"].as_array().unwrap();
+            assert!(!top.is_empty(), "expected legal top_actions for {season}");
+            let prob_sum: f64 = top.iter().map(|a| a["policy_prob"].as_f64().unwrap()).sum();
+            assert!(prob_sum > 0.0 && prob_sum <= 1.001, "invalid prob_sum {prob_sum} for {season}");
+
+            for rec in top {
+                let act_arr = serde_json::to_string(&vec![&rec["action"]]).unwrap();
+                let raw_val = verify_actions_legal_inner(&state_json, &act_arr).unwrap();
+                let val: serde_json::Value = serde_json::from_str(&raw_val).unwrap();
+                assert_eq!(
+                    val["all_legal"], true,
+                    "illegal instant action for {season}: {rec} -> {val}"
+                );
+            }
+
+            // 2) chunked search_start -> search_step -> done
+            let sid = search_start_inner(&state_json, cfg_json).expect("search_start V4");
+            let mut final_resp: Option<serde_json::Value> = None;
+            for _ in 0..64 {
+                let raw_step = search_step_inner(sid, 40.0).expect("search_step V4");
+                let step: serde_json::Value = serde_json::from_str(&raw_step).unwrap();
+                if step["done"].as_bool().unwrap() {
+                    final_resp = step.get("response").cloned();
+                    break;
+                }
+            }
+            let resp = final_resp.unwrap_or_else(|| panic!("V4 search did not finish for {season}"));
+            let cands = resp["candidates"].as_array().unwrap();
+            assert!(!cands.is_empty(), "expected search candidates for {season}");
+
+            let best_actions = serde_json::to_string(&cands[0]["actions"]).unwrap();
+            let raw_val = verify_actions_legal_inner(&state_json, &best_actions).unwrap();
+            let val: serde_json::Value = serde_json::from_str(&raw_val).unwrap();
+            assert_eq!(
+                val["all_legal"], true,
+                "illegal search candidate for {season}: {} -> {val}",
+                cands[0]
+            );
+        }
+
+        // Verify 7th market slot (index 6) formatting in Combined season.
+        let reg = CardRegistry::new();
+        let comb_inp: AdvisorStateInput =
+            serde_json::from_str(&season_state_json("combined", 4)).unwrap();
+        let comb_state = build_game_state(&comb_inp, &reg).unwrap();
+        assert_eq!(comb_state.market_slot_count(), 7);
+        let hire6 = format_action(&comb_state, &reg, Action::HireMarketSlot(6));
+        assert_eq!(hire6.slot, Some(6));
+        assert_eq!(hire6.cost, Some(comb_state.market_price(6) as u8));
+
+        // Verify 2-step RaccoonPile -> RaccoonCard resolution in advise_instant_v4.
+        let raccoon_state = serde_json::json!({
+            "season": "s2",
+            "round": 3,
+            "phase": "market",
+            "subphase": "raccoon_hire",
+            "active_player": 0,
+            "first_player": 0,
+            "market": [
+                {"type_arg": 114, "id": 10},
+                {"type_arg": 115, "id": 11},
+                {"type_arg": 116, "id": 12},
+                {"type_arg": 117, "id": 13},
+                {"type_arg": 118, "id": 14}
+            ],
+            "toon_deck": [119, 120, 121],
+            "players": [
+                {
+                    "fame": 10,
+                    "spendable_fame": 10,
+                    "actions_remaining": 1,
+                    "total_actions": 2,
+                    "deck": [101, 102, 103, 104, 105],
+                    "dismissed": [{"type_arg": 101, "id": 301}, {"type_arg": 114, "id": 302}],
+                    "grid": []
+                },
+                {
+                    "fame": 10,
+                    "spendable_fame": 10,
+                    "actions_remaining": 2,
+                    "total_actions": 2,
+                    "deck": [101, 102, 103, 104, 105],
+                    "dismissed": [{"type_arg": 115, "id": 303}],
+                    "grid": []
+                }
+            ],
+            "seed": 77
+        })
+        .to_string();
+        let raw_rac = advise_instant_inner(&raccoon_state).expect("advise_instant V4 raccoon");
+        let rac: serde_json::Value = serde_json::from_str(&raw_rac).unwrap();
+        let rac_top = rac["top_actions"].as_array().unwrap();
+        assert!(!rac_top.is_empty());
+        for rec in rac_top {
+            let act_arr = serde_json::to_string(&vec![&rec["action"]]).unwrap();
+            let raw_val = verify_actions_legal_inner(&raccoon_state, &act_arr).unwrap();
+            let val: serde_json::Value = serde_json::from_str(&raw_val).unwrap();
+            assert_eq!(val["all_legal"], true, "illegal raccoon action: {rec} -> {val}");
+        }
+    }
+
+    #[test]
+    fn ftn4_presets_and_large_model_combined_search() {
+        use fliptoons_core::nn_v4::{Ftn4Config, FTN4_ARCH_STANDARD};
+
+        let _guard = ResetRuntimeGuard;
+
+        // Verify all 6 required presets parse with expected semantics.
+        let r4_48 = parse_v3_config(r#"{"preset":"regime-r4-w48"}"#).unwrap();
+        assert!(r4_48.regime_split && r4_48.deep_min_round == 4 && r4_48.regime2_2p_worlds == 48);
+
+        let r4_64 = parse_v3_config(r#"{"preset":"regime-r4-w64"}"#).unwrap();
+        assert!(r4_64.regime_split && r4_64.deep_min_round == 4 && r4_64.regime2_2p_worlds == 64);
+
+        let r3_48 = parse_v3_config(r#"{"preset":"regime-r3-w48"}"#).unwrap();
+        assert!(r3_48.regime_split && r3_48.deep_min_round == 3 && r3_48.regime2_2p_worlds == 48);
+
+        let mid = parse_v3_config(r#"{"mode":"mid"}"#).unwrap();
+        assert!(!mid.regime_split && mid.max_deep_worlds == 64 && mid.max_budget_ms == 2_500.0);
+
+        let deep = parse_v3_config(r#"{"mode":"deep"}"#).unwrap();
+        assert!(!deep.regime_split && deep.max_deep_worlds == 256 && deep.max_budget_ms == 15_000.0);
+
+        let fast = parse_v3_config(r#"{"mode":"fast"}"#).unwrap();
+        assert!(!fast.regime_split && fast.max_deep_worlds == 0 && fast.max_budget_ms == fast.fast_budget_ms);
+
+        // Verify FTN4 large model runs advise_instant and advise_search on Combined 7-slot market.
+        let large_net =
+            PolicyValueNetV4::new_deterministic_with_config(99, FTN4_ARCH_STANDARD, Ftn4Config::large())
+                .expect("large FTN4");
+        let large_bytes = large_net.to_bytes();
+        init_with_weights_inner(&large_bytes).expect("init FTN4 large");
+
+        let state_json = season_state_json("combined", 2);
+        let raw_inst = advise_instant_inner(&state_json).expect("advise_instant V4 large");
+        let inst: serde_json::Value = serde_json::from_str(&raw_inst).unwrap();
+        assert!(!inst["top_actions"].as_array().unwrap().is_empty());
+
+        let raw_search = advise_search_inner(&state_json, 350.0).expect("advise_search V4 large");
+        let search: serde_json::Value = serde_json::from_str(&raw_search).unwrap();
+        let cands = search["candidates"].as_array().unwrap();
+        assert!(!cands.is_empty());
+        let best_actions = serde_json::to_string(&cands[0]["actions"]).unwrap();
+        let raw_val = verify_actions_legal_inner(&state_json, &best_actions).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw_val).unwrap();
+        assert_eq!(val["all_legal"], true, "illegal large-model search candidate: {val}");
     }
 }
