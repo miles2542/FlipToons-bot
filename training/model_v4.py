@@ -133,12 +133,51 @@ def compute_hl_gauss_ce_loss(
     return torch.where(denom > 0.0, (ce * m).sum() / denom.clamp(min=1e-8), torch.zeros_like(denom))
 
 
+# 4-point Gauss-Legendre nodes and weights on [0, 1] (exact for degree <= 7, i.e. n_seats <= 8)
+_GL4_SQRT_30 = math.sqrt(30.0)
+_GL4_R1 = 0.5 * math.sqrt((3.0 + 2.0 * math.sqrt(6.0 / 5.0)) / 7.0)
+_GL4_R2 = 0.5 * math.sqrt((3.0 - 2.0 * math.sqrt(6.0 / 5.0)) / 7.0)
+_GL4_X: Tuple[float, ...] = (0.5 - _GL4_R1, 0.5 - _GL4_R2, 0.5 + _GL4_R2, 0.5 + _GL4_R1)
+_GL4_W: Tuple[float, ...] = (
+    (18.0 - _GL4_SQRT_30) / 72.0,
+    (18.0 + _GL4_SQRT_30) / 72.0,
+    (18.0 + _GL4_SQRT_30) / 72.0,
+    (18.0 - _GL4_SQRT_30) / 72.0,
+)
+_GL4_DEVICE_CACHE: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_gl_rule(n_seats: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+    if n_seats <= 8:
+        cached = _GL4_DEVICE_CACHE.get(device)
+        if cached is None:
+            x_q = torch.tensor(_GL4_X, dtype=torch.float32, device=device)
+            w_q = torch.tensor(_GL4_W, dtype=torch.float32, device=device)
+            cached = (x_q, w_q)
+            _GL4_DEVICE_CACHE[device] = cached
+        return cached
+    import numpy as np
+
+    n_quad = (n_seats + 1) // 2
+    gx, gw = np.polynomial.legendre.leggauss(n_quad)
+    return (
+        torch.tensor(0.5 * (gx + 1.0), dtype=torch.float32, device=device),
+        torch.tensor(0.5 * gw, dtype=torch.float32, device=device),
+    )
+
+
 def compute_exact_tie_splitting_win_probs(
     pmf: torch.Tensor,
     seat_mask_bool: torch.Tensor,
 ) -> torch.Tensor:
     """
     Exact differentiable tie-splitting win probability from per-seat discrete PMFs.
+
+    Uses the generating-function identity:
+        sum_{t=0}^{S-1} (1/(t+1)) [x^t] prod_{j!=s} (c_j + p_j x)
+        = integral_0^1 prod_{j!=s} (c_j + p_j x) dx
+    evaluated exactly via ceil(S/2)-point Gauss-Legendre quadrature (4 points for S<=8)
+    and division-free prefix/suffix products (exact zero-safe gradients).
 
     Args:
         pmf: [B, 8, K, 32] normalized probability distributions over score bins.
@@ -147,60 +186,50 @@ def compute_exact_tie_splitting_win_probs(
     Returns:
         p_win_mode: [B, K, 8] exact win probability per mode and seat (0 for inactive seats).
     """
-    bsz, n_seats, n_modes, n_bins = pmf.shape
-    # Transpose to [B, K, 8, 32] in float32 for numerical stability
-    p = pmf.float().permute(0, 2, 1, 3)  # [B, K, 8, 32]
-    # Strict CDF: c[..., b] = P(score < b)
-    zero_col = torch.zeros((bsz, n_modes, n_seats, 1), dtype=torch.float32, device=p.device)
-    c = torch.cat([zero_col, torch.cumsum(p[..., :-1], dim=-1)], dim=-1)  # [B, K, 8, 32]
+    bsz, n_seats, n_modes, _ = pmf.shape
+    p = pmf.float().transpose(0, 1).contiguous()  # [S, B, K, M]
+    active = seat_mask_bool.t()[:, :, None, None]  # [S, B, 1, 1]
+    p_act = torch.where(active, p, torch.zeros_like(p))
+    if n_seats == 1:
+        return p_act.sum(dim=-1).permute(1, 2, 0).contiguous()
 
-    inv_tie = torch.tensor(
-        [1.0 / float(t + 1) for t in range(n_seats)],
-        dtype=torch.float32,
-        device=p.device,
-    )  # [8]
+    # Strict CDF: c[..., b] = P(score < b); inactive seats contribute multiplicative identity (c=1, p=0)
+    c = F.pad(torch.cumsum(p[..., :-1], dim=-1), (1, 0))
+    c_act = torch.where(active, c, torch.ones_like(c))
 
-    win_cols: List[torch.Tensor] = []
-    for s in range(n_seats):
-        # dp[t] = prob that exactly t other active seats tie at bin b while all others are strictly < b
-        dp: List[torch.Tensor] = [
-            torch.ones((bsz, n_modes, n_bins), dtype=torch.float32, device=p.device)
-        ] + [
-            torch.zeros((bsz, n_modes, n_bins), dtype=torch.float32, device=p.device)
-            for _ in range(n_seats - 1)
-        ]
-        max_t = 0
-        for j in range(n_seats):
-            if j == s:
-                continue
-            active_j = seat_mask_bool[:, j].view(bsz, 1, 1)  # [B, 1, 1]
-            p_j = p[:, :, j, :]  # [B, K, 32]
-            c_j = c[:, :, j, :]  # [B, K, 32]
-            next_max_t = max_t + 1
-            new_dp: List[torch.Tensor] = []
-            for t in range(n_seats):
-                if t > next_max_t:
-                    new_dp.append(dp[t])
-                    continue
-                if t == 0:
-                    updated = dp[0] * c_j
-                else:
-                    updated = dp[t] * c_j + dp[t - 1] * p_j
-                new_dp.append(torch.where(active_j, updated, dp[t]))
-            dp = new_dp
-            max_t = next_max_t
+    x_q, w_q = _get_gl_rule(n_seats, p.device)
+    f = c_act.unsqueeze(-1) + p_act.unsqueeze(-1) * x_q  # [S, B, K, M, Q]
+    f_list = f.unbind(0)
 
-        # Weighted tie-splitting expectation at each bin b
-        tie_factor = torch.zeros((bsz, n_modes, n_bins), dtype=torch.float32, device=p.device)
-        for t in range(n_seats):
-            tie_factor = tie_factor + dp[t] * inv_tie[t]
+    # Prefix/suffix leave-one-out products along seat dim without division
+    left: List[Optional[torch.Tensor]] = [None] * n_seats
+    left[1] = f_list[0]
+    for s in range(2, n_seats):
+        prev_l = left[s - 1]
+        assert prev_l is not None
+        left[s] = prev_l * f_list[s - 1]
 
-        p_win_s = (p[:, :, s, :] * tie_factor).sum(dim=-1)  # [B, K]
-        active_s = seat_mask_bool[:, s].view(bsz, 1)
-        p_win_s = torch.where(active_s, p_win_s, torch.zeros_like(p_win_s))
-        win_cols.append(p_win_s)
+    right: List[Optional[torch.Tensor]] = [None] * n_seats
+    right[n_seats - 2] = f_list[n_seats - 1]
+    for s in range(n_seats - 3, -1, -1):
+        next_r = right[s + 1]
+        assert next_r is not None
+        right[s] = next_r * f_list[s + 1]
 
-    return torch.stack(win_cols, dim=-1)  # [B, K, 8]
+    r0 = right[0]
+    l_last = left[n_seats - 1]
+    assert r0 is not None and l_last is not None
+    loo_list: List[torch.Tensor] = [r0]
+    for s in range(1, n_seats - 1):
+        ls = left[s]
+        rs = right[s]
+        assert ls is not None and rs is not None
+        loo_list.append(ls * rs)
+    loo_list.append(l_last)
+
+    loo = torch.stack(loo_list, dim=0)  # [S, B, K, M, Q]
+    tie_factor = torch.matmul(loo, w_q)  # [S, B, K, M]
+    return (p_act * tie_factor).sum(dim=-1).permute(1, 2, 0).contiguous()  # [B, K, S]
 
 
 class JointAttnBlockV4(nn.Module):
@@ -735,16 +764,34 @@ class PolicyValueNetV4(nn.Module):
             "v_after_p_dist": p_dist,
         }
 
-    def _compute_aux_heads(self, h_seat: torch.Tensor, h_trunk: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def _compute_aux_heads(
+        self,
+        h_seat: torch.Tensor,
+        h_trunk: torch.Tensor,
+        mode: str = "all",
+    ) -> Dict[str, torch.Tensor]:
         h_trunk_exp = h_trunk.unsqueeze(1).expand(-1, MAX_PLAYERS, -1)
         seat_aux_in = torch.cat([h_seat, h_trunk_exp], dim=-1)
-        return {
-            "aux_flip_moments": self.aux_flip_out(F.silu(self.aux_flip_fc1(seat_aux_in))).float(),
-            "aux_next_flip_pmf": self.aux_next_flip_out(F.silu(self.aux_next_flip_fc1(seat_aux_in))).float(),
-            "aux_final_fame_dist": self.aux_final_fame_out(F.silu(self.aux_final_fame_fc1(seat_aux_in))).float(),
-            "aux_margin": self.aux_margin_out(F.silu(self.aux_margin_fc1(seat_aux_in))).float(),
-            "aux_rem_rounds": self.aux_rem_out(F.silu(self.aux_rem_fc1(h_trunk))).float(),
-        }
+        if mode == "decision":
+            return {
+                "aux_final_fame_dist": self.aux_final_fame_out(F.silu(self.aux_final_fame_fc1(seat_aux_in))).float(),
+                "aux_margin": self.aux_margin_out(F.silu(self.aux_margin_fc1(seat_aux_in))).float(),
+                "aux_rem_rounds": self.aux_rem_out(F.silu(self.aux_rem_fc1(h_trunk))).float(),
+            }
+        if mode == "afterstate":
+            return {
+                "aux_flip_moments": self.aux_flip_out(F.silu(self.aux_flip_fc1(seat_aux_in))).float(),
+                "aux_next_flip_pmf": self.aux_next_flip_out(F.silu(self.aux_next_flip_fc1(seat_aux_in))).float(),
+            }
+        if mode == "all":
+            return {
+                "aux_flip_moments": self.aux_flip_out(F.silu(self.aux_flip_fc1(seat_aux_in))).float(),
+                "aux_next_flip_pmf": self.aux_next_flip_out(F.silu(self.aux_next_flip_fc1(seat_aux_in))).float(),
+                "aux_final_fame_dist": self.aux_final_fame_out(F.silu(self.aux_final_fame_fc1(seat_aux_in))).float(),
+                "aux_margin": self.aux_margin_out(F.silu(self.aux_margin_fc1(seat_aux_in))).float(),
+                "aux_rem_rounds": self.aux_rem_out(F.silu(self.aux_rem_fc1(h_trunk))).float(),
+            }
+        raise ValueError(f"Unsupported aux head mode: {mode!r}")
 
     def _compute_policy_logits(
         self,
@@ -884,9 +931,9 @@ class PolicyValueNetV4(nn.Module):
         unseen_cards: torch.Tensor,
         global_scalars: torch.Tensor,
         active_seats: torch.Tensor,
-        return_aux: bool = True,
+        return_aux: Union[bool, str] = True,
     ) -> Dict[str, torch.Tensor]:
-        """Fast path for Pre-Flip Afterstates (computes V_after and optional aux heads without policy heads)."""
+        """Fast path for Pre-Flip Afterstates (computes V_after and optional afterstate aux heads without policy heads)."""
         h_seat, _, h_trunk, _, seat_mask_bool, _ = self._encode_backbone(
             seat_cards=seat_cards,
             seat_scalars=seat_scalars,
@@ -899,7 +946,8 @@ class PolicyValueNetV4(nn.Module):
         )
         out = self._compute_v_after(h_seat, h_trunk, seat_mask_bool)
         if return_aux:
-            out.update(self._compute_aux_heads(h_seat, h_trunk))
+            aux_mode = return_aux if isinstance(return_aux, str) else "afterstate"
+            out.update(self._compute_aux_heads(h_seat, h_trunk, mode=aux_mode))
         return out
 
     def forward_decision(
@@ -914,9 +962,12 @@ class PolicyValueNetV4(nn.Module):
         obs_dismiss: torch.Tensor,
         active_seats: torch.Tensor,
         subphase: Optional[torch.Tensor] = None,
-        return_aux: bool = False,
+        return_aux: Union[bool, str] = False,
+        compute_v_after: bool = False,
+        policy_only: bool = False,
+        value_only: bool = False,
     ) -> Dict[str, torch.Tensor]:
-        """Full decision-state forward pass returning policy logits, V_dec, V_after, and optional aux heads."""
+        """Decision-state forward pass returning policy logits, V_dec, and optional V_after / aux heads."""
         h_seat, h_mkt, h_trunk, e_card, seat_mask_bool, mkt_mask_bool = self._encode_backbone(
             seat_cards=seat_cards,
             seat_scalars=seat_scalars,
@@ -927,6 +978,15 @@ class PolicyValueNetV4(nn.Module):
             global_scalars=global_scalars,
             active_seats=active_seats,
         )
+        if value_only:
+            v_dec, v_dec_lp = self._compute_v_dec(h_seat, h_trunk, seat_mask_bool)
+            return {
+                "v_dec": v_dec,
+                "v_dec_log_probs": v_dec_lp,
+                "v_vec": v_dec,
+                "v_log_probs": v_dec_lp,
+            }
+
         if subphase is None:
             subphase = global_scalars[
                 :, GLOB_IDX_SUBPHASE_START : GLOB_IDX_SUBPHASE_START + NUM_RL_SUBPHASES
@@ -942,8 +1002,10 @@ class PolicyValueNetV4(nn.Module):
             mkt_mask_bool=mkt_mask_bool,
             subphase=subphase,
         )
+        if policy_only:
+            return {"logits": logits}
+
         v_dec, v_dec_lp = self._compute_v_dec(h_seat, h_trunk, seat_mask_bool)
-        v_after_dict = self._compute_v_after(h_seat, h_trunk, seat_mask_bool)
 
         out: Dict[str, torch.Tensor] = {
             "logits": logits,
@@ -952,9 +1014,11 @@ class PolicyValueNetV4(nn.Module):
             "v_vec": v_dec,
             "v_log_probs": v_dec_lp,
         }
-        out.update(v_after_dict)
+        if compute_v_after:
+            out.update(self._compute_v_after(h_seat, h_trunk, seat_mask_bool))
         if return_aux:
-            out.update(self._compute_aux_heads(h_seat, h_trunk))
+            aux_mode = return_aux if isinstance(return_aux, str) else "decision"
+            out.update(self._compute_aux_heads(h_seat, h_trunk, mode=aux_mode))
         return out
 
     def forward(
@@ -969,7 +1033,10 @@ class PolicyValueNetV4(nn.Module):
         obs_dismiss: Optional[torch.Tensor] = None,
         active_seats: Optional[torch.Tensor] = None,
         subphase: Optional[torch.Tensor] = None,
-        return_aux: bool = False,
+        return_aux: Union[bool, str] = False,
+        compute_v_after: bool = False,
+        policy_only: bool = False,
+        value_only: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """Accept either an observation dict or explicit positional/keyword tensors."""
         if isinstance(seat_cards, dict):
@@ -986,6 +1053,9 @@ class PolicyValueNetV4(nn.Module):
                 active_seats=obs["active_seats"],
                 subphase=obs.get("subphase", subphase),
                 return_aux=return_aux,
+                compute_v_after=compute_v_after,
+                policy_only=policy_only,
+                value_only=value_only,
             )
         assert (
             seat_scalars is not None
@@ -1009,6 +1079,9 @@ class PolicyValueNetV4(nn.Module):
             active_seats=active_seats,
             subphase=subphase,
             return_aux=return_aux,
+            compute_v_after=compute_v_after,
+            policy_only=policy_only,
+            value_only=value_only,
         )
 
     @staticmethod
@@ -1025,9 +1098,15 @@ class PolicyValueNetV4(nn.Module):
         action_mask: torch.Tensor,
         action: Optional[torch.Tensor] = None,
         subphase: Optional[torch.Tensor] = None,
-        return_aux: bool = False,
+        return_aux: Union[bool, str] = False,
+        compute_v_after: bool = False,
     ) -> Dict[str, torch.Tensor]:
-        out = self.forward(obs, subphase=subphase, return_aux=return_aux)
+        out = self.forward(
+            obs,
+            subphase=subphase,
+            return_aux=return_aux,
+            compute_v_after=compute_v_after,
+        )
         dist = self.masked_categorical(out["logits"], action_mask)
         if action is None:
             action = dist.sample()

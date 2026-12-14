@@ -202,8 +202,8 @@ def test_ftn4_param_count_header_crc_fusion_and_roundtrip(arch_variant: int, tmp
     ref = roundtrip_ftn4_model(model)
     obs, subphase = _make_synthetic_v4_batch(10, seed=33 + arch_variant)
     with torch.no_grad():
-        out_re = reloaded(obs, subphase=subphase)
-        out_ref = ref(obs, subphase=subphase)
+        out_re = reloaded(obs, subphase=subphase, compute_v_after=True)
+        out_ref = ref(obs, subphase=subphase, compute_v_after=True)
     assert torch.equal(out_re["logits"], out_ref["logits"])
     assert torch.equal(out_re["v_dec"], out_ref["v_dec"])
     assert torch.equal(out_re["v_after"], out_ref["v_after"])
@@ -221,8 +221,8 @@ def test_ftn4_shapes_subphase_gates_dismiss_hook_and_afterstate_parity(arch_vari
 
     obs, subphase = _make_synthetic_v4_batch(10, seed=42 + arch_variant)
     with torch.no_grad():
-        out = model.forward_decision(**obs, subphase=subphase, return_aux=True)
-        out_inferred_sp = model(obs, return_aux=True)
+        out = model.forward_decision(**obs, subphase=subphase, return_aux="all", compute_v_after=True)
+        out_inferred_sp = model(obs, return_aux="all", compute_v_after=True)
         aft = model.forward_afterstate(
             seat_cards=obs["seat_cards"],
             seat_scalars=obs["seat_scalars"],
@@ -303,7 +303,7 @@ def test_ftn4_shapes_subphase_gates_dismiss_hook_and_afterstate_parity(arch_vari
     obs_corrupt["mkt_cards"][~mkt_mask_bool] = 5
     obs_corrupt["mkt_scalars"][~mkt_mask_bool] = 999.0
     with torch.no_grad():
-        out_corrupt = model.forward_decision(**obs_corrupt, subphase=subphase)
+        out_corrupt = model.forward_decision(**obs_corrupt, subphase=subphase, compute_v_after=True)
     assert torch.allclose(out["logits"], out_corrupt["logits"], atol=1e-6)
     assert torch.allclose(out["v_dec"], out_corrupt["v_dec"], atol=1e-6)
     assert torch.allclose(out["v_after"], out_corrupt["v_after"], atol=1e-6)
@@ -323,7 +323,7 @@ def test_ftn4_zero_nan_gradients_including_empty_owned_cards(arch_variant: int):
     # Edge case: seat 0 in row 0 has zero owned/undrawn/dismissed/grid cards (PMA-1 must not produce NaN)
     obs["seat_cards"][0, 0, :, :] = 0
 
-    out = model.forward_decision(**obs, subphase=subphase, return_aux=True)
+    out = model.forward_decision(**obs, subphase=subphase, return_aux="all", compute_v_after=True)
     seat_mask = torch.arange(MAX_PLAYERS).unsqueeze(0) < obs["active_seats"].long().unsqueeze(1)
     active_logits = out["logits"][out["logits"] > -1e8]
 
@@ -494,7 +494,7 @@ def test_pytorch_vs_rust_ftn4_parity(arch_variant: int):
         rust_logits, rust_v_dec, rust_v_after = (np.asarray(x, dtype=np.float32) for x in rust_res[:3])
 
     with torch.no_grad():
-        pt = model_f16.forward_decision(**obs, subphase=subphase)
+        pt = model_f16.forward_decision(**obs, subphase=subphase, compute_v_after=True)
 
     pt_logits = pt["logits"].numpy()
     pt_v_dec = pt["v_dec"].numpy()
@@ -515,3 +515,138 @@ def test_pytorch_vs_rust_ftn4_parity(arch_variant: int):
     assert max_vdec_err < 5e-4, f"FTN4 var={arch_variant} max V_dec err {max_vdec_err:.3e} >= 5e-4"
     assert max_vafter_err < 5e-4, f"FTN4 var={arch_variant} max V_after err {max_vafter_err:.3e} >= 5e-4"
     assert argmax_agree == 1.0, f"FTN4 var={arch_variant} argmax agreement {argmax_agree:.4f} < 1.0"
+
+
+def _reference_tie_splitting_win_probs(
+    pmf: torch.Tensor,
+    seat_mask_bool: torch.Tensor,
+) -> torch.Tensor:
+    """Reference Poisson-binomial DP implementation for tie-splitting parity tests."""
+    bsz, n_seats, n_modes, n_bins = pmf.shape
+    p = pmf.float().permute(0, 2, 1, 3)
+    zero_col = torch.zeros((bsz, n_modes, n_seats, 1), dtype=torch.float32, device=p.device)
+    c = torch.cat([zero_col, torch.cumsum(p[..., :-1], dim=-1)], dim=-1)
+    inv_tie = torch.tensor([1.0 / float(t + 1) for t in range(n_seats)], dtype=torch.float32, device=p.device)
+
+    win_cols = []
+    for s in range(n_seats):
+        dp = [torch.ones((bsz, n_modes, n_bins), dtype=torch.float32, device=p.device)] + [
+            torch.zeros((bsz, n_modes, n_bins), dtype=torch.float32, device=p.device)
+            for _ in range(n_seats - 1)
+        ]
+        max_t = 0
+        for j in range(n_seats):
+            if j == s:
+                continue
+            active_j = seat_mask_bool[:, j].view(bsz, 1, 1)
+            p_j = p[:, :, j, :]
+            c_j = c[:, :, j, :]
+            next_max_t = max_t + 1
+            new_dp = []
+            for t in range(n_seats):
+                if t > next_max_t:
+                    new_dp.append(dp[t])
+                    continue
+                updated = dp[0] * c_j if t == 0 else (dp[t] * c_j + dp[t - 1] * p_j)
+                new_dp.append(torch.where(active_j, updated, dp[t]))
+            dp = new_dp
+            max_t = next_max_t
+
+        tie_factor = torch.zeros((bsz, n_modes, n_bins), dtype=torch.float32, device=p.device)
+        for t in range(n_seats):
+            tie_factor = tie_factor + dp[t] * inv_tie[t]
+        p_win_s = (p[:, :, s, :] * tie_factor).sum(dim=-1)
+        p_win_s = torch.where(seat_mask_bool[:, s].view(bsz, 1), p_win_s, torch.zeros_like(p_win_s))
+        win_cols.append(p_win_s)
+    return torch.stack(win_cols, dim=-1)
+
+
+def test_vectorized_tie_splitting_matches_reference_2p_3p_4p_8p():
+    """Verify vectorized Gauss-Legendre tie-splitting matches reference DP to < 1e-5 across 2P/3P/4P/8P with ties."""
+    torch.manual_seed(2026)
+    bsz = 32
+    pmf = torch.zeros((bsz, MAX_PLAYERS, HORIZON_MODES_V4, HORIZON_PMF_BINS_V4), dtype=torch.float32)
+    seat_mask = torch.zeros((bsz, MAX_PLAYERS), dtype=torch.bool)
+    counts = [2, 3, 4, 8]
+
+    for i in range(bsz):
+        n = counts[i % len(counts)]
+        seat_mask[i, :n] = True
+        if i % 8 == 0:
+            # Degenerate all-way tie on a single bin
+            pmf[i, :n, :, (i * 3) % HORIZON_PMF_BINS_V4] = 1.0
+        elif i % 8 == 1:
+            # Sparse 2-bin ties with exact zeros on all other bins
+            pmf[i, :n, :, 0] = 0.4
+            pmf[i, :n, :, 15] = 0.6
+        elif i % 8 == 2:
+            # Identical random PMFs across active seats (heavy multi-way ties)
+            shared = torch.softmax(torch.randn(HORIZON_MODES_V4, HORIZON_PMF_BINS_V4) * 2.0, dim=-1)
+            pmf[i, :n] = shared.unsqueeze(0).expand(n, -1, -1)
+        else:
+            pmf[i, :n] = torch.softmax(torch.randn(n, HORIZON_MODES_V4, HORIZON_PMF_BINS_V4), dim=-1)
+
+    pmf_vec = pmf.clone().requires_grad_(True)
+    pmf_ref = pmf.clone().requires_grad_(True)
+
+    out_vec = compute_exact_tie_splitting_win_probs(pmf_vec, seat_mask)
+    out_ref = _reference_tie_splitting_win_probs(pmf_ref, seat_mask)
+
+    max_abs_diff = float((out_vec - out_ref).abs().max().item())
+    assert max_abs_diff < 1e-5, f"Vectorized tie-splitting max abs diff {max_abs_diff:.3e} >= 1e-5"
+    assert torch.allclose(out_vec.sum(dim=-1), torch.ones((bsz, HORIZON_MODES_V4)), atol=1e-5)
+    assert torch.all(out_vec.permute(0, 2, 1)[~seat_mask] == 0.0)
+
+    # Verify exact gradient parity (including zero-probability bins)
+    weights = torch.randn_like(out_vec)
+    (out_vec * weights).sum().backward()
+    (out_ref * weights).sum().backward()
+    assert pmf_vec.grad is not None and torch.isfinite(pmf_vec.grad).all()
+    grad_diff = float((pmf_vec.grad - pmf_ref.grad).abs().max().item())
+    assert grad_diff < 1e-5, f"Vectorized tie-splitting grad max diff {grad_diff:.3e} >= 1e-5"
+
+
+@pytest.mark.parametrize("arch_variant", [0, 1])
+def test_ftn4_fast_paths_and_split_aux_heads(arch_variant: int):
+    """Verify compute_v_after=False default, policy_only, value_only, and split decision/afterstate aux heads."""
+    torch.manual_seed(808 + arch_variant)
+    model = PolicyValueNetV4(use_horizon_mixture=(arch_variant == 1)).eval()
+    _perturb_model_weights(model, seed=808 + arch_variant)
+    obs, subphase = _make_synthetic_v4_batch(8, seed=808 + arch_variant)
+
+    with torch.no_grad():
+        full = model.forward_decision(**obs, subphase=subphase, return_aux="all", compute_v_after=True)
+        dec_default = model.forward_decision(**obs, subphase=subphase, return_aux=True)
+        pol_only = model.forward_decision(**obs, subphase=subphase, policy_only=True)
+        val_only = model.forward_decision(**obs, subphase=subphase, value_only=True)
+        aft_default = model.forward_afterstate(
+            seat_cards=obs["seat_cards"],
+            seat_scalars=obs["seat_scalars"],
+            mkt_cards=obs["mkt_cards"],
+            mkt_mask=obs["mkt_mask"],
+            mkt_scalars=obs["mkt_scalars"],
+            unseen_cards=obs["unseen_cards"],
+            global_scalars=obs["global_scalars"],
+            active_seats=obs["active_seats"],
+            return_aux=True,
+        )
+
+    assert "v_after" not in dec_default
+    assert {"aux_final_fame_dist", "aux_margin", "aux_rem_rounds"}.issubset(dec_default.keys())
+    assert "aux_flip_moments" not in dec_default and "aux_next_flip_pmf" not in dec_default
+
+    assert set(pol_only.keys()) == {"logits"}
+    assert set(val_only.keys()) == {"v_dec", "v_dec_log_probs", "v_vec", "v_log_probs"}
+
+    assert {"aux_flip_moments", "aux_next_flip_pmf"}.issubset(aft_default.keys())
+    assert "aux_final_fame_dist" not in aft_default and "aux_margin" not in aft_default and "aux_rem_rounds" not in aft_default
+
+    assert torch.equal(dec_default["logits"], full["logits"])
+    assert torch.equal(dec_default["v_dec"], full["v_dec"])
+    assert torch.equal(pol_only["logits"], full["logits"])
+    assert torch.equal(val_only["v_dec"], full["v_dec"])
+    assert torch.equal(dec_default["aux_final_fame_dist"], full["aux_final_fame_dist"])
+    assert torch.equal(dec_default["aux_margin"], full["aux_margin"])
+    assert torch.equal(dec_default["aux_rem_rounds"], full["aux_rem_rounds"])
+    assert torch.allclose(aft_default["aux_flip_moments"], full["aux_flip_moments"], atol=1e-6)
+    assert torch.allclose(aft_default["aux_next_flip_pmf"], full["aux_next_flip_pmf"], atol=1e-6)

@@ -117,8 +117,14 @@ class PPOv3Config:
 def update_ema(ema_model: nn.Module, source_model: nn.Module, decay: float) -> None:
     """Exponential moving average update: ema = decay * ema + (1 - decay) * source."""
     one_minus = 1.0 - float(decay)
-    for p_ema, p_src in zip(ema_model.parameters(), source_model.parameters()):
-        p_ema.mul_(decay).add_(p_src.detach(), alpha=one_minus)
+    ema_params = list(ema_model.parameters())
+    src_params = [p.detach() for p in source_model.parameters()]
+    if ema_params:
+        if hasattr(torch, "_foreach_lerp_") and len(ema_params) == len(src_params):
+            torch._foreach_lerp_(ema_params, src_params, one_minus)
+        else:
+            for p_ema, p_src in zip(ema_params, src_params):
+                p_ema.mul_(decay).add_(p_src, alpha=one_minus)
     for b_ema, b_src in zip(ema_model.buffers(), source_model.buffers()):
         b_ema.copy_(b_src)
 

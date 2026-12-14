@@ -90,6 +90,7 @@ class PPOv4Config:
     clip_coef: float = 0.2
     max_grad_norm: float = 0.5
     use_amp: bool = True
+    compile: bool = False
 
     # Anti-collapse regularization
     ent_coef: float = 0.005
@@ -929,6 +930,26 @@ def _slice_obs_dict(obs: Dict[str, torch.Tensor], idx: torch.Tensor) -> Dict[str
     return {k: v[idx] for k, v in obs.items()}
 
 
+def _slice_obs_range(obs: Dict[str, torch.Tensor], start: int, end: int) -> Dict[str, torch.Tensor]:
+    return {k: v[start:end] for k, v in obs.items()}
+
+
+def _alloc_host_buf(
+    shape: Tuple[int, ...],
+    dtype: torch.dtype,
+    pin: bool,
+) -> Tuple[torch.Tensor, np.ndarray]:
+    t = torch.zeros(shape, dtype=dtype, pin_memory=pin)
+    return t, t.numpy()
+
+
+def _to_device(arr: np.ndarray, device: torch.device, pin: bool) -> torch.Tensor:
+    t = torch.from_numpy(arr)
+    if pin:
+        t = t.pin_memory()
+    return t.to(device, non_blocking=pin)
+
+
 def train(cfg: PPOv4Config) -> Dict[str, Any]:
     import fliptoons_py
 
@@ -959,7 +980,10 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
         for p in net.parameters():
             p.requires_grad_(False)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, eps=1e-5, weight_decay=1e-4)
+    adamw_kwargs: Dict[str, Any] = {"lr": cfg.lr, "eps": 1e-5, "weight_decay": 1e-4}
+    if device.type == "cuda":
+        adamw_kwargs["fused"] = True
+    optimizer = torch.optim.AdamW(model.parameters(), **adamw_kwargs)
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
     pool = FourTierPoolV4(
@@ -999,6 +1023,23 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
             f"Resumed FTN4 from {resume_path} at update={start_update}, "
             f"global_step={global_step}, episodes={total_episodes}, phase_b={phase_b_switched}"
         )
+
+    use_compile = bool(cfg.compile and device.type == "cuda" and hasattr(torch, "compile"))
+    if use_compile:
+        exec_model: Any = torch.compile(model, mode="default")
+        exec_model_after: Any = torch.compile(model.forward_afterstate, mode="default")
+        exec_ema_target: Any = torch.compile(ema_target_net, mode="default")
+        exec_ema_target_after: Any = torch.compile(ema_target_net.forward_afterstate, mode="default")
+        exec_ema_policy: Any = torch.compile(ema_policy_net, mode="default")
+    else:
+        exec_model = model
+        exec_model_after = model.forward_afterstate
+        exec_ema_target = ema_target_net
+        exec_ema_target_after = ema_target_net.forward_afterstate
+        exec_ema_policy = ema_policy_net
+
+    use_pin = device.type == "cuda"
+    eval_chunk = 8192
 
     batch_size = cfg.num_envs * cfg.num_steps
     start_global_step = global_step
@@ -1062,20 +1103,20 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
     for i in range(E):
         assign_env_episode(i, int(out["num_players"][i]))
 
-    # Pre-allocated decision rollout buffers
-    b_seat_cards = np.zeros((T, E, MAX_PLAYERS, 4, CARD_BINS_V4), dtype=np.uint8)
-    b_seat_scalars = np.zeros((T, E, MAX_PLAYERS, F_SEAT_SCALARS_V4), dtype=np.float32)
-    b_mkt_cards = np.zeros((T, E, MARKET_SLOTS_V4), dtype=np.uint8)
-    b_mkt_mask = np.zeros((T, E, MARKET_SLOTS_V4), dtype=np.uint8)
-    b_mkt_scalars = np.zeros((T, E, MARKET_SLOTS_V4, F_MKT_SCALARS_V4), dtype=np.float32)
-    b_unseen_cards = np.zeros((T, E, CARD_BINS_V4), dtype=np.uint8)
-    b_global_scalars = np.zeros((T, E, F_GLOBAL_SCALARS_V4), dtype=np.float32)
-    b_obs_dismiss = np.zeros((T, E, CARD_BINS_V4, F_DISMISS_V4), dtype=np.float32)
-    b_active_seats = np.zeros((T, E), dtype=np.uint8)
+    # Pre-allocated decision rollout buffers (pinned host memory when on CUDA)
+    t_seat_cards, b_seat_cards = _alloc_host_buf((T, E, MAX_PLAYERS, 4, CARD_BINS_V4), torch.uint8, use_pin)
+    t_seat_scalars, b_seat_scalars = _alloc_host_buf((T, E, MAX_PLAYERS, F_SEAT_SCALARS_V4), torch.float32, use_pin)
+    t_mkt_cards, b_mkt_cards = _alloc_host_buf((T, E, MARKET_SLOTS_V4), torch.uint8, use_pin)
+    t_mkt_mask, b_mkt_mask = _alloc_host_buf((T, E, MARKET_SLOTS_V4), torch.uint8, use_pin)
+    t_mkt_scalars, b_mkt_scalars = _alloc_host_buf((T, E, MARKET_SLOTS_V4, F_MKT_SCALARS_V4), torch.float32, use_pin)
+    t_unseen_cards, b_unseen_cards = _alloc_host_buf((T, E, CARD_BINS_V4), torch.uint8, use_pin)
+    t_global_scalars, b_global_scalars = _alloc_host_buf((T, E, F_GLOBAL_SCALARS_V4), torch.float32, use_pin)
+    t_obs_dismiss, b_obs_dismiss = _alloc_host_buf((T, E, CARD_BINS_V4, F_DISMISS_V4), torch.float32, use_pin)
+    t_active_seats, b_active_seats = _alloc_host_buf((T, E), torch.uint8, use_pin)
 
-    b_seat_mask = np.zeros((T, E, MAX_PLAYERS), dtype=bool)
-    b_action_mask = np.zeros((T, E, NUM_ACTIONS_V4), dtype=bool)
-    b_subphase = np.zeros((T, E), dtype=np.int32)
+    t_seat_mask, b_seat_mask = _alloc_host_buf((T, E, MAX_PLAYERS), torch.bool, use_pin)
+    t_action_mask, b_action_mask = _alloc_host_buf((T, E, NUM_ACTIONS_V4), torch.bool, use_pin)
+    t_subphase, b_subphase = _alloc_host_buf((T, E), torch.int32, use_pin)
     b_active_seat = np.zeros((T, E), dtype=np.int32)
     b_num_players = np.zeros((T, E), dtype=np.int32)
     b_env_mode = np.zeros((T, E), dtype=np.int32)
@@ -1199,24 +1240,25 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
 
             with torch.no_grad():
                 obs_t = {
-                    "seat_cards": torch.from_numpy(b_seat_cards[t]).to(device, non_blocking=True),
-                    "seat_scalars": torch.from_numpy(b_seat_scalars[t]).to(device, non_blocking=True),
-                    "mkt_cards": torch.from_numpy(b_mkt_cards[t]).to(device, non_blocking=True),
-                    "mkt_mask": torch.from_numpy(b_mkt_mask[t]).to(device, non_blocking=True),
-                    "mkt_scalars": torch.from_numpy(b_mkt_scalars[t]).to(device, non_blocking=True),
-                    "unseen_cards": torch.from_numpy(b_unseen_cards[t]).to(device, non_blocking=True),
-                    "global_scalars": torch.from_numpy(b_global_scalars[t]).to(device, non_blocking=True),
-                    "obs_dismiss": torch.from_numpy(b_obs_dismiss[t]).to(device, non_blocking=True),
-                    "active_seats": torch.from_numpy(b_active_seats[t]).to(device, non_blocking=True),
+                    "seat_cards": t_seat_cards[t].to(device, non_blocking=use_pin),
+                    "seat_scalars": t_seat_scalars[t].to(device, non_blocking=use_pin),
+                    "mkt_cards": t_mkt_cards[t].to(device, non_blocking=use_pin),
+                    "mkt_mask": t_mkt_mask[t].to(device, non_blocking=use_pin),
+                    "mkt_scalars": t_mkt_scalars[t].to(device, non_blocking=use_pin),
+                    "unseen_cards": t_unseen_cards[t].to(device, non_blocking=use_pin),
+                    "global_scalars": t_global_scalars[t].to(device, non_blocking=use_pin),
+                    "obs_dismiss": t_obs_dismiss[t].to(device, non_blocking=use_pin),
+                    "active_seats": t_active_seats[t].to(device, non_blocking=use_pin),
                 }
-                t_sp = torch.from_numpy(b_subphase[t]).to(device, non_blocking=True)
-                t_am = torch.from_numpy(b_action_mask[t]).to(device, non_blocking=True)
+                t_sp = t_subphase[t].to(device, non_blocking=use_pin)
+                t_am = t_action_mask[t].to(device, non_blocking=use_pin)
 
                 with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-                    res = model.get_action_and_value(obs_t, t_am, subphase=t_sp)
-                    ema_res = ema_target_net(obs_t, subphase=t_sp)
+                    res = exec_model(obs_t, subphase=t_sp)
 
-                actions_t = res["action"]
+                dist = PolicyValueNetV4.masked_categorical(res["logits"], t_am)
+                actions_t = dist.sample()
+                log_probs_t = dist.log_prob(actions_t)
 
                 # Apply Single-Point Exploring Starts perturbation on t == t*
                 if np.any(es_is_perturb):
@@ -1249,15 +1291,14 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
                         idx_t = torch.as_tensor(idxs, dtype=torch.long, device=device)
                         sub_obs = _slice_obs_dict(obs_t, idx_t)
                         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-                            o_out = opp_model(sub_obs, subphase=t_sp[idx_t])
-                        actions_t[idx_t] = opp_model.masked_categorical(
+                            o_out = opp_model(sub_obs, subphase=t_sp[idx_t], policy_only=True)
+                        actions_t[idx_t] = PolicyValueNetV4.masked_categorical(
                             o_out["logits"], t_am[idx_t]
                         ).sample()
 
                 actions_np = actions_t.cpu().numpy()
-                log_probs_np = res["log_prob"].float().cpu().numpy()
+                log_probs_np = log_probs_t.float().cpu().numpy()
                 v_dec_np = res["v_dec"].float().cpu().numpy()
-                v_ema_np = ema_res["v_dec"].float().cpu().numpy()
 
             # Tier-3 Native Rust Randomized-Personality McEvBot (zero GPU cost)
             if mcev_indices:
@@ -1267,7 +1308,6 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
             b_actions[t] = actions_np
             b_log_probs[t] = log_probs_np
             b_v_dec[t] = v_dec_np
-            b_v_ema[t] = v_ema_np
 
             out = env.step(actions_np)
             global_step += E
@@ -1283,20 +1323,23 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
             b_term_round[t] = out["round_number"]
             b_final_margin[t] = out["final_fame_margin"]
 
-            # Pre-Flip afterstate buffers (100% of episodes)
-            b_after_valid[t] = out["after_valid"]
-            b_after_first_player[t] = out["after_first_player"]
-            b_after_seat_cards[t] = out["after_seat_cards"]
-            b_after_seat_scalars[t] = out["after_seat_scalars"]
-            b_after_mkt_cards[t] = out["after_mkt_cards"]
-            b_after_mkt_mask[t] = out["after_mkt_mask"]
-            b_after_mkt_scalars[t] = out["after_mkt_scalars"]
-            b_after_unseen_cards[t] = out["after_unseen_cards"]
-            b_after_global_scalars[t] = out["after_global_scalars"]
-            b_after_active_seats[t] = out["after_active_seats"]
-            b_after_seat_mask[t] = out["after_seat_mask"]
-            b_after_flip_moments[t] = out["after_flip_moments"]
-            b_after_next_flip_pmf[t] = out["after_next_flip_pmf"]
+            # Pre-Flip afterstate buffers: sparse copy on valid indices only (~16% of rows)
+            av_t = out["after_valid"]
+            b_after_valid[t] = av_t
+            if np.any(av_t):
+                av_idx = np.nonzero(av_t)[0]
+                b_after_first_player[t, av_idx] = out["after_first_player"][av_idx]
+                b_after_seat_cards[t, av_idx] = out["after_seat_cards"][av_idx]
+                b_after_seat_scalars[t, av_idx] = out["after_seat_scalars"][av_idx]
+                b_after_mkt_cards[t, av_idx] = out["after_mkt_cards"][av_idx]
+                b_after_mkt_mask[t, av_idx] = out["after_mkt_mask"][av_idx]
+                b_after_mkt_scalars[t, av_idx] = out["after_mkt_scalars"][av_idx]
+                b_after_unseen_cards[t, av_idx] = out["after_unseen_cards"][av_idx]
+                b_after_global_scalars[t, av_idx] = out["after_global_scalars"][av_idx]
+                b_after_active_seats[t, av_idx] = out["after_active_seats"][av_idx]
+                b_after_seat_mask[t, av_idx] = out["after_seat_mask"][av_idx]
+                b_after_flip_moments[t, av_idx] = out["after_flip_moments"][av_idx]
+                b_after_next_flip_pmf[t, av_idx] = out["after_next_flip_pmf"][av_idx]
 
             curr_round = np.rint(out["global_scalars"][:, GLOBAL_ROUND_IDX_V4] * 10.0).astype(np.int32)
 
@@ -1314,72 +1357,135 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
                         )
                     assign_env_episode(int(idx_e), int(out["num_players"][idx_e]))
 
-        # Bootstrap at T + single post-rollout ema_target_net.forward_afterstate pass for Afterstate-Decomposed GAE
+        # Flatten decision observation buffers [T, E, ...] -> [B, ...] on device ONCE
+        f_obs = {
+            "seat_cards": t_seat_cards.view(batch_size, MAX_PLAYERS, 4, CARD_BINS_V4).to(
+                device, non_blocking=use_pin
+            ),
+            "seat_scalars": t_seat_scalars.view(batch_size, MAX_PLAYERS, F_SEAT_SCALARS_V4).to(
+                device, non_blocking=use_pin
+            ),
+            "mkt_cards": t_mkt_cards.view(batch_size, MARKET_SLOTS_V4).to(device, non_blocking=use_pin),
+            "mkt_mask": t_mkt_mask.view(batch_size, MARKET_SLOTS_V4).to(device, non_blocking=use_pin),
+            "mkt_scalars": t_mkt_scalars.view(batch_size, MARKET_SLOTS_V4, F_MKT_SCALARS_V4).to(
+                device, non_blocking=use_pin
+            ),
+            "unseen_cards": t_unseen_cards.view(batch_size, CARD_BINS_V4).to(device, non_blocking=use_pin),
+            "global_scalars": t_global_scalars.view(batch_size, F_GLOBAL_SCALARS_V4).to(
+                device, non_blocking=use_pin
+            ),
+            "obs_dismiss": t_obs_dismiss.view(batch_size, CARD_BINS_V4, F_DISMISS_V4).to(
+                device, non_blocking=use_pin
+            ),
+            "active_seats": t_active_seats.view(batch_size).to(device, non_blocking=use_pin),
+        }
+        f_seat_mask = t_seat_mask.view(batch_size, MAX_PLAYERS).to(device, non_blocking=use_pin)
+        f_action_mask = t_action_mask.view(batch_size, NUM_ACTIONS_V4).to(device, non_blocking=use_pin)
+        f_subphase = t_subphase.view(batch_size).to(device, non_blocking=use_pin)
+
+        # Compact valid afterstate observation tensors to device ONCE (reused for GAE + PPO)
+        after_all_idx = np.nonzero(b_after_valid.reshape(batch_size))[0]
+        num_after_all = int(after_all_idx.size)
+        if num_after_all > 0:
+            a_sc = _to_device(
+                b_after_seat_cards.reshape(batch_size, MAX_PLAYERS, 4, CARD_BINS_V4)[after_all_idx],
+                device,
+                use_pin,
+            )
+            a_ss = _to_device(
+                b_after_seat_scalars.reshape(batch_size, MAX_PLAYERS, F_SEAT_SCALARS_V4)[after_all_idx],
+                device,
+                use_pin,
+            )
+            a_mc = _to_device(
+                b_after_mkt_cards.reshape(batch_size, MARKET_SLOTS_V4)[after_all_idx],
+                device,
+                use_pin,
+            )
+            a_mm = _to_device(
+                b_after_mkt_mask.reshape(batch_size, MARKET_SLOTS_V4)[after_all_idx],
+                device,
+                use_pin,
+            )
+            a_ms = _to_device(
+                b_after_mkt_scalars.reshape(batch_size, MARKET_SLOTS_V4, F_MKT_SCALARS_V4)[after_all_idx],
+                device,
+                use_pin,
+            )
+            a_uc = _to_device(
+                b_after_unseen_cards.reshape(batch_size, CARD_BINS_V4)[after_all_idx],
+                device,
+                use_pin,
+            )
+            a_gs = _to_device(
+                b_after_global_scalars.reshape(batch_size, F_GLOBAL_SCALARS_V4)[after_all_idx],
+                device,
+                use_pin,
+            )
+            a_as = _to_device(
+                b_after_active_seats.reshape(batch_size)[after_all_idx],
+                device,
+                use_pin,
+            )
+
+        # Batched post-rollout passes:
+        #   1. ema_target_net rollout v_dec (1-2 large batches instead of T small rollout calls)
+        #   2. Bootstrap next_v_dec / next_v_ema at T
+        #   3. ema_target_net.forward_afterstate over valid afterstates
+        #   4. Precompute ema_policy_net logits ONCE per update (instead of 4x across PPO epochs)
         with torch.no_grad():
-            obs_n = {
-                "seat_cards": torch.from_numpy(out["seat_cards"]).to(device),
-                "seat_scalars": torch.from_numpy(out["seat_scalars"]).to(device),
-                "mkt_cards": torch.from_numpy(out["mkt_cards"]).to(device),
-                "mkt_mask": torch.from_numpy(out["mkt_mask"]).to(device),
-                "mkt_scalars": torch.from_numpy(out["mkt_scalars"]).to(device),
-                "unseen_cards": torch.from_numpy(out["unseen_cards"]).to(device),
-                "global_scalars": torch.from_numpy(out["global_scalars"]).to(device),
-                "obs_dismiss": torch.from_numpy(out["obs_dismiss"]).to(device),
-                "active_seats": torch.from_numpy(out["active_seats"]).to(device),
-            }
-            t_sp_n = torch.from_numpy(out["subphase"]).to(device)
+            v_ema_chunks: List[torch.Tensor] = []
+            ema_logits_chunks: List[torch.Tensor] = []
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-                next_v_dec = model(obs_n, subphase=t_sp_n)["v_dec"].float().cpu().numpy()
-                next_v_ema = ema_target_net(obs_n, subphase=t_sp_n)["v_dec"].float().cpu().numpy()
+                for c_start in range(0, batch_size, eval_chunk):
+                    c_end = min(c_start + eval_chunk, batch_size)
+                    c_obs = _slice_obs_range(f_obs, c_start, c_end)
+                    c_sp = f_subphase[c_start:c_end]
+                    v_ema_chunks.append(exec_ema_target(c_obs, subphase=c_sp, value_only=True)["v_dec"].float())
+                    ema_logits_chunks.append(
+                        exec_ema_policy(c_obs, subphase=c_sp, policy_only=True)["logits"].float()
+                    )
+            b_v_ema = torch.cat(v_ema_chunks, dim=0).cpu().numpy().reshape(T, E, MAX_PLAYERS)
+            f_ema_logits = torch.cat(ema_logits_chunks, dim=0)
+
+            obs_n = {
+                "seat_cards": _to_device(out["seat_cards"], device, use_pin),
+                "seat_scalars": _to_device(out["seat_scalars"], device, use_pin),
+                "mkt_cards": _to_device(out["mkt_cards"], device, use_pin),
+                "mkt_mask": _to_device(out["mkt_mask"], device, use_pin),
+                "mkt_scalars": _to_device(out["mkt_scalars"], device, use_pin),
+                "unseen_cards": _to_device(out["unseen_cards"], device, use_pin),
+                "global_scalars": _to_device(out["global_scalars"], device, use_pin),
+                "obs_dismiss": _to_device(out["obs_dismiss"], device, use_pin),
+                "active_seats": _to_device(out["active_seats"], device, use_pin),
+            }
+            t_sp_n = _to_device(out["subphase"], device, use_pin)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                next_v_dec = exec_model(obs_n, subphase=t_sp_n, value_only=True)["v_dec"].float().cpu().numpy()
+                next_v_ema = exec_ema_target(obs_n, subphase=t_sp_n, value_only=True)["v_dec"].float().cpu().numpy()
 
             # 1 post-rollout forward_afterstate pass over all valid afterstates
-            after_all_idx = np.nonzero(b_after_valid.reshape(batch_size))[0]
-            num_after_all = int(after_all_idx.size)
             v_after_ema_abs: Optional[np.ndarray] = None
             if cfg.use_afterstate_gae and num_after_all > 0:
                 v_after_ema_abs = np.zeros((T, E, MAX_PLAYERS), dtype=np.float32)
-                a_sc_all = torch.from_numpy(
-                    b_after_seat_cards.reshape(batch_size, MAX_PLAYERS, 4, CARD_BINS_V4)[after_all_idx]
-                ).to(device, non_blocking=True)
-                a_ss_all = torch.from_numpy(
-                    b_after_seat_scalars.reshape(batch_size, MAX_PLAYERS, F_SEAT_SCALARS_V4)[after_all_idx]
-                ).to(device, non_blocking=True)
-                a_mc_all = torch.from_numpy(
-                    b_after_mkt_cards.reshape(batch_size, MARKET_SLOTS_V4)[after_all_idx]
-                ).to(device, non_blocking=True)
-                a_mm_all = torch.from_numpy(
-                    b_after_mkt_mask.reshape(batch_size, MARKET_SLOTS_V4)[after_all_idx]
-                ).to(device, non_blocking=True)
-                a_ms_all = torch.from_numpy(
-                    b_after_mkt_scalars.reshape(batch_size, MARKET_SLOTS_V4, F_MKT_SCALARS_V4)[after_all_idx]
-                ).to(device, non_blocking=True)
-                a_uc_all = torch.from_numpy(
-                    b_after_unseen_cards.reshape(batch_size, CARD_BINS_V4)[after_all_idx]
-                ).to(device, non_blocking=True)
-                a_gs_all = torch.from_numpy(
-                    b_after_global_scalars.reshape(batch_size, F_GLOBAL_SCALARS_V4)[after_all_idx]
-                ).to(device, non_blocking=True)
-                a_as_all = torch.from_numpy(
-                    b_after_active_seats.reshape(batch_size)[after_all_idx]
-                ).to(device, non_blocking=True)
-
+                v_aft_chunks: List[torch.Tensor] = []
                 with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-                    v_aft_canon = (
-                        ema_target_net.forward_afterstate(
-                            a_sc_all,
-                            a_ss_all,
-                            a_mc_all,
-                            a_mm_all,
-                            a_ms_all,
-                            a_uc_all,
-                            a_gs_all,
-                            a_as_all,
-                            return_aux=False,
-                        )["v_after"]
-                        .float()
-                        .cpu()
-                        .numpy()
-                    )
+                    for c_start in range(0, num_after_all, eval_chunk):
+                        c_end = min(c_start + eval_chunk, num_after_all)
+                        v_aft_chunks.append(
+                            exec_ema_target_after(
+                                a_sc[c_start:c_end],
+                                a_ss[c_start:c_end],
+                                a_mc[c_start:c_end],
+                                a_mm[c_start:c_end],
+                                a_ms[c_start:c_end],
+                                a_uc[c_start:c_end],
+                                a_gs[c_start:c_end],
+                                a_as[c_start:c_end],
+                                return_aux=False,
+                            )["v_after"].float()
+                        )
+                v_aft_canon = torch.cat(v_aft_chunks, dim=0).cpu().numpy()
                 # Un-rotate from first_player-canonical frame back to absolute seat order
                 a_fp_flat = b_after_first_player.reshape(batch_size)[after_all_idx]
                 a_np_flat = b_num_players.reshape(batch_size)[after_all_idx]
@@ -1434,72 +1540,21 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
             )
         )
 
-        # Flatten decision buffers [T, E, ...] -> [B, ...] on device ONCE
-        f_obs = {
-            "seat_cards": torch.from_numpy(
-                b_seat_cards.reshape(batch_size, MAX_PLAYERS, 4, CARD_BINS_V4)
-            ).to(device, non_blocking=True),
-            "seat_scalars": torch.from_numpy(
-                b_seat_scalars.reshape(batch_size, MAX_PLAYERS, F_SEAT_SCALARS_V4)
-            ).to(device, non_blocking=True),
-            "mkt_cards": torch.from_numpy(b_mkt_cards.reshape(batch_size, MARKET_SLOTS_V4)).to(
-                device, non_blocking=True
-            ),
-            "mkt_mask": torch.from_numpy(b_mkt_mask.reshape(batch_size, MARKET_SLOTS_V4)).to(
-                device, non_blocking=True
-            ),
-            "mkt_scalars": torch.from_numpy(
-                b_mkt_scalars.reshape(batch_size, MARKET_SLOTS_V4, F_MKT_SCALARS_V4)
-            ).to(device, non_blocking=True),
-            "unseen_cards": torch.from_numpy(b_unseen_cards.reshape(batch_size, CARD_BINS_V4)).to(
-                device, non_blocking=True
-            ),
-            "global_scalars": torch.from_numpy(
-                b_global_scalars.reshape(batch_size, F_GLOBAL_SCALARS_V4)
-            ).to(device, non_blocking=True),
-            "obs_dismiss": torch.from_numpy(
-                b_obs_dismiss.reshape(batch_size, CARD_BINS_V4, F_DISMISS_V4)
-            ).to(device, non_blocking=True),
-            "active_seats": torch.from_numpy(b_active_seats.reshape(batch_size)).to(
-                device, non_blocking=True
-            ),
-        }
-        f_seat_mask = torch.from_numpy(b_seat_mask.reshape(batch_size, MAX_PLAYERS)).to(
-            device, non_blocking=True
-        )
-        f_action_mask = torch.from_numpy(b_action_mask.reshape(batch_size, NUM_ACTIONS_V4)).to(
-            device, non_blocking=True
-        )
-        f_subphase = torch.from_numpy(b_subphase.reshape(batch_size)).to(device, non_blocking=True)
-        f_step_round = torch.from_numpy(b_step_round.reshape(batch_size)).to(device, non_blocking=True)
-        f_actions = torch.from_numpy(b_actions.reshape(batch_size)).to(device, non_blocking=True)
-        f_old_logp = torch.from_numpy(b_log_probs.reshape(batch_size)).to(device, non_blocking=True)
-        f_adv = torch.from_numpy(adv_norm.reshape(batch_size)).to(device, non_blocking=True)
-        f_v_targets_rel = torch.from_numpy(v_targets_rel.reshape(batch_size, MAX_PLAYERS)).to(
-            device, non_blocking=True
-        )
-        f_v_weights = torch.from_numpy(v_weights.reshape(batch_size)).to(device, non_blocking=True)
-        f_is_mirror_train = torch.from_numpy(is_mirror_train.reshape(batch_size)).to(
-            device, non_blocking=True
-        )
-        f_is_hero_train = torch.from_numpy(is_hero_train.reshape(batch_size)).to(
-            device, non_blocking=True
-        )
-        f_aux_rem = torch.from_numpy((aux_rem_rounds / 10.0).reshape(batch_size)).to(
-            device, non_blocking=True
-        )
-        f_ep_mirror_valid = torch.from_numpy((ep_valid & is_mirror_train).reshape(batch_size)).to(
-            device, non_blocking=True
-        )
-        f_aux_final_fame = torch.from_numpy(final_fame_rel.reshape(batch_size, MAX_PLAYERS)).to(
-            device, non_blocking=True
-        )
-        f_aux_margin = torch.from_numpy(aux_margin_rel.reshape(batch_size, MAX_PLAYERS)).to(
-            device, non_blocking=True
-        )
+        # Transfer computed targets/masks to device ONCE
+        f_step_round = _to_device(b_step_round.reshape(batch_size), device, use_pin)
+        f_actions = _to_device(b_actions.reshape(batch_size), device, use_pin)
+        f_old_logp = _to_device(b_log_probs.reshape(batch_size), device, use_pin)
+        f_adv = _to_device(adv_norm.reshape(batch_size), device, use_pin)
+        f_v_targets_rel = _to_device(v_targets_rel.reshape(batch_size, MAX_PLAYERS), device, use_pin)
+        f_v_weights = _to_device(v_weights.reshape(batch_size), device, use_pin)
+        f_is_mirror_train = _to_device(is_mirror_train.reshape(batch_size), device, use_pin)
+        f_is_hero_train = _to_device(is_hero_train.reshape(batch_size), device, use_pin)
+        f_aux_rem = _to_device((aux_rem_rounds / 10.0).reshape(batch_size), device, use_pin)
+        f_ep_mirror_valid = _to_device((ep_valid & is_mirror_train).reshape(batch_size), device, use_pin)
+        f_aux_final_fame = _to_device(final_fame_rel.reshape(batch_size, MAX_PLAYERS), device, use_pin)
+        f_aux_margin = _to_device(aux_margin_rel.reshape(batch_size, MAX_PLAYERS), device, use_pin)
 
-        # Compact ALL valid afterstates (100% of episodes for aux_flip_moments & aux_next_flip_pmf;
-        # V_after & F7 Horizon-Mixture masked strictly by a_is_mirror_train).
+        # Compact ALL valid afterstate targets (observations a_sc..a_as already on device)
         if num_after_all > 0:
             a_fp_sel = b_after_first_player.reshape(batch_size)[after_all_idx]
             a_np_sel = b_num_players.reshape(batch_size)[after_all_idx]
@@ -1526,46 +1581,22 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
                 mom_canon_np[v_k, k_s] = mom_abs_sel[v_k, abs_s]
                 pmf_canon_np[v_k, k_s] = pmf_abs_sel[v_k, abs_s]
 
-            a_sc = torch.from_numpy(
-                b_after_seat_cards.reshape(batch_size, MAX_PLAYERS, 4, CARD_BINS_V4)[after_all_idx]
-            ).to(device, non_blocking=True)
-            a_ss = torch.from_numpy(
-                b_after_seat_scalars.reshape(batch_size, MAX_PLAYERS, F_SEAT_SCALARS_V4)[after_all_idx]
-            ).to(device, non_blocking=True)
-            a_mc = torch.from_numpy(
-                b_after_mkt_cards.reshape(batch_size, MARKET_SLOTS_V4)[after_all_idx]
-            ).to(device, non_blocking=True)
-            a_mm = torch.from_numpy(
-                b_after_mkt_mask.reshape(batch_size, MARKET_SLOTS_V4)[after_all_idx]
-            ).to(device, non_blocking=True)
-            a_ms = torch.from_numpy(
-                b_after_mkt_scalars.reshape(batch_size, MARKET_SLOTS_V4, F_MKT_SCALARS_V4)[after_all_idx]
-            ).to(device, non_blocking=True)
-            a_uc = torch.from_numpy(
-                b_after_unseen_cards.reshape(batch_size, CARD_BINS_V4)[after_all_idx]
-            ).to(device, non_blocking=True)
-            a_gs = torch.from_numpy(
-                b_after_global_scalars.reshape(batch_size, F_GLOBAL_SCALARS_V4)[after_all_idx]
-            ).to(device, non_blocking=True)
-            a_as = torch.from_numpy(b_after_active_seats.reshape(batch_size)[after_all_idx]).to(
-                device, non_blocking=True
+            a_sm = _to_device(
+                b_after_seat_mask.reshape(batch_size, MAX_PLAYERS)[after_all_idx], device, use_pin
             )
-            a_sm = torch.from_numpy(
-                b_after_seat_mask.reshape(batch_size, MAX_PLAYERS)[after_all_idx]
-            ).to(device, non_blocking=True)
-            a_vt_canon = torch.from_numpy(a_vt_canon_np).to(device, non_blocking=True)
-            a_ff_canon = torch.from_numpy(a_ff_canon_np).to(device, non_blocking=True)
-            a_mom_canon = torch.from_numpy(mom_canon_np).to(device, non_blocking=True)
-            a_pmf_canon = torch.from_numpy(pmf_canon_np).to(device, non_blocking=True)
-            a_is_mirror_train = torch.from_numpy(
-                is_mirror_train.reshape(batch_size)[after_all_idx]
-            ).to(device, non_blocking=True)
-            a_ep_mirror_valid = torch.from_numpy(
-                (ep_valid & is_mirror_train).reshape(batch_size)[after_all_idx]
-            ).to(device, non_blocking=True)
-            a_rem_bucket = torch.from_numpy(
-                aux_rem_bucket.reshape(batch_size)[after_all_idx]
-            ).to(device, non_blocking=True)
+            a_vt_canon = _to_device(a_vt_canon_np, device, use_pin)
+            a_ff_canon = _to_device(a_ff_canon_np, device, use_pin)
+            a_mom_canon = _to_device(mom_canon_np, device, use_pin)
+            a_pmf_canon = _to_device(pmf_canon_np, device, use_pin)
+            a_is_mirror_train = _to_device(
+                is_mirror_train.reshape(batch_size)[after_all_idx], device, use_pin
+            )
+            a_ep_mirror_valid = _to_device(
+                (ep_valid & is_mirror_train).reshape(batch_size)[after_all_idx], device, use_pin
+            )
+            a_rem_bucket = _to_device(
+                aux_rem_bucket.reshape(batch_size)[after_all_idx], device, use_pin
+            )
             a_ones = torch.ones(num_after_all, dtype=torch.float32, device=device)
             a_true = torch.ones(num_after_all, dtype=torch.bool, device=device)
 
@@ -1617,24 +1648,25 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
                 mb_afame = f_aux_final_fame[mb_t]
                 mb_amarg = f_aux_margin[mb_t]
 
+                mb_ema_logits = f_ema_logits[mb_t]
+
                 with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-                    fwd = model.get_action_and_value(
-                        mb_obs, mb_am, action=mb_act, subphase=mb_sp, return_aux=True
-                    )
-                    with torch.no_grad():
-                        ema_pol_out = ema_policy_net(mb_obs, subphase=mb_sp)
+                    fwd = exec_model(mb_obs, subphase=mb_sp, return_aux=True)
+                    mb_dist = PolicyValueNetV4.masked_categorical(fwd["logits"], mb_am)
+                    mb_log_prob = mb_dist.log_prob(mb_act)
+                    mb_entropy = mb_dist.entropy()
 
                     pg_loss, ent_loss, approx_kl, clipfrac = compute_masked_ppo_policy_loss(
-                        fwd["log_prob"], mb_old_lp, mb_adv, fwd["entropy"], mb_hero, cfg.clip_coef
+                        mb_log_prob, mb_old_lp, mb_adv, mb_entropy, mb_hero, cfg.clip_coef
                     )
                     v_dec_loss = compute_v_vec_ce_loss(
                         fwd["v_dec_log_probs"], mb_vt, mb_sm, mb_vw, mb_mir
                     )
                     kl_ema_loss = compute_kl_to_ema_loss(
-                        fwd["logits"], ema_pol_out["logits"], mb_am, mb_hero
+                        fwd["logits"], mb_ema_logits, mb_am, mb_hero
                     )
                     ent_hinge_loss = compute_entropy_floor_hinge_loss(
-                        fwd["entropy"],
+                        mb_entropy,
                         mb_am,
                         mb_rnd,
                         mb_hero,
@@ -1694,7 +1726,7 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
                         if a_start < num_after_all:
                             a_sl = a_inds_t[a_start : a_start + after_mb_size]
                             n_sl = a_sl.numel()
-                            a_fwd = model.forward_afterstate(
+                            a_fwd = exec_model_after(
                                 a_sc[a_sl],
                                 a_ss[a_sl],
                                 a_mc[a_sl],
@@ -1873,7 +1905,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Stage 1 PPO trainer for FlipToons FTN4 (Multi-Mode S1/S2/Combined)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--num-envs", type=int, default=256)
-    p.add_argument("--num-steps", type=int, default=64)
+    p.add_argument("--num-steps", "--rollout-steps", dest="num_steps", type=int, default=64)
     p.add_argument("--total-steps", type=int, default=250_000_000)
     p.add_argument("--m-flips-indep", type=int, default=128)
     p.add_argument("--m-flips-coupled", type=int, default=64)
@@ -1886,7 +1918,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Wave 1 F4 + F7 arm switches
     p.add_argument("--feature-mode", type=str, default="full", choices=["structural", "full"])
-    p.add_argument("--use-horizon-mixture", action="store_true")
+    p.add_argument("--use-horizon-mixture", "--f7-horizon-mixture", dest="use_horizon_mixture", action="store_true")
     p.add_argument("--use-afterstate-gae", action=argparse.BooleanOptionalAction, default=True)
 
     # WSD LR schedule
@@ -1901,6 +1933,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--clip-coef", type=float, default=0.2)
     p.add_argument("--max-grad-norm", type=float, default=0.5)
     p.add_argument("--no-amp", action="store_true")
+    p.add_argument("--compile", action="store_true")
 
     # Anti-collapse & loss weights
     p.add_argument("--ent-coef", type=float, default=0.005)
@@ -1985,6 +2018,7 @@ def main() -> None:
         clip_coef=args.clip_coef,
         max_grad_norm=args.max_grad_norm,
         use_amp=not args.no_amp,
+        compile=args.compile,
         ent_coef=args.ent_coef,
         ent_floor_coef=args.ent_floor_coef,
         ent_floor_early=args.ent_floor_early,
