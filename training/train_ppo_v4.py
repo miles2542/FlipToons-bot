@@ -34,6 +34,7 @@ from .model_v4 import (
     NUM_ACTIONS_V4,
     PolicyValueNetV4,
     compute_hl_gauss_ce_loss,
+    infer_ftn4_dims_from_state_dict,
 )
 from .train_ppo import (
     PFSPActiveSlotManager,
@@ -73,7 +74,8 @@ class PPOv4Config:
     phase_b_switch_steps: int = 20_000_000
     player_mix: Tuple[float, float, float] = (0.45, 0.30, 0.25)  # (2P, 3P, 4P)
 
-    # Wave 1 F4 + F7 experimental arms
+    # Wave 1 F4 + F7 experimental arms & model scale
+    model_scale: str = "base"  # "base" (~880K) | "large" (~2.6M)
     feature_mode: str = "full"  # "structural" (Arm 1) | "full" (Arm 2)
     use_horizon_mixture: bool = False  # Arm 3 (F7 K=3 Horizon-Mixture PMF [0..62])
     use_afterstate_gae: bool = True  # Afterstate-Decomposed GAE
@@ -464,12 +466,14 @@ class SnapshotPoolV4:
         evict_oldest: bool = True,
         use_horizon_mixture: bool = False,
         static_card_props: Optional[torch.Tensor] = None,
+        model_scale: str = "base",
     ) -> None:
         self.max_size = int(max_size)
         self.power = float(power)
         self.device = device
         self.evict_oldest = bool(evict_oldest)
         self.use_horizon_mixture = bool(use_horizon_mixture)
+        self.model_scale = str(model_scale)
         self.static_card_props = static_card_props.detach().cpu() if static_card_props is not None else None
         self.entries: List[Dict[str, Any]] = []
         self._models: List[PolicyValueNetV4] = []
@@ -493,7 +497,13 @@ class SnapshotPoolV4:
             else ("v_after_pmf.weight" in state_dict)
         )
         props = state_dict.get("static_card_props", self.static_card_props)
-        snap = PolicyValueNetV4(use_horizon_mixture=use_hm, static_card_props=props).to(self.device)
+        dims = infer_ftn4_dims_from_state_dict(state_dict)
+        snap = PolicyValueNetV4(
+            use_horizon_mixture=use_hm,
+            static_card_props=props,
+            model_scale=self.model_scale,
+            **dims,
+        ).to(self.device)
         snap.load_state_dict(state_dict, strict=True)
         snap.eval()
         for p in snap.parameters():
@@ -661,6 +671,7 @@ class FourTierPoolV4:
         use_horizon_mixture: bool = False,
         static_card_props: Optional[torch.Tensor] = None,
         external_anchor_bin: Optional[str] = None,
+        model_scale: str = "base",
     ) -> None:
         prob_sum = mirror_prob + recent_prob + anchor_prob + external_prob
         if prob_sum <= 0.0:
@@ -679,6 +690,7 @@ class FourTierPoolV4:
             evict_oldest=True,
             use_horizon_mixture=use_horizon_mixture,
             static_card_props=static_card_props,
+            model_scale=model_scale,
         )
         self.anchor_pool = SnapshotPoolV4(
             max_size=anchor_max_size,
@@ -687,6 +699,7 @@ class FourTierPoolV4:
             evict_oldest=False,
             use_horizon_mixture=use_horizon_mixture,
             static_card_props=static_card_props,
+            model_scale=model_scale,
         )
 
         if self.pfsp_active_k <= 0:
@@ -860,6 +873,7 @@ def save_v4_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "arch": "v4",
+        "model_scale": str(model.model_scale),
         "use_horizon_mixture": bool(model.use_horizon_mixture),
         "model_state_dict": model.state_dict(),
         "ema_target_state_dict": ema_target_net.state_dict(),
@@ -969,10 +983,32 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
     milestones_dir = out_dir / "milestones"
     metrics_path = out_dir / "metrics.jsonl"
 
+    resume_path: Optional[Path] = None
+    if cfg.resume == "auto":
+        cand = out_dir / "latest.pt"
+        if cand.exists():
+            resume_path = cand
+    elif cfg.resume:
+        resume_path = Path(cfg.resume)
+
+    if resume_path is not None and resume_path.exists():
+        peek_ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+        if isinstance(peek_ckpt, dict):
+            saved_cfg = peek_ckpt.get("config")
+            saved_scale = peek_ckpt.get("model_scale") or (
+                saved_cfg.get("model_scale") if isinstance(saved_cfg, dict) else None
+            )
+            if saved_scale is not None:
+                cfg.model_scale = str(saved_scale)
+            if "use_horizon_mixture" in peek_ckpt:
+                cfg.use_horizon_mixture = bool(peek_ckpt["use_horizon_mixture"])
+        del peek_ckpt
+
     static_props = torch.from_numpy(np.array(fliptoons_py.get_static_card_props_v4(), dtype=np.float32))
     model = PolicyValueNetV4(
         use_horizon_mixture=cfg.use_horizon_mixture,
         static_card_props=static_props,
+        model_scale=cfg.model_scale,
     ).to(device)
     ema_target_net = copy.deepcopy(model).to(device).eval()
     ema_policy_net = copy.deepcopy(model).to(device).eval()
@@ -1000,20 +1036,13 @@ def train(cfg: PPOv4Config) -> Dict[str, Any]:
         use_horizon_mixture=cfg.use_horizon_mixture,
         static_card_props=static_props,
         external_anchor_bin=cfg.external_anchor_bin,
+        model_scale=cfg.model_scale,
     )
 
     start_update = 0
     global_step = 0
     total_episodes = 0
     phase_b_switched = False
-
-    resume_path: Optional[Path] = None
-    if cfg.resume == "auto":
-        cand = out_dir / "latest.pt"
-        if cand.exists():
-            resume_path = cand
-    elif cfg.resume:
-        resume_path = Path(cfg.resume)
 
     if resume_path is not None and resume_path.exists():
         start_update, global_step, total_episodes, phase_b_switched = load_v4_checkpoint(
@@ -1916,7 +1945,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--phase-b-switch-steps", type=int, default=20_000_000)
     p.add_argument("--player-mix", type=float, nargs=3, default=[0.45, 0.30, 0.25])
 
-    # Wave 1 F4 + F7 arm switches
+    # Wave 1 F4 + F7 arm switches & model scale
+    p.add_argument("--model-scale", type=str, default="base", choices=["base", "large"])
     p.add_argument("--feature-mode", type=str, default="full", choices=["structural", "full"])
     p.add_argument("--use-horizon-mixture", "--f7-horizon-mixture", dest="use_horizon_mixture", action="store_true")
     p.add_argument("--use-afterstate-gae", action=argparse.BooleanOptionalAction, default=True)
@@ -2004,6 +2034,7 @@ def main() -> None:
         phase_b_mode_mix=tuple(args.phase_b_mode_mix),
         phase_b_switch_steps=args.phase_b_switch_steps,
         player_mix=tuple(args.player_mix),
+        model_scale=args.model_scale,
         feature_mode=args.feature_mode,
         use_horizon_mixture=args.use_horizon_mixture,
         use_afterstate_gae=args.use_afterstate_gae,

@@ -28,6 +28,10 @@ from .model_v4 import (
     NUM_ACTIONS_V4,
     PolicyValueNetV4,
     RES_BLOCKS_V4,
+    expected_ftn4_param_count,
+    ftn4_config_for_scale,
+    infer_ftn4_dims_from_state_dict,
+    validate_ftn4_dims,
 )
 
 WEIGHT_MAGIC_V4 = b"FTN4"
@@ -49,21 +53,56 @@ def _tensor_to_f16_le_bytes(t: torch.Tensor) -> bytes:
     return arr.tobytes()
 
 
-def expected_ftn4_params(arch_variant: int) -> int:
-    if arch_variant == 0:
-        return EXPECTED_V4_PARAMS_VAR0
-    if arch_variant == 1:
-        return EXPECTED_V4_PARAMS_VAR1
-    raise ValueError(f"Unsupported FTN4 arch_variant: {arch_variant}")
+def expected_ftn4_params(
+    arch_variant: int,
+    *,
+    d_card: int = D_CARD_V4,
+    d_tok: int = D_TOK_V4,
+    attn_layers: int = ATTN_LAYERS_V4,
+    attn_heads: int = ATTN_HEADS_V4,
+    ffn_dim: int = FFN_DIM_V4,
+    d_trunk: int = D_TRUNK_V4,
+    res_blocks: int = RES_BLOCKS_V4,
+    d_v: int = D_V_V4,
+) -> int:
+    return expected_ftn4_param_count(
+        arch_variant,
+        d_card=d_card,
+        d_tok=d_tok,
+        attn_layers=attn_layers,
+        attn_heads=attn_heads,
+        ffn_dim=ffn_dim,
+        d_trunk=d_trunk,
+        res_blocks=res_blocks,
+        d_v=d_v,
+    )
 
 
 def export_ftn4_bytes(model: PolicyValueNetV4, compute_crc: bool = True) -> bytes:
     """
-    Serialize PolicyValueNetV4 (arch_variant 0 or 1) to exact 64-byte FTN4 header + f16 payload.
-    Fuses card_id_emb + prop_proj(static_card_props) into card_embed[60, 48] and strips all aux heads.
+    Serialize PolicyValueNetV4 (arch_variant 0 or 1, dynamic dims) to exact 64-byte FTN4 header + f16 payload.
+    Fuses card_id_emb + prop_proj(static_card_props) into card_embed[60, d_card] and strips all aux heads.
     """
     arch_variant = int(model.arch_variant)
-    expected_params = expected_ftn4_params(arch_variant)
+    d_card = int(model.d_card)
+    d_tok = int(model.d_tok)
+    attn_layers = int(model.attn_layers)
+    attn_heads = int(model.attn_heads)
+    ffn_dim = int(model.ffn_dim)
+    d_trunk = int(model.d_trunk)
+    res_blocks = int(model.num_res_blocks)
+    d_v = int(model.d_v)
+    expected_params = expected_ftn4_params(
+        arch_variant,
+        d_card=d_card,
+        d_tok=d_tok,
+        attn_layers=attn_layers,
+        attn_heads=attn_heads,
+        ffn_dim=ffn_dim,
+        d_trunk=d_trunk,
+        res_blocks=res_blocks,
+        d_v=d_v,
+    )
 
     with torch.no_grad():
         entries = model.inference_tensors()
@@ -77,6 +116,8 @@ def export_ftn4_bytes(model: PolicyValueNetV4, compute_crc: bool = True) -> byte
     if len(payload) != num_params * 2:
         raise ValueError(f"FTN4 payload byte length {len(payload)} != expected {num_params * 2}")
 
+    attn_layers_heads_packed = (attn_layers << 16) | attn_heads
+    res_blocks_dv_packed = (res_blocks << 16) | d_v
     payload_crc32 = (zlib.crc32(payload) & 0xFFFFFFFF) if compute_crc else 0
     header = struct.pack(
         FTN4_HEADER_FMT,
@@ -87,12 +128,12 @@ def export_ftn4_bytes(model: PolicyValueNetV4, compute_crc: bool = True) -> byte
         CARD_BINS_V4,
         MARKET_SLOTS_V4,
         NUM_ACTIONS_V4,
-        D_CARD_V4,
-        D_TOK_V4,
-        ATTN_LAYERS_HEADS_PACKED,
-        FFN_DIM_V4,
-        D_TRUNK_V4,
-        RES_BLOCKS_DV_PACKED,
+        d_card,
+        d_tok,
+        attn_layers_heads_packed,
+        ffn_dim,
+        d_trunk,
+        res_blocks_dv_packed,
         OBS_DIMS_PACKED,
         num_params,
         payload_crc32,
@@ -191,35 +232,44 @@ def load_ftn4_bytes(blob: bytes, verify_crc: bool = True) -> PolicyValueNetV4:
         raise ValueError(f"Unsupported FTN4 quant_dtype: {hdr['quant_dtype']}")
 
     arch_variant = int(hdr["arch_variant"])
-    expected_params = expected_ftn4_params(arch_variant)
-    expected_dims = (
-        CARD_BINS_V4,
-        MARKET_SLOTS_V4,
-        NUM_ACTIONS_V4,
-        D_CARD_V4,
-        D_TOK_V4,
-        ATTN_LAYERS_HEADS_PACKED,
-        FFN_DIM_V4,
-        D_TRUNK_V4,
-        RES_BLOCKS_DV_PACKED,
-        OBS_DIMS_PACKED,
-        expected_params,
+    fixed_expected = (CARD_BINS_V4, MARKET_SLOTS_V4, NUM_ACTIONS_V4, OBS_DIMS_PACKED)
+    fixed_actual = (hdr["card_bins"], hdr["market_slots"], hdr["num_actions"], hdr["obs_dims_packed"])
+    if fixed_actual != fixed_expected:
+        raise ValueError(f"Unexpected FTN4 fixed header dimensions: {fixed_actual} != {fixed_expected}")
+
+    d_card = int(hdr["d_card"])
+    d_tok = int(hdr["d_tok"])
+    attn_layers = int(hdr["attn_layers"])
+    attn_heads = int(hdr["attn_heads"])
+    ffn_dim = int(hdr["ffn_dim"])
+    d_trunk = int(hdr["d_trunk"])
+    res_blocks = int(hdr["res_blocks"])
+    d_v = int(hdr["d_v"])
+    validate_ftn4_dims(
+        d_card=d_card,
+        d_tok=d_tok,
+        attn_layers=attn_layers,
+        attn_heads=attn_heads,
+        ffn_dim=ffn_dim,
+        d_trunk=d_trunk,
+        res_blocks=res_blocks,
+        d_v=d_v,
     )
-    actual_dims = (
-        hdr["card_bins"],
-        hdr["market_slots"],
-        hdr["num_actions"],
-        hdr["d_card"],
-        hdr["d_tok"],
-        hdr["attn_layers_heads"],
-        hdr["ffn_dim"],
-        hdr["d_trunk"],
-        hdr["res_blocks_dv"],
-        hdr["obs_dims_packed"],
-        hdr["num_params"],
+    expected_params = expected_ftn4_params(
+        arch_variant,
+        d_card=d_card,
+        d_tok=d_tok,
+        attn_layers=attn_layers,
+        attn_heads=attn_heads,
+        ffn_dim=ffn_dim,
+        d_trunk=d_trunk,
+        res_blocks=res_blocks,
+        d_v=d_v,
     )
-    if actual_dims != expected_dims:
-        raise ValueError(f"Unexpected FTN4 header dimensions: {actual_dims} != {expected_dims}")
+    if int(hdr["num_params"]) != expected_params:
+        raise ValueError(
+            f"Unexpected FTN4 num_params: header={hdr['num_params']} != expected={expected_params}"
+        )
 
     payload_bytes = blob[FTN4_HEADER_BYTES:]
     if verify_crc and hdr["payload_crc32"] != 0:
@@ -233,7 +283,18 @@ def load_ftn4_bytes(blob: bytes, verify_crc: bool = True) -> PolicyValueNetV4:
     if payload.size != expected_params:
         raise ValueError(f"FTN4 payload param count {payload.size} != header {expected_params}")
 
-    model = PolicyValueNetV4(use_horizon_mixture=(arch_variant == 1), static_card_props=None)
+    model = PolicyValueNetV4(
+        use_horizon_mixture=(arch_variant == 1),
+        static_card_props=None,
+        d_card=d_card,
+        d_tok=d_tok,
+        attn_layers=attn_layers,
+        attn_heads=attn_heads,
+        ffn_dim=ffn_dim,
+        d_trunk=d_trunk,
+        res_blocks=res_blocks,
+        d_v=d_v,
+    )
     offset = 0
     with torch.no_grad():
         for _, tensor in model.inference_tensors():
@@ -265,6 +326,13 @@ def main() -> None:
         action="store_true",
         help="Force arch_variant=1 (auto-detected from state_dict if omitted)",
     )
+    parser.add_argument(
+        "--model-scale",
+        type=str,
+        default=None,
+        choices=["base", "large"],
+        help="Optional scale preset (auto-detected from checkpoint config / state_dict if omitted)",
+    )
     args = parser.parse_args()
 
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
@@ -272,7 +340,26 @@ def main() -> None:
 
     use_horizon = args.horizon_mixture or ("v_after_pmf.weight" in state_dict)
     static_props = state_dict.get("static_card_props", None)
-    model = PolicyValueNetV4(use_horizon_mixture=use_horizon, static_card_props=static_props)
+    ckpt_scale = args.model_scale
+    if ckpt_scale is None and isinstance(ckpt, dict):
+        ckpt_scale = ckpt.get("model_scale") or (
+            ckpt.get("config", {}).get("model_scale") if isinstance(ckpt.get("config"), dict) else None
+        )
+    if ckpt_scale is not None:
+        dims = ftn4_config_for_scale(str(ckpt_scale))
+        model = PolicyValueNetV4(
+            use_horizon_mixture=use_horizon,
+            static_card_props=static_props,
+            model_scale=str(ckpt_scale),
+            **dims,
+        )
+    else:
+        dims = infer_ftn4_dims_from_state_dict(state_dict)
+        model = PolicyValueNetV4(
+            use_horizon_mixture=use_horizon,
+            static_card_props=static_props,
+            **dims,
+        )
     model.load_state_dict(state_dict, strict=True)
     model.eval()
 

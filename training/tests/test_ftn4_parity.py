@@ -650,3 +650,90 @@ def test_ftn4_fast_paths_and_split_aux_heads(arch_variant: int):
     assert torch.equal(dec_default["aux_rem_rounds"], full["aux_rem_rounds"])
     assert torch.allclose(aft_default["aux_flip_moments"], full["aux_flip_moments"], atol=1e-6)
     assert torch.allclose(aft_default["aux_next_flip_pmf"], full["aux_next_flip_pmf"], atol=1e-6)
+
+
+@pytest.mark.parametrize("arch_variant", [0, 1])
+def test_pytorch_vs_rust_ftn4_large_parity(arch_variant: int):
+    """Verify PyTorch f16-roundtrip vs Rust FTN4-Large parity (< 5e-4, 100% argmax match)."""
+    try:
+        import fliptoons_py
+    except ImportError:
+        pytest.skip("fliptoons_py is not installed")
+
+    if not hasattr(fliptoons_py, "eval_ftn4_bin_parity"):
+        pytest.skip("fliptoons_py.eval_ftn4_bin_parity not yet exposed")
+
+    torch.manual_seed(155 + arch_variant)
+    static_props = torch.randn(CARD_BINS_V4, STATIC_CARD_PROPS_DIM_V4)
+    model = PolicyValueNetV4(
+        use_horizon_mixture=(arch_variant == 1),
+        static_card_props=static_props,
+        model_scale="large",
+    ).eval()
+    _perturb_model_weights(model, seed=700 + arch_variant)
+
+    expected_params = model.expected_inference_param_count()
+    assert model.inference_param_count() == expected_params
+    assert 2_400_000 <= expected_params <= 3_200_000
+
+    blob = export_ftn4_bytes(model, compute_crc=True)
+    assert len(blob) == FTN4_HEADER_BYTES + expected_params * 2
+
+    hdr = parse_ftn4_header(blob)
+    assert hdr["d_card"] == 64
+    assert hdr["d_tok"] == 96
+    assert hdr["attn_layers"] == 3
+    assert hdr["attn_heads"] == 6
+    assert hdr["ffn_dim"] == 256
+    assert hdr["d_trunk"] == 384
+    assert hdr["res_blocks"] == 6
+    assert hdr["d_v"] == 96
+    assert hdr["num_params"] == expected_params
+
+    model_f16 = roundtrip_ftn4_model(model)
+    assert model_f16.d_card == 64 and model_f16.d_tok == 96 and model_f16.d_trunk == 384
+
+    obs, subphase = _make_synthetic_v4_batch(20, seed=156 + arch_variant)
+    rust_res = fliptoons_py.eval_ftn4_bin_parity(
+        blob,
+        obs["seat_cards"].numpy(),
+        obs["seat_scalars"].numpy(),
+        obs["mkt_cards"].numpy(),
+        obs["mkt_mask"].numpy(),
+        obs["mkt_scalars"].numpy(),
+        obs["unseen_cards"].numpy(),
+        obs["global_scalars"].numpy(),
+        obs["obs_dismiss"].numpy(),
+        obs["active_seats"].numpy(),
+        subphase.numpy().astype(np.int32),
+    )
+
+    if isinstance(rust_res, dict):
+        rust_logits = np.asarray(rust_res["logits"], dtype=np.float32)
+        rust_v_dec = np.asarray(rust_res["v_dec"], dtype=np.float32)
+        rust_v_after = np.asarray(rust_res["v_after"], dtype=np.float32)
+    else:
+        rust_logits, rust_v_dec, rust_v_after = (np.asarray(x, dtype=np.float32) for x in rust_res[:3])
+
+    with torch.no_grad():
+        pt = model_f16.forward_decision(**obs, subphase=subphase, compute_v_after=True)
+
+    pt_logits = pt["logits"].numpy()
+    pt_v_dec = pt["v_dec"].numpy()
+    pt_v_after = pt["v_after"].numpy()
+
+    active_mask = pt_logits > -1e8
+    assert np.array_equal(active_mask, rust_logits > -1e8), "FTN4-Large subphase gate mask mismatch vs Rust"
+
+    max_logit_err = float(np.abs(pt_logits[active_mask] - rust_logits[active_mask]).max())
+    max_vdec_err = float(np.abs(pt_v_dec - rust_v_dec).max())
+    max_vafter_err = float(np.abs(pt_v_after - rust_v_after).max())
+
+    pt_masked = np.where(active_mask, pt_logits, -1e9)
+    rs_masked = np.where(active_mask, rust_logits, -1e9)
+    argmax_agree = float((pt_masked.argmax(axis=1) == rs_masked.argmax(axis=1)).mean())
+
+    assert max_logit_err < 5e-4, f"FTN4-Large var={arch_variant} max logit err {max_logit_err:.3e} >= 5e-4"
+    assert max_vdec_err < 5e-4, f"FTN4-Large var={arch_variant} max V_dec err {max_vdec_err:.3e} >= 5e-4"
+    assert max_vafter_err < 5e-4, f"FTN4-Large var={arch_variant} max V_after err {max_vafter_err:.3e} >= 5e-4"
+    assert argmax_agree == 1.0, f"FTN4-Large var={arch_variant} argmax agreement {argmax_agree:.4f} < 1.0"

@@ -52,9 +52,191 @@ const LN_EPS: f32 = 1e-5;
 const PMF_LOG_EPS: f32 = 1e-5;
 const INACTIVE_LOGIT: f32 = -1.0e9;
 
-const INV_SQRT_D_CARD: f32 = 0.144_337_57; // 1.0 / sqrt(48.0)
-const INV_SQRT_D_TOK: f32 = 0.125; // 1.0 / sqrt(64.0)
-const INV_SQRT_D_HEAD: f32 = 0.25; // 1.0 / sqrt(16.0)
+/// Runtime architecture dimensions for `PolicyValueNetV4` (encoded in the 64-byte `FTN4` header).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ftn4Config {
+    pub d_card: usize,
+    pub d_tok: usize,
+    pub attn_layers: usize,
+    pub attn_heads: usize,
+    pub ffn_dim: usize,
+    pub d_trunk: usize,
+    pub res_blocks: usize,
+    pub d_v: usize,
+}
+
+impl Default for Ftn4Config {
+    fn default() -> Self {
+        Self::base()
+    }
+}
+
+impl Ftn4Config {
+    /// Original 880K-param `FTN4` base architecture.
+    pub const fn base() -> Self {
+        Self {
+            d_card: D_CARD,
+            d_tok: D_TOK,
+            attn_layers: ATTN_LAYERS,
+            attn_heads: ATTN_HEADS,
+            ffn_dim: FFN_DIM,
+            d_trunk: D_TRUNK,
+            res_blocks: RES_BLOCKS,
+            d_v: D_V,
+        }
+    }
+
+    /// Scaled ~2.6M-param `FTN4-Large` architecture (all dims multiples of 4 for `f32x4` SIMD128).
+    pub const fn large() -> Self {
+        Self {
+            d_card: 64,
+            d_tok: 96,
+            attn_layers: 3,
+            attn_heads: 6,
+            ffn_dim: 256,
+            d_trunk: 384,
+            res_blocks: 6,
+            d_v: 96,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.d_card == 0 || self.d_card % 4 != 0 {
+            return Err(format!("FTN4 d_card must be a positive multiple of 4 (got {})", self.d_card));
+        }
+        if self.d_tok == 0 || self.d_tok % 4 != 0 {
+            return Err(format!("FTN4 d_tok must be a positive multiple of 4 (got {})", self.d_tok));
+        }
+        if self.attn_layers == 0 || self.attn_layers > u16::MAX as usize {
+            return Err(format!("FTN4 attn_layers out of range (got {})", self.attn_layers));
+        }
+        if self.attn_heads == 0 || self.attn_heads > u16::MAX as usize {
+            return Err(format!("FTN4 attn_heads out of range (got {})", self.attn_heads));
+        }
+        if self.d_tok % self.attn_heads != 0 {
+            return Err(format!(
+                "FTN4 d_tok ({}) must be divisible by attn_heads ({})",
+                self.d_tok, self.attn_heads
+            ));
+        }
+        if self.ffn_dim == 0 || self.ffn_dim % 4 != 0 {
+            return Err(format!("FTN4 ffn_dim must be a positive multiple of 4 (got {})", self.ffn_dim));
+        }
+        if self.d_trunk == 0 || self.d_trunk % 4 != 0 {
+            return Err(format!("FTN4 d_trunk must be a positive multiple of 4 (got {})", self.d_trunk));
+        }
+        if self.res_blocks > u16::MAX as usize {
+            return Err(format!("FTN4 res_blocks out of range (got {})", self.res_blocks));
+        }
+        if self.d_v == 0 || self.d_v % 4 != 0 || self.d_v > u16::MAX as usize {
+            return Err(format!("FTN4 d_v must be a positive multiple of 4 <= 65535 (got {})", self.d_v));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub const fn d_head(&self) -> usize {
+        self.d_tok / self.attn_heads
+    }
+
+    #[inline]
+    pub const fn seat_in_dim(&self) -> usize {
+        5 * self.d_card + F_SEAT_SCALARS_V4
+    }
+
+    #[inline]
+    pub const fn mkt_in_dim(&self) -> usize {
+        self.d_card + F_MKT_SCALARS_V4
+    }
+
+    #[inline]
+    pub const fn trunk_in_dim(&self) -> usize {
+        5 * self.d_tok + self.d_card + F_GLOBAL_SCALARS_V4
+    }
+
+    #[inline]
+    pub fn inv_sqrt_d_card(&self) -> f32 {
+        1.0 / (self.d_card as f32).sqrt()
+    }
+
+    #[inline]
+    pub fn inv_sqrt_d_tok(&self) -> f32 {
+        1.0 / (self.d_tok as f32).sqrt()
+    }
+
+    #[inline]
+    pub fn inv_sqrt_d_head(&self) -> f32 {
+        1.0 / (self.d_head() as f32).sqrt()
+    }
+}
+
+/// Exact inference parameter count for an `FTN4` configuration and `arch_variant` (`0` or `1`).
+pub fn expected_param_count(cfg: &Ftn4Config, arch_variant: u32) -> Result<usize, String> {
+    if arch_variant != FTN4_ARCH_STANDARD && arch_variant != FTN4_ARCH_PMF_MIXTURE {
+        return Err(format!("unsupported FTN4 arch_variant {arch_variant} (expected 0 or 1)"));
+    }
+    cfg.validate()?;
+
+    let d_card = cfg.d_card;
+    let d_tok = cfg.d_tok;
+    let ffn_dim = cfg.ffn_dim;
+    let d_trunk = cfg.d_trunk;
+    let d_v = cfg.d_v;
+    let seat_in = cfg.seat_in_dim();
+    let mkt_in = cfg.mkt_in_dim();
+    let trunk_in = cfg.trunk_in_dim();
+
+    let p_card = CARD_BINS_V4 * d_card + 4 * d_card + d_card;
+    let p_seat = (seat_in * d_tok + d_tok)
+        + 2 * d_tok
+        + (d_tok * d_tok + d_tok)
+        + 2 * d_tok
+        + MAX_PLAYERS * d_tok;
+    let p_mkt = (mkt_in * d_tok + d_tok)
+        + 2 * d_tok
+        + (d_tok * d_tok + d_tok)
+        + 2 * d_tok
+        + MARKET_SLOTS_V4 * d_tok;
+    let p_attn_layer = 2 * d_tok
+        + (d_tok * (3 * d_tok) + 3 * d_tok)
+        + (d_tok * d_tok + d_tok)
+        + 2 * d_tok
+        + (d_tok * ffn_dim + ffn_dim)
+        + (ffn_dim * d_tok + d_tok);
+    let p_attn = cfg.attn_layers * p_attn_layer;
+    let p_res_blk = 2 * d_trunk + (d_trunk * d_trunk + d_trunk) * 2;
+    let p_trunk = (trunk_in * d_trunk + d_trunk)
+        + (MODE_DIM * FILM_HID + FILM_HID)
+        + (FILM_HID * (2 * d_trunk) + 2 * d_trunk)
+        + cfg.res_blocks * p_res_blk
+        + 2 * d_trunk;
+    let p_v_dec = (d_tok * d_v) + (d_trunk * d_v + d_v) + (d_v + 1);
+    let p_v_after = if arch_variant == FTN4_ARCH_STANDARD {
+        (d_tok * d_v) + (d_trunk * d_v + d_v) + (d_v + 1)
+    } else {
+        (d_tok * d_v)
+            + (d_trunk * d_v + d_v)
+            + (d_v * V_AFTER_PMF_OUT + V_AFTER_PMF_OUT)
+            + (d_v + 1)
+            + (d_trunk * V_AFTER_PMF_MODES + V_AFTER_PMF_MODES)
+    };
+    let p_pol = (d_trunk * d_tok + d_tok)
+        + MARKET_SLOTS_V4
+        + (d_trunk * d_tok + d_tok)
+        + MARKET_SLOTS_V4
+        + (d_trunk * d_card + d_card)
+        + CARD_BINS_V4
+        + (d_trunk * F_DISMISS_V4 + F_DISMISS_V4)
+        + (d_trunk * d_card + d_card)
+        + CARD_BINS_V4
+        + (d_trunk * d_tok + d_tok)
+        + (d_trunk + 1)
+        + (d_trunk * d_tok + d_tok)
+        + (d_trunk * 2 + 2)
+        + (d_trunk + 1);
+
+    Ok(p_card + p_seat + p_mkt + p_attn + p_trunk + p_v_dec + p_v_after + p_pol)
+}
 
 // Action space offsets (NUM_ACTIONS_V4 = 147, wire contract §1).
 const ACT_MKT_START: usize = 0;
@@ -719,6 +901,7 @@ impl VAfterHeadV4 {
 /// Zero per-batch heap allocations in hot search loops once allocated.
 #[derive(Clone, Debug)]
 pub struct NnScratchV4 {
+    cfg: Ftn4Config,
     max_b: usize,
     seat_meta: Vec<(usize, usize)>,
     mkt_meta: Vec<(usize, usize)>,
@@ -749,6 +932,12 @@ pub struct NnScratchV4 {
     pmf_z_buf: Vec<f32>,
     pmf_logits_all: Vec<f32>,
     res_all: Vec<f32>,
+    // Per-sample reusable work buffers (eliminates stack VLAs / heap allocs for dynamic dims)
+    pool_mean: Vec<f32>,
+    pool_max: Vec<f32>,
+    film_gb: Vec<f32>,
+    q_tok: Vec<f32>,
+    q_card: Vec<f32>,
 }
 
 impl Default for NnScratchV4 {
@@ -759,42 +948,61 @@ impl Default for NnScratchV4 {
 
 impl NnScratchV4 {
     pub fn new(max_b: usize) -> Self {
+        Self::new_with_config(Ftn4Config::base(), max_b)
+    }
+
+    pub fn new_for_net(net: &PolicyValueNetV4, max_b: usize) -> Self {
+        Self::new_with_config(net.cfg, max_b)
+    }
+
+    pub fn new_with_config(cfg: Ftn4Config, max_b: usize) -> Self {
         let cap_b = max_b.max(1);
         let max_seats = cap_b * MAX_PLAYERS;
         let max_mkt = cap_b * MARKET_SLOTS_V4;
         let max_toks = max_seats + max_mkt;
         Self {
+            cfg,
             max_b: cap_b,
             seat_meta: Vec::with_capacity(max_seats),
             mkt_meta: Vec::with_capacity(max_mkt),
             sample_seat_starts: vec![0; cap_b + 1],
             sample_mkt_starts: vec![0; cap_b + 1],
             sample_tok_starts: vec![0; cap_b + 1],
-            seat_in: vec![0.0; max_seats * SEAT_IN_DIM],
-            seat_h1: vec![0.0; max_seats * D_TOK],
-            seat_h2: vec![0.0; max_seats * D_TOK],
-            mkt_in: vec![0.0; max_mkt * MKT_IN_DIM],
-            mkt_h1: vec![0.0; max_mkt * D_TOK],
-            mkt_h2: vec![0.0; max_mkt * D_TOK],
-            tok_buf: vec![0.0; max_toks * D_TOK],
-            u_buf: vec![0.0; max_toks * D_TOK],
-            qkv_buf: vec![0.0; max_toks * D_TOK * 3],
-            ctx_buf: vec![0.0; max_toks * D_TOK],
-            o_buf: vec![0.0; max_toks * D_TOK],
-            ffn_mid: vec![0.0; max_toks * FFN_DIM],
-            seat_tok_pack: vec![0.0; max_seats * D_TOK],
-            trunk_in: vec![0.0; cap_b * TRUNK_IN_DIM],
-            h_trunk: vec![0.0; cap_b * D_TRUNK],
-            tmp_norm: vec![0.0; cap_b * D_TRUNK],
-            tmp_mid: vec![0.0; cap_b * D_TRUNK],
-            tmp_out: vec![0.0; cap_b * D_TRUNK],
-            vc_all: vec![0.0; cap_b * D_V],
-            vs_all: vec![0.0; max_seats * D_V],
+            seat_in: vec![0.0; max_seats * cfg.seat_in_dim()],
+            seat_h1: vec![0.0; max_seats * cfg.d_tok],
+            seat_h2: vec![0.0; max_seats * cfg.d_tok],
+            mkt_in: vec![0.0; max_mkt * cfg.mkt_in_dim()],
+            mkt_h1: vec![0.0; max_mkt * cfg.d_tok],
+            mkt_h2: vec![0.0; max_mkt * cfg.d_tok],
+            tok_buf: vec![0.0; max_toks * cfg.d_tok],
+            u_buf: vec![0.0; max_toks * cfg.d_tok],
+            qkv_buf: vec![0.0; max_toks * cfg.d_tok * 3],
+            ctx_buf: vec![0.0; max_toks * cfg.d_tok],
+            o_buf: vec![0.0; max_toks * cfg.d_tok],
+            ffn_mid: vec![0.0; max_toks * cfg.ffn_dim],
+            seat_tok_pack: vec![0.0; max_seats * cfg.d_tok],
+            trunk_in: vec![0.0; cap_b * cfg.trunk_in_dim()],
+            h_trunk: vec![0.0; cap_b * cfg.d_trunk],
+            tmp_norm: vec![0.0; cap_b * cfg.d_trunk],
+            tmp_mid: vec![0.0; cap_b * cfg.d_trunk],
+            tmp_out: vec![0.0; cap_b * cfg.d_trunk],
+            vc_all: vec![0.0; cap_b * cfg.d_v],
+            vs_all: vec![0.0; max_seats * cfg.d_v],
             pi_all: vec![0.0; cap_b * V_AFTER_PMF_MODES],
-            pmf_z_buf: vec![0.0; max_seats * D_V],
+            pmf_z_buf: vec![0.0; max_seats * cfg.d_v],
             pmf_logits_all: vec![0.0; max_seats * V_AFTER_PMF_OUT],
             res_all: vec![0.0; max_seats],
+            pool_mean: vec![0.0; cfg.d_tok],
+            pool_max: vec![0.0; cfg.d_tok],
+            film_gb: vec![0.0; cfg.d_trunk * 2],
+            q_tok: vec![0.0; cfg.d_tok],
+            q_card: vec![0.0; cfg.d_card],
         }
+    }
+
+    #[inline]
+    pub fn config(&self) -> Ftn4Config {
+        self.cfg
     }
 
     #[inline]
@@ -803,9 +1011,10 @@ impl NnScratchV4 {
     }
 
     #[inline]
-    fn ensure_capacity(&mut self, batch_size: usize) {
-        if batch_size > self.max_b {
-            *self = Self::new(batch_size);
+    fn ensure_capacity(&mut self, cfg: &Ftn4Config, batch_size: usize) {
+        if batch_size > self.max_b || self.cfg != *cfg {
+            let new_max_b = batch_size.max(self.max_b);
+            *self = Self::new_with_config(*cfg, new_max_b);
         }
     }
 }
@@ -881,176 +1090,196 @@ fn write_f16_ln(buf: &mut Vec<u8>, ln: &LayerNormV4) {
 // PolicyValueNetV4 (FTN4 — arch_variant 0 & 1)
 // ============================================================================
 
-/// Pure-Rust FTN4 Policy-Value Neural Network (`arch_variant = 0` standard dual equivariant
-/// `879,856` params; `arch_variant = 1` F7 `K=3` Horizon-Mixture PMF `886,867` params).
+/// Pure-Rust FTN4 Policy-Value Neural Network (`arch_variant = 0` standard dual equivariant;
+/// `arch_variant = 1` F7 `K=3` Horizon-Mixture PMF). All architecture dimensions are dynamic via `Ftn4Config`.
 #[derive(Clone, Debug)]
 pub struct PolicyValueNetV4 {
-    // 1. CardEmbed + PMA-1
-    card_embed: [[f32; D_CARD]; CARD_BINS_V4],
-    count_emb: [[f32; D_CARD]; 4],
-    pma_q: [f32; D_CARD],
+    cfg: Ftn4Config,
+
+    // 1. CardEmbed + PMA-1 (flat row-major buffers sized by cfg.d_card)
+    card_embed: Vec<f32>, // [CARD_BINS_V4, d_card]
+    count_emb: Vec<f32>,  // [4, d_card]
+    pma_q: Vec<f32>,      // [d_card]
 
     // 2. SeatEncoder
     seat_fc1: LinearV4,
     seat_ln1: LayerNormV4,
     seat_fc2: LinearV4,
     seat_ln2: LayerNormV4,
-    seat_order_emb: [[f32; D_TOK]; MAX_PLAYERS],
+    seat_order_emb: Vec<f32>, // [MAX_PLAYERS, d_tok]
 
     // 3. MarketEncoder
     mkt_fc1: LinearV4,
     mkt_ln1: LayerNormV4,
     mkt_fc2: LinearV4,
     mkt_ln2: LayerNormV4,
-    mkt_slot_emb: [[f32; D_TOK]; MARKET_SLOTS_V4],
+    mkt_slot_emb: Vec<f32>, // [MARKET_SLOTS_V4, d_tok]
 
-    // 4. Joint Masked Attention (2x Pre-LN 4-head + FFN)
-    attn_layers: [AttnFfnLayerV4; ATTN_LAYERS],
+    // 4. Joint Masked Attention (attn_layers x Pre-LN multi-head + FFN)
+    attn_layers: Vec<AttnFfnLayerV4>,
 
-    // 5. Trunk + Single FiLM + 4x ResBlocks + Trunk LN
+    // 5. Trunk + Single FiLM + res_blocks x ResBlocks + Trunk LN
     trunk_in_fc: LinearV4,
-    film_fc1: LinearV4, // [16, 8] + b[16]
-    film_fc2: LinearV4, // [512, 16] + b[512]
-    res_blocks: [ResBlockV4; RES_BLOCKS],
+    film_fc1: LinearV4, // [FILM_HID, MODE_DIM] + b[FILM_HID]
+    film_fc2: LinearV4, // [2*d_trunk, FILM_HID] + b[2*d_trunk]
+    res_blocks: Vec<ResBlockV4>,
     trunk_ln: LayerNormV4,
 
     // 6. Value Heads
-    v_dec_ws: LinearV4,  // [64, 64] no bias
-    v_dec_wc: LinearV4,  // [64, 256] + b[64]
-    v_dec_out: LinearV4, // [1, 64] + b[1]
+    v_dec_ws: LinearV4,  // [d_v, d_tok] no bias
+    v_dec_wc: LinearV4,  // [d_v, d_trunk] + b[d_v]
+    v_dec_out: LinearV4, // [1, d_v] + b[1]
     v_after_head: VAfterHeadV4,
 
     // 7. Policy Heads
-    q_mkt: LinearV4,       // [64, 256] + b[64]
+    q_mkt: LinearV4,       // [d_tok, d_trunk] + b[d_tok]
     b_mkt: [f32; MARKET_SLOTS_V4],
-    q_crow: LinearV4,      // [64, 256] + b[64]
+    q_crow: LinearV4,      // [d_tok, d_trunk] + b[d_tok]
     b_crow: [f32; MARKET_SLOTS_V4],
-    q_grid: LinearV4,      // [48, 256] + b[48]
+    q_grid: LinearV4,      // [d_card, d_trunk] + b[d_card]
     b_grid: [f32; CARD_BINS_V4],
-    w_dis: LinearV4,       // [4, 256] + b[4]
-    q_racc_card: LinearV4, // [48, 256] + b[48]
+    w_dis: LinearV4,       // [F_DISMISS_V4, d_trunk] + b[F_DISMISS_V4]
+    q_racc_card: LinearV4, // [d_card, d_trunk] + b[d_card]
     b_racc_card: [f32; CARD_BINS_V4],
-    q_pig: LinearV4,         // [64, 256] + b[64]
-    head_pig_toon: LinearV4, // [1, 256] + b[1]
-    q_racc_pile: LinearV4,   // [64, 256] + b[64]
-    head_horse: LinearV4,    // [2, 256] + b[2]
-    head_pass: LinearV4,     // [1, 256] + b[1]
+    q_pig: LinearV4,         // [d_tok, d_trunk] + b[d_tok]
+    head_pig_toon: LinearV4, // [1, d_trunk] + b[1]
+    q_racc_pile: LinearV4,   // [d_tok, d_trunk] + b[d_tok]
+    head_horse: LinearV4,    // [2, d_trunk] + b[2]
+    head_pass: LinearV4,     // [1, d_trunk] + b[1]
 }
 
 impl PolicyValueNetV4 {
-    /// Deterministic Xavier initialization for testing and cold-start checks.
+    /// Deterministic Xavier initialization for `Ftn4Config::base()`.
     pub fn new_deterministic(seed: u64, arch_variant: u32) -> Result<Self, String> {
+        Self::new_deterministic_with_config(seed, arch_variant, Ftn4Config::base())
+    }
+
+    /// Deterministic Xavier initialization for an arbitrary validated `Ftn4Config`.
+    pub fn new_deterministic_with_config(
+        seed: u64,
+        arch_variant: u32,
+        cfg: Ftn4Config,
+    ) -> Result<Self, String> {
         if arch_variant != FTN4_ARCH_STANDARD && arch_variant != FTN4_ARCH_PMF_MIXTURE {
             return Err(format!("unsupported FTN4 arch_variant {arch_variant}"));
         }
+        cfg.validate()?;
+
+        let d_card = cfg.d_card;
+        let d_tok = cfg.d_tok;
+        let ffn_dim = cfg.ffn_dim;
+        let d_trunk = cfg.d_trunk;
+        let d_v = cfg.d_v;
+        let seat_in_dim = cfg.seat_in_dim();
+        let mkt_in_dim = cfg.mkt_in_dim();
+        let trunk_in_dim = cfg.trunk_in_dim();
+
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
 
-        let mut card_embed = [[0.0f32; D_CARD]; CARD_BINS_V4];
-        for row in &mut card_embed {
-            for v in row.iter_mut() {
-                *v = next_uniform_sym(&mut rng) * 0.1;
-            }
+        let mut card_embed = vec![0.0f32; CARD_BINS_V4 * d_card];
+        for v in &mut card_embed {
+            *v = next_uniform_sym(&mut rng) * 0.1;
         }
-        let mut count_emb = [[0.0f32; D_CARD]; 4];
-        for row in &mut count_emb {
-            for v in row.iter_mut() {
-                *v = next_uniform_sym(&mut rng) * 0.05;
-            }
+        let mut count_emb = vec![0.0f32; 4 * d_card];
+        for v in &mut count_emb {
+            *v = next_uniform_sym(&mut rng) * 0.05;
         }
-        let mut pma_q = [0.0f32; D_CARD];
+        let mut pma_q = vec![0.0f32; d_card];
         for v in &mut pma_q {
             *v = next_uniform_sym(&mut rng) * 0.1;
         }
 
-        let mut seat_order_emb = [[0.0f32; D_TOK]; MAX_PLAYERS];
-        for row in &mut seat_order_emb {
-            for v in row.iter_mut() {
-                *v = next_uniform_sym(&mut rng) * 0.05;
-            }
+        let mut seat_order_emb = vec![0.0f32; MAX_PLAYERS * d_tok];
+        for v in &mut seat_order_emb {
+            *v = next_uniform_sym(&mut rng) * 0.05;
         }
-        let mut mkt_slot_emb = [[0.0f32; D_TOK]; MARKET_SLOTS_V4];
-        for row in &mut mkt_slot_emb {
-            for v in row.iter_mut() {
-                *v = next_uniform_sym(&mut rng) * 0.05;
-            }
+        let mut mkt_slot_emb = vec![0.0f32; MARKET_SLOTS_V4 * d_tok];
+        for v in &mut mkt_slot_emb {
+            *v = next_uniform_sym(&mut rng) * 0.05;
         }
 
-        let make_attn = |rng: &mut Xoshiro256PlusPlus| AttnFfnLayerV4 {
-            attn_ln: LayerNormV4::ones_zeros(D_TOK),
-            attn_qkv: LinearV4::init_xavier(rng, D_TOK, D_TOK * 3, true),
-            attn_o: LinearV4::init_xavier(rng, D_TOK, D_TOK, true),
-            ffn_ln: LayerNormV4::ones_zeros(D_TOK),
-            ffn_fc1: LinearV4::init_xavier(rng, D_TOK, FFN_DIM, true),
-            ffn_fc2: LinearV4::init_xavier(rng, FFN_DIM, D_TOK, true),
-        };
-        let make_res = |rng: &mut Xoshiro256PlusPlus| ResBlockV4 {
-            ln: LayerNormV4::ones_zeros(D_TRUNK),
-            fc1: LinearV4::init_xavier(rng, D_TRUNK, D_TRUNK, true),
-            fc2: LinearV4::init_xavier(rng, D_TRUNK, D_TRUNK, true),
-        };
+        let mut attn_layers = Vec::with_capacity(cfg.attn_layers);
+        for _ in 0..cfg.attn_layers {
+            attn_layers.push(AttnFfnLayerV4 {
+                attn_ln: LayerNormV4::ones_zeros(d_tok),
+                attn_qkv: LinearV4::init_xavier(&mut rng, d_tok, d_tok * 3, true),
+                attn_o: LinearV4::init_xavier(&mut rng, d_tok, d_tok, true),
+                ffn_ln: LayerNormV4::ones_zeros(d_tok),
+                ffn_fc1: LinearV4::init_xavier(&mut rng, d_tok, ffn_dim, true),
+                ffn_fc2: LinearV4::init_xavier(&mut rng, ffn_dim, d_tok, true),
+            });
+        }
 
-        let attn0 = make_attn(&mut rng);
-        let attn1 = make_attn(&mut rng);
-        let res0 = make_res(&mut rng);
-        let res1 = make_res(&mut rng);
-        let res2 = make_res(&mut rng);
-        let res3 = make_res(&mut rng);
+        let mut res_blocks = Vec::with_capacity(cfg.res_blocks);
+        for _ in 0..cfg.res_blocks {
+            res_blocks.push(ResBlockV4 {
+                ln: LayerNormV4::ones_zeros(d_trunk),
+                fc1: LinearV4::init_xavier(&mut rng, d_trunk, d_trunk, true),
+                fc2: LinearV4::init_xavier(&mut rng, d_trunk, d_trunk, true),
+            });
+        }
 
         let v_after_head = if arch_variant == FTN4_ARCH_STANDARD {
             VAfterHeadV4::Standard {
-                ws: LinearV4::init_xavier(&mut rng, D_TOK, D_V, false),
-                wc: LinearV4::init_xavier(&mut rng, D_TRUNK, D_V, true),
-                out: LinearV4::init_xavier(&mut rng, D_V, 1, true),
+                ws: LinearV4::init_xavier(&mut rng, d_tok, d_v, false),
+                wc: LinearV4::init_xavier(&mut rng, d_trunk, d_v, true),
+                out: LinearV4::init_xavier(&mut rng, d_v, 1, true),
             }
         } else {
             VAfterHeadV4::PmfMixture {
-                ws: LinearV4::init_xavier(&mut rng, D_TOK, D_V, false),
-                wc: LinearV4::init_xavier(&mut rng, D_TRUNK, D_V, true),
-                pmf: LinearV4::init_xavier(&mut rng, D_V, V_AFTER_PMF_OUT, true),
-                res: LinearV4::init_xavier(&mut rng, D_V, 1, true),
-                pi: LinearV4::init_xavier(&mut rng, D_TRUNK, V_AFTER_PMF_MODES, true),
+                ws: LinearV4::init_xavier(&mut rng, d_tok, d_v, false),
+                wc: LinearV4::init_xavier(&mut rng, d_trunk, d_v, true),
+                pmf: LinearV4::init_xavier(&mut rng, d_v, V_AFTER_PMF_OUT, true),
+                res: LinearV4::init_xavier(&mut rng, d_v, 1, true),
+                pi: LinearV4::init_xavier(&mut rng, d_trunk, V_AFTER_PMF_MODES, true),
             }
         };
 
         Ok(Self {
+            cfg,
             card_embed,
             count_emb,
             pma_q,
-            seat_fc1: LinearV4::init_xavier(&mut rng, SEAT_IN_DIM, D_TOK, true),
-            seat_ln1: LayerNormV4::ones_zeros(D_TOK),
-            seat_fc2: LinearV4::init_xavier(&mut rng, D_TOK, D_TOK, true),
-            seat_ln2: LayerNormV4::ones_zeros(D_TOK),
+            seat_fc1: LinearV4::init_xavier(&mut rng, seat_in_dim, d_tok, true),
+            seat_ln1: LayerNormV4::ones_zeros(d_tok),
+            seat_fc2: LinearV4::init_xavier(&mut rng, d_tok, d_tok, true),
+            seat_ln2: LayerNormV4::ones_zeros(d_tok),
             seat_order_emb,
-            mkt_fc1: LinearV4::init_xavier(&mut rng, MKT_IN_DIM, D_TOK, true),
-            mkt_ln1: LayerNormV4::ones_zeros(D_TOK),
-            mkt_fc2: LinearV4::init_xavier(&mut rng, D_TOK, D_TOK, true),
-            mkt_ln2: LayerNormV4::ones_zeros(D_TOK),
+            mkt_fc1: LinearV4::init_xavier(&mut rng, mkt_in_dim, d_tok, true),
+            mkt_ln1: LayerNormV4::ones_zeros(d_tok),
+            mkt_fc2: LinearV4::init_xavier(&mut rng, d_tok, d_tok, true),
+            mkt_ln2: LayerNormV4::ones_zeros(d_tok),
             mkt_slot_emb,
-            attn_layers: [attn0, attn1],
-            trunk_in_fc: LinearV4::init_xavier(&mut rng, TRUNK_IN_DIM, D_TRUNK, true),
+            attn_layers,
+            trunk_in_fc: LinearV4::init_xavier(&mut rng, trunk_in_dim, d_trunk, true),
             film_fc1: LinearV4::init_xavier(&mut rng, MODE_DIM, FILM_HID, true),
-            film_fc2: LinearV4::init_xavier(&mut rng, FILM_HID, D_TRUNK * 2, true),
-            res_blocks: [res0, res1, res2, res3],
-            trunk_ln: LayerNormV4::ones_zeros(D_TRUNK),
-            v_dec_ws: LinearV4::init_xavier(&mut rng, D_TOK, D_V, false),
-            v_dec_wc: LinearV4::init_xavier(&mut rng, D_TRUNK, D_V, true),
-            v_dec_out: LinearV4::init_xavier(&mut rng, D_V, 1, true),
+            film_fc2: LinearV4::init_xavier(&mut rng, FILM_HID, d_trunk * 2, true),
+            res_blocks,
+            trunk_ln: LayerNormV4::ones_zeros(d_trunk),
+            v_dec_ws: LinearV4::init_xavier(&mut rng, d_tok, d_v, false),
+            v_dec_wc: LinearV4::init_xavier(&mut rng, d_trunk, d_v, true),
+            v_dec_out: LinearV4::init_xavier(&mut rng, d_v, 1, true),
             v_after_head,
-            q_mkt: LinearV4::init_xavier(&mut rng, D_TRUNK, D_TOK, true),
+            q_mkt: LinearV4::init_xavier(&mut rng, d_trunk, d_tok, true),
             b_mkt: [0.0f32; MARKET_SLOTS_V4],
-            q_crow: LinearV4::init_xavier(&mut rng, D_TRUNK, D_TOK, true),
+            q_crow: LinearV4::init_xavier(&mut rng, d_trunk, d_tok, true),
             b_crow: [0.0f32; MARKET_SLOTS_V4],
-            q_grid: LinearV4::init_xavier(&mut rng, D_TRUNK, D_CARD, true),
+            q_grid: LinearV4::init_xavier(&mut rng, d_trunk, d_card, true),
             b_grid: [0.0f32; CARD_BINS_V4],
-            w_dis: LinearV4::init_xavier(&mut rng, D_TRUNK, F_DISMISS_V4, true),
-            q_racc_card: LinearV4::init_xavier(&mut rng, D_TRUNK, D_CARD, true),
+            w_dis: LinearV4::init_xavier(&mut rng, d_trunk, F_DISMISS_V4, true),
+            q_racc_card: LinearV4::init_xavier(&mut rng, d_trunk, d_card, true),
             b_racc_card: [0.0f32; CARD_BINS_V4],
-            q_pig: LinearV4::init_xavier(&mut rng, D_TRUNK, D_TOK, true),
-            head_pig_toon: LinearV4::init_xavier(&mut rng, D_TRUNK, 1, true),
-            q_racc_pile: LinearV4::init_xavier(&mut rng, D_TRUNK, D_TOK, true),
-            head_horse: LinearV4::init_xavier(&mut rng, D_TRUNK, 2, true),
-            head_pass: LinearV4::init_xavier(&mut rng, D_TRUNK, 1, true),
+            q_pig: LinearV4::init_xavier(&mut rng, d_trunk, d_tok, true),
+            head_pig_toon: LinearV4::init_xavier(&mut rng, d_trunk, 1, true),
+            q_racc_pile: LinearV4::init_xavier(&mut rng, d_trunk, d_tok, true),
+            head_horse: LinearV4::init_xavier(&mut rng, d_trunk, 2, true),
+            head_pass: LinearV4::init_xavier(&mut rng, d_trunk, 1, true),
         })
+    }
+
+    #[inline]
+    pub fn config(&self) -> Ftn4Config {
+        self.cfg
     }
 
     #[inline]
@@ -1059,17 +1288,17 @@ impl PolicyValueNetV4 {
     }
 
     pub fn param_count(&self) -> usize {
-        let p_card = CARD_BINS_V4 * D_CARD + 4 * D_CARD + D_CARD;
+        let p_card = self.card_embed.len() + self.count_emb.len() + self.pma_q.len();
         let p_seat = self.seat_fc1.param_count()
             + self.seat_ln1.param_count()
             + self.seat_fc2.param_count()
             + self.seat_ln2.param_count()
-            + MAX_PLAYERS * D_TOK;
+            + self.seat_order_emb.len();
         let p_mkt = self.mkt_fc1.param_count()
             + self.mkt_ln1.param_count()
             + self.mkt_fc2.param_count()
             + self.mkt_ln2.param_count()
-            + MARKET_SLOTS_V4 * D_TOK;
+            + self.mkt_slot_emb.len();
         let p_attn: usize = self.attn_layers.iter().map(|l| l.param_count()).sum();
         let p_res: usize = self.res_blocks.iter().map(|b| b.param_count()).sum();
         let p_trunk = self.trunk_in_fc.param_count()
@@ -1111,13 +1340,13 @@ impl PolicyValueNetV4 {
         out.extend_from_slice(&(CARD_BINS_V4 as u32).to_le_bytes());
         out.extend_from_slice(&(MARKET_SLOTS_V4 as u32).to_le_bytes());
         out.extend_from_slice(&(NUM_ACTIONS_V4 as u32).to_le_bytes());
-        out.extend_from_slice(&(D_CARD as u32).to_le_bytes());
-        out.extend_from_slice(&(D_TOK as u32).to_le_bytes());
-        let attn_packed = ((ATTN_LAYERS as u32) << 16) | (ATTN_HEADS as u32);
+        out.extend_from_slice(&(self.cfg.d_card as u32).to_le_bytes());
+        out.extend_from_slice(&(self.cfg.d_tok as u32).to_le_bytes());
+        let attn_packed = ((self.cfg.attn_layers as u32) << 16) | (self.cfg.attn_heads as u32);
         out.extend_from_slice(&attn_packed.to_le_bytes());
-        out.extend_from_slice(&(FFN_DIM as u32).to_le_bytes());
-        out.extend_from_slice(&(D_TRUNK as u32).to_le_bytes());
-        let res_dv_packed = ((RES_BLOCKS as u32) << 16) | (D_V as u32);
+        out.extend_from_slice(&(self.cfg.ffn_dim as u32).to_le_bytes());
+        out.extend_from_slice(&(self.cfg.d_trunk as u32).to_le_bytes());
+        let res_dv_packed = ((self.cfg.res_blocks as u32) << 16) | (self.cfg.d_v as u32);
         out.extend_from_slice(&res_dv_packed.to_le_bytes());
         let obs_dims_packed = ((F_SEAT_SCALARS_V4 as u32) << 16)
             | ((F_MKT_SCALARS_V4 as u32) << 8)
@@ -1128,12 +1357,8 @@ impl PolicyValueNetV4 {
         debug_assert_eq!(out.len(), FTN4_HEADER_BYTES);
 
         // 1. CardEmbed + PMA-1
-        for row in &self.card_embed {
-            write_f16_slice(&mut out, row);
-        }
-        for row in &self.count_emb {
-            write_f16_slice(&mut out, row);
-        }
+        write_f16_slice(&mut out, &self.card_embed);
+        write_f16_slice(&mut out, &self.count_emb);
         write_f16_slice(&mut out, &self.pma_q);
 
         // 2. SeatEncoder
@@ -1141,18 +1366,14 @@ impl PolicyValueNetV4 {
         write_f16_ln(&mut out, &self.seat_ln1);
         write_f16_linear(&mut out, &self.seat_fc2);
         write_f16_ln(&mut out, &self.seat_ln2);
-        for row in &self.seat_order_emb {
-            write_f16_slice(&mut out, row);
-        }
+        write_f16_slice(&mut out, &self.seat_order_emb);
 
         // 3. MarketEncoder
         write_f16_linear(&mut out, &self.mkt_fc1);
         write_f16_ln(&mut out, &self.mkt_ln1);
         write_f16_linear(&mut out, &self.mkt_fc2);
         write_f16_ln(&mut out, &self.mkt_ln2);
-        for row in &self.mkt_slot_emb {
-            write_f16_slice(&mut out, row);
-        }
+        write_f16_slice(&mut out, &self.mkt_slot_emb);
 
         // 4. Joint Masked Attention
         for layer in &self.attn_layers {
@@ -1164,7 +1385,7 @@ impl PolicyValueNetV4 {
             write_f16_linear(&mut out, &layer.ffn_fc2);
         }
 
-        // 5. Trunk + Single FiLM + 4x ResBlocks + Trunk LN
+        // 5. Trunk + Single FiLM + ResBlocks + Trunk LN
         write_f16_linear(&mut out, &self.trunk_in_fc);
         write_f16_linear(&mut out, &self.film_fc1);
         write_f16_linear(&mut out, &self.film_fc2);
@@ -1257,8 +1478,6 @@ impl PolicyValueNetV4 {
             return Err(format!("unsupported FTN4 quant_dtype {quant_dtype} (expected 0=f16)"));
         }
 
-        let expected_attn = ((ATTN_LAYERS as u32) << 16) | (ATTN_HEADS as u32);
-        let expected_res_dv = ((RES_BLOCKS as u32) << 16) | (D_V as u32);
         let expected_obs_dims = ((F_SEAT_SCALARS_V4 as u32) << 16)
             | ((F_MKT_SCALARS_V4 as u32) << 8)
             | (F_GLOBAL_SCALARS_V4 as u32);
@@ -1266,27 +1485,27 @@ impl PolicyValueNetV4 {
         if card_bins != CARD_BINS_V4
             || market_slots != MARKET_SLOTS_V4
             || num_actions != NUM_ACTIONS_V4
-            || d_card != D_CARD
-            || d_tok != D_TOK
-            || attn_layers_heads != expected_attn
-            || ffn_dim != FFN_DIM
-            || d_trunk != D_TRUNK
-            || res_blocks_dv != expected_res_dv
             || obs_dims_packed != expected_obs_dims
         {
             return Err(format!(
-                "FTN4 header dimension mismatch: card_bins={card_bins}, mkt={market_slots}, actions={num_actions}, d_card={d_card}, d_tok={d_tok}, attn=0x{attn_layers_heads:08x}, ffn={ffn_dim}, d_trunk={d_trunk}, res_dv=0x{res_blocks_dv:08x}, obs=0x{obs_dims_packed:08x}"
+                "FTN4 fixed header mismatch: card_bins={card_bins}, mkt={market_slots}, actions={num_actions}, obs=0x{obs_dims_packed:08x}"
             ));
         }
 
-        let expected_params = if arch_variant == FTN4_ARCH_STANDARD {
-            FTN4_EXPECTED_PARAMS_V0
-        } else {
-            FTN4_EXPECTED_PARAMS_V1
+        let cfg = Ftn4Config {
+            d_card,
+            d_tok,
+            attn_layers: ((attn_layers_heads >> 16) & 0xFFFF) as usize,
+            attn_heads: (attn_layers_heads & 0xFFFF) as usize,
+            ffn_dim,
+            d_trunk,
+            res_blocks: ((res_blocks_dv >> 16) & 0xFFFF) as usize,
+            d_v: (res_blocks_dv & 0xFFFF) as usize,
         };
+        let expected_params = expected_param_count(&cfg, arch_variant)?;
         if num_params != expected_params {
             return Err(format!(
-                "FTN4 num_params mismatch for arch_variant={arch_variant}: header={num_params}, expected={expected_params}"
+                "FTN4 num_params mismatch for arch_variant={arch_variant} ({cfg:?}): header={num_params}, expected={expected_params}"
             ));
         }
 
@@ -1312,122 +1531,105 @@ impl PolicyValueNetV4 {
             cursor: FTN4_HEADER_BYTES,
         };
 
+        let seat_in_dim = cfg.seat_in_dim();
+        let mkt_in_dim = cfg.mkt_in_dim();
+        let trunk_in_dim = cfg.trunk_in_dim();
+        let d_v = cfg.d_v;
+
         // 1. CardEmbed + PMA-1
-        let card_flat = r.read_vec(CARD_BINS_V4 * D_CARD)?;
-        let mut card_embed = [[0.0f32; D_CARD]; CARD_BINS_V4];
-        for c in 0..CARD_BINS_V4 {
-            card_embed[c].copy_from_slice(&card_flat[c * D_CARD..(c + 1) * D_CARD]);
-        }
-        let count_flat = r.read_vec(4 * D_CARD)?;
-        let mut count_emb = [[0.0f32; D_CARD]; 4];
-        for i in 0..4 {
-            count_emb[i].copy_from_slice(&count_flat[i * D_CARD..(i + 1) * D_CARD]);
-        }
-        let pma_vec = r.read_vec(D_CARD)?;
-        let mut pma_q = [0.0f32; D_CARD];
-        pma_q.copy_from_slice(&pma_vec);
+        let card_embed = r.read_vec(CARD_BINS_V4 * d_card)?;
+        let count_emb = r.read_vec(4 * d_card)?;
+        let pma_q = r.read_vec(d_card)?;
 
         // 2. SeatEncoder
-        let seat_fc1 = r.read_linear(SEAT_IN_DIM, D_TOK, true)?;
-        let seat_ln1 = r.read_ln(D_TOK)?;
-        let seat_fc2 = r.read_linear(D_TOK, D_TOK, true)?;
-        let seat_ln2 = r.read_ln(D_TOK)?;
-        let seat_order_flat = r.read_vec(MAX_PLAYERS * D_TOK)?;
-        let mut seat_order_emb = [[0.0f32; D_TOK]; MAX_PLAYERS];
-        for s in 0..MAX_PLAYERS {
-            seat_order_emb[s].copy_from_slice(&seat_order_flat[s * D_TOK..(s + 1) * D_TOK]);
-        }
+        let seat_fc1 = r.read_linear(seat_in_dim, d_tok, true)?;
+        let seat_ln1 = r.read_ln(d_tok)?;
+        let seat_fc2 = r.read_linear(d_tok, d_tok, true)?;
+        let seat_ln2 = r.read_ln(d_tok)?;
+        let seat_order_emb = r.read_vec(MAX_PLAYERS * d_tok)?;
 
         // 3. MarketEncoder
-        let mkt_fc1 = r.read_linear(MKT_IN_DIM, D_TOK, true)?;
-        let mkt_ln1 = r.read_ln(D_TOK)?;
-        let mkt_fc2 = r.read_linear(D_TOK, D_TOK, true)?;
-        let mkt_ln2 = r.read_ln(D_TOK)?;
-        let mkt_slot_flat = r.read_vec(MARKET_SLOTS_V4 * D_TOK)?;
-        let mut mkt_slot_emb = [[0.0f32; D_TOK]; MARKET_SLOTS_V4];
-        for m in 0..MARKET_SLOTS_V4 {
-            mkt_slot_emb[m].copy_from_slice(&mkt_slot_flat[m * D_TOK..(m + 1) * D_TOK]);
+        let mkt_fc1 = r.read_linear(mkt_in_dim, d_tok, true)?;
+        let mkt_ln1 = r.read_ln(d_tok)?;
+        let mkt_fc2 = r.read_linear(d_tok, d_tok, true)?;
+        let mkt_ln2 = r.read_ln(d_tok)?;
+        let mkt_slot_emb = r.read_vec(MARKET_SLOTS_V4 * d_tok)?;
+
+        // 4. Joint Masked Attention
+        let mut attn_layers = Vec::with_capacity(cfg.attn_layers);
+        for _ in 0..cfg.attn_layers {
+            attn_layers.push(AttnFfnLayerV4 {
+                attn_ln: r.read_ln(d_tok)?,
+                attn_qkv: r.read_linear(d_tok, d_tok * 3, true)?,
+                attn_o: r.read_linear(d_tok, d_tok, true)?,
+                ffn_ln: r.read_ln(d_tok)?,
+                ffn_fc1: r.read_linear(d_tok, ffn_dim, true)?,
+                ffn_fc2: r.read_linear(ffn_dim, d_tok, true)?,
+            });
         }
 
-        // 4. Joint Masked Attention (2 layers)
-        let read_attn = |r: &mut F16Reader<'_>| -> Result<AttnFfnLayerV4, String> {
-            Ok(AttnFfnLayerV4 {
-                attn_ln: r.read_ln(D_TOK)?,
-                attn_qkv: r.read_linear(D_TOK, D_TOK * 3, true)?,
-                attn_o: r.read_linear(D_TOK, D_TOK, true)?,
-                ffn_ln: r.read_ln(D_TOK)?,
-                ffn_fc1: r.read_linear(D_TOK, FFN_DIM, true)?,
-                ffn_fc2: r.read_linear(FFN_DIM, D_TOK, true)?,
-            })
-        };
-        let attn0 = read_attn(&mut r)?;
-        let attn1 = read_attn(&mut r)?;
-
-        // 5. Trunk + Single FiLM + 4x ResBlocks + Trunk LN
-        let trunk_in_fc = r.read_linear(TRUNK_IN_DIM, D_TRUNK, true)?;
+        // 5. Trunk + Single FiLM + ResBlocks + Trunk LN
+        let trunk_in_fc = r.read_linear(trunk_in_dim, d_trunk, true)?;
         let film_fc1 = r.read_linear(MODE_DIM, FILM_HID, true)?;
-        let film_fc2 = r.read_linear(FILM_HID, D_TRUNK * 2, true)?;
-        let read_res = |r: &mut F16Reader<'_>| -> Result<ResBlockV4, String> {
-            Ok(ResBlockV4 {
-                ln: r.read_ln(D_TRUNK)?,
-                fc1: r.read_linear(D_TRUNK, D_TRUNK, true)?,
-                fc2: r.read_linear(D_TRUNK, D_TRUNK, true)?,
-            })
-        };
-        let res0 = read_res(&mut r)?;
-        let res1 = read_res(&mut r)?;
-        let res2 = read_res(&mut r)?;
-        let res3 = read_res(&mut r)?;
-        let trunk_ln = r.read_ln(D_TRUNK)?;
+        let film_fc2 = r.read_linear(FILM_HID, d_trunk * 2, true)?;
+        let mut res_blocks = Vec::with_capacity(cfg.res_blocks);
+        for _ in 0..cfg.res_blocks {
+            res_blocks.push(ResBlockV4 {
+                ln: r.read_ln(d_trunk)?,
+                fc1: r.read_linear(d_trunk, d_trunk, true)?,
+                fc2: r.read_linear(d_trunk, d_trunk, true)?,
+            });
+        }
+        let trunk_ln = r.read_ln(d_trunk)?;
 
         // 6. Value Heads
-        let v_dec_ws = r.read_linear(D_TOK, D_V, false)?;
-        let v_dec_wc = r.read_linear(D_TRUNK, D_V, true)?;
-        let v_dec_out = r.read_linear(D_V, 1, true)?;
+        let v_dec_ws = r.read_linear(d_tok, d_v, false)?;
+        let v_dec_wc = r.read_linear(d_trunk, d_v, true)?;
+        let v_dec_out = r.read_linear(d_v, 1, true)?;
         let v_after_head = if arch_variant == FTN4_ARCH_STANDARD {
             VAfterHeadV4::Standard {
-                ws: r.read_linear(D_TOK, D_V, false)?,
-                wc: r.read_linear(D_TRUNK, D_V, true)?,
-                out: r.read_linear(D_V, 1, true)?,
+                ws: r.read_linear(d_tok, d_v, false)?,
+                wc: r.read_linear(d_trunk, d_v, true)?,
+                out: r.read_linear(d_v, 1, true)?,
             }
         } else {
             VAfterHeadV4::PmfMixture {
-                ws: r.read_linear(D_TOK, D_V, false)?,
-                wc: r.read_linear(D_TRUNK, D_V, true)?,
-                pmf: r.read_linear(D_V, V_AFTER_PMF_OUT, true)?,
-                res: r.read_linear(D_V, 1, true)?,
-                pi: r.read_linear(D_TRUNK, V_AFTER_PMF_MODES, true)?,
+                ws: r.read_linear(d_tok, d_v, false)?,
+                wc: r.read_linear(d_trunk, d_v, true)?,
+                pmf: r.read_linear(d_v, V_AFTER_PMF_OUT, true)?,
+                res: r.read_linear(d_v, 1, true)?,
+                pi: r.read_linear(d_trunk, V_AFTER_PMF_MODES, true)?,
             }
         };
 
         // 7. Policy Heads
-        let q_mkt = r.read_linear(D_TRUNK, D_TOK, true)?;
+        let q_mkt = r.read_linear(d_trunk, d_tok, true)?;
         let b_mkt_vec = r.read_vec(MARKET_SLOTS_V4)?;
         let mut b_mkt = [0.0f32; MARKET_SLOTS_V4];
         b_mkt.copy_from_slice(&b_mkt_vec);
 
-        let q_crow = r.read_linear(D_TRUNK, D_TOK, true)?;
+        let q_crow = r.read_linear(d_trunk, d_tok, true)?;
         let b_crow_vec = r.read_vec(MARKET_SLOTS_V4)?;
         let mut b_crow = [0.0f32; MARKET_SLOTS_V4];
         b_crow.copy_from_slice(&b_crow_vec);
 
-        let q_grid = r.read_linear(D_TRUNK, D_CARD, true)?;
+        let q_grid = r.read_linear(d_trunk, d_card, true)?;
         let b_grid_vec = r.read_vec(CARD_BINS_V4)?;
         let mut b_grid = [0.0f32; CARD_BINS_V4];
         b_grid.copy_from_slice(&b_grid_vec);
 
-        let w_dis = r.read_linear(D_TRUNK, F_DISMISS_V4, true)?;
+        let w_dis = r.read_linear(d_trunk, F_DISMISS_V4, true)?;
 
-        let q_racc_card = r.read_linear(D_TRUNK, D_CARD, true)?;
+        let q_racc_card = r.read_linear(d_trunk, d_card, true)?;
         let b_racc_card_vec = r.read_vec(CARD_BINS_V4)?;
         let mut b_racc_card = [0.0f32; CARD_BINS_V4];
         b_racc_card.copy_from_slice(&b_racc_card_vec);
 
-        let q_pig = r.read_linear(D_TRUNK, D_TOK, true)?;
-        let head_pig_toon = r.read_linear(D_TRUNK, 1, true)?;
-        let q_racc_pile = r.read_linear(D_TRUNK, D_TOK, true)?;
-        let head_horse = r.read_linear(D_TRUNK, 2, true)?;
-        let head_pass = r.read_linear(D_TRUNK, 1, true)?;
+        let q_pig = r.read_linear(d_trunk, d_tok, true)?;
+        let head_pig_toon = r.read_linear(d_trunk, 1, true)?;
+        let q_racc_pile = r.read_linear(d_trunk, d_tok, true)?;
+        let head_horse = r.read_linear(d_trunk, 2, true)?;
+        let head_pass = r.read_linear(d_trunk, 1, true)?;
 
         if r.cursor != bytes.len() {
             return Err(format!(
@@ -1438,6 +1640,7 @@ impl PolicyValueNetV4 {
         }
 
         let net = Self {
+            cfg,
             card_embed,
             count_emb,
             pma_q,
@@ -1451,11 +1654,11 @@ impl PolicyValueNetV4 {
             mkt_fc2,
             mkt_ln2,
             mkt_slot_emb,
-            attn_layers: [attn0, attn1],
+            attn_layers,
             trunk_in_fc,
             film_fc1,
             film_fc2,
-            res_blocks: [res0, res1, res2, res3],
+            res_blocks,
             trunk_ln,
             v_dec_ws,
             v_dec_wc,
@@ -1494,9 +1697,20 @@ impl PolicyValueNetV4 {
     /// Returns `(total_seats, total_mkt)`.
     fn forward_backbone(&self, obs: &[ObsV4], scratch: &mut NnScratchV4) -> (usize, usize) {
         let batch_size = obs.len();
-        scratch.ensure_capacity(batch_size);
+        scratch.ensure_capacity(&self.cfg, batch_size);
         scratch.seat_meta.clear();
         scratch.mkt_meta.clear();
+
+        let d_card = self.cfg.d_card;
+        let d_tok = self.cfg.d_tok;
+        let attn_heads = self.cfg.attn_heads;
+        let d_head = self.cfg.d_head();
+        let inv_sqrt_d_head = self.cfg.inv_sqrt_d_head();
+        let ffn_dim = self.cfg.ffn_dim;
+        let d_trunk = self.cfg.d_trunk;
+        let seat_in_dim = self.cfg.seat_in_dim();
+        let mkt_in_dim = self.cfg.mkt_in_dim();
+        let trunk_in_dim = self.cfg.trunk_in_dim();
 
         // 1. Sparse CardEmbed + PMA-1 pooling into packed seat_in & mkt_in.
         for (b, o) in obs.iter().enumerate() {
@@ -1505,10 +1719,14 @@ impl PolicyValueNetV4 {
             for s in 0..n_seats {
                 let seat_idx = scratch.seat_meta.len();
                 scratch.seat_meta.push((b, s));
-                let dst = &mut scratch.seat_in[seat_idx * SEAT_IN_DIM..(seat_idx + 1) * SEAT_IN_DIM];
+                let dst = &mut scratch.seat_in[seat_idx * seat_in_dim..(seat_idx + 1) * seat_in_dim];
                 let sc_off = s * 4 * CARD_BINS_V4;
                 let ss_off = s * F_SEAT_SCALARS_V4;
-                self.encode_seat_input(&o.seat_cards[sc_off..sc_off + 4 * CARD_BINS_V4], &o.seat_scalars[ss_off..ss_off + F_SEAT_SCALARS_V4], dst);
+                self.encode_seat_input(
+                    &o.seat_cards[sc_off..sc_off + 4 * CARD_BINS_V4],
+                    &o.seat_scalars[ss_off..ss_off + F_SEAT_SCALARS_V4],
+                    dst,
+                );
             }
 
             scratch.sample_mkt_starts[b] = scratch.mkt_meta.len();
@@ -1518,15 +1736,15 @@ impl PolicyValueNetV4 {
                 }
                 let mkt_idx = scratch.mkt_meta.len();
                 scratch.mkt_meta.push((b, m));
-                let dst = &mut scratch.mkt_in[mkt_idx * MKT_IN_DIM..(mkt_idx + 1) * MKT_IN_DIM];
+                let dst = &mut scratch.mkt_in[mkt_idx * mkt_in_dim..(mkt_idx + 1) * mkt_in_dim];
                 let cid = o.mkt_cards[m] as usize;
                 if cid < EMPTY_CARD_ID_V4 {
-                    dst[0..D_CARD].copy_from_slice(&self.card_embed[cid]);
+                    dst[0..d_card].copy_from_slice(&self.card_embed[cid * d_card..(cid + 1) * d_card]);
                 } else {
-                    dst[0..D_CARD].fill(0.0);
+                    dst[0..d_card].fill(0.0);
                 }
                 let ms_off = m * F_MKT_SCALARS_V4;
-                dst[D_CARD..MKT_IN_DIM].copy_from_slice(&o.mkt_scalars[ms_off..ms_off + F_MKT_SCALARS_V4]);
+                dst[d_card..mkt_in_dim].copy_from_slice(&o.mkt_scalars[ms_off..ms_off + F_MKT_SCALARS_V4]);
             }
         }
         let total_seats = scratch.seat_meta.len();
@@ -1534,26 +1752,26 @@ impl PolicyValueNetV4 {
         scratch.sample_seat_starts[batch_size] = total_seats;
         scratch.sample_mkt_starts[batch_size] = total_mkt;
 
-        // 2. SeatEncoder: 272 -> 64 (LN+SiLU) -> 64 (LN+SiLU) + conditional seat_order_emb.
+        // 2. SeatEncoder: seat_in_dim -> d_tok (LN+SiLU) -> d_tok (LN+SiLU) + conditional seat_order_emb.
         if total_seats > 0 {
             self.seat_fc1.forward_batch(
-                &scratch.seat_in[..total_seats * SEAT_IN_DIM],
-                &mut scratch.seat_h1[..total_seats * D_TOK],
+                &scratch.seat_in[..total_seats * seat_in_dim],
+                &mut scratch.seat_h1[..total_seats * d_tok],
                 total_seats,
             );
             for idx in 0..total_seats {
-                let row = &mut scratch.seat_h1[idx * D_TOK..(idx + 1) * D_TOK];
+                let row = &mut scratch.seat_h1[idx * d_tok..(idx + 1) * d_tok];
                 self.seat_ln1.forward_in_place(row);
                 silu_in_place(row);
             }
             self.seat_fc2.forward_batch(
-                &scratch.seat_h1[..total_seats * D_TOK],
-                &mut scratch.seat_h2[..total_seats * D_TOK],
+                &scratch.seat_h1[..total_seats * d_tok],
+                &mut scratch.seat_h2[..total_seats * d_tok],
                 total_seats,
             );
             for idx in 0..total_seats {
                 let (b, s) = scratch.seat_meta[idx];
-                let row = &mut scratch.seat_h2[idx * D_TOK..(idx + 1) * D_TOK];
+                let row = &mut scratch.seat_h2[idx * d_tok..(idx + 1) * d_tok];
                 self.seat_ln2.forward_in_place(row);
                 silu_in_place(row);
                 // Wire contract §3: zero seat_order_emb when is_afterstate > 0.5 && final_flip_triggered > 0.5.
@@ -1561,38 +1779,38 @@ impl PolicyValueNetV4 {
                 let suppress_order_emb =
                     g[GLOB_IS_AFTERSTATE_IDX] > 0.5 && g[GLOB_FINAL_FLIP_IDX] > 0.5;
                 if !suppress_order_emb {
-                    let emb = &self.seat_order_emb[s];
-                    for d in 0..D_TOK {
+                    let emb = &self.seat_order_emb[s * d_tok..(s + 1) * d_tok];
+                    for d in 0..d_tok {
                         row[d] += emb[d];
                     }
                 }
             }
         }
 
-        // 3. MarketEncoder: 64 -> 64 (LN+SiLU) -> 64 (LN+SiLU) + mkt_slot_emb.
+        // 3. MarketEncoder: mkt_in_dim -> d_tok (LN+SiLU) -> d_tok (LN+SiLU) + mkt_slot_emb.
         if total_mkt > 0 {
             self.mkt_fc1.forward_batch(
-                &scratch.mkt_in[..total_mkt * MKT_IN_DIM],
-                &mut scratch.mkt_h1[..total_mkt * D_TOK],
+                &scratch.mkt_in[..total_mkt * mkt_in_dim],
+                &mut scratch.mkt_h1[..total_mkt * d_tok],
                 total_mkt,
             );
             for idx in 0..total_mkt {
-                let row = &mut scratch.mkt_h1[idx * D_TOK..(idx + 1) * D_TOK];
+                let row = &mut scratch.mkt_h1[idx * d_tok..(idx + 1) * d_tok];
                 self.mkt_ln1.forward_in_place(row);
                 silu_in_place(row);
             }
             self.mkt_fc2.forward_batch(
-                &scratch.mkt_h1[..total_mkt * D_TOK],
-                &mut scratch.mkt_h2[..total_mkt * D_TOK],
+                &scratch.mkt_h1[..total_mkt * d_tok],
+                &mut scratch.mkt_h2[..total_mkt * d_tok],
                 total_mkt,
             );
             for idx in 0..total_mkt {
                 let (_, m) = scratch.mkt_meta[idx];
-                let row = &mut scratch.mkt_h2[idx * D_TOK..(idx + 1) * D_TOK];
+                let row = &mut scratch.mkt_h2[idx * d_tok..(idx + 1) * d_tok];
                 self.mkt_ln2.forward_in_place(row);
                 silu_in_place(row);
-                let emb = &self.mkt_slot_emb[m];
-                for d in 0..D_TOK {
+                let emb = &self.mkt_slot_emb[m * d_tok..(m + 1) * d_tok];
+                for d in 0..d_tok {
                     row[d] += emb[d];
                 }
             }
@@ -1606,56 +1824,56 @@ impl PolicyValueNetV4 {
             let s1 = scratch.sample_seat_starts[b + 1];
             let n_s = s1 - s0;
             if n_s > 0 {
-                scratch.tok_buf[tok_cursor * D_TOK..(tok_cursor + n_s) * D_TOK]
-                    .copy_from_slice(&scratch.seat_h2[s0 * D_TOK..s1 * D_TOK]);
+                scratch.tok_buf[tok_cursor * d_tok..(tok_cursor + n_s) * d_tok]
+                    .copy_from_slice(&scratch.seat_h2[s0 * d_tok..s1 * d_tok]);
                 tok_cursor += n_s;
             }
             let m0 = scratch.sample_mkt_starts[b];
             let m1 = scratch.sample_mkt_starts[b + 1];
             let n_m = m1 - m0;
             if n_m > 0 {
-                scratch.tok_buf[tok_cursor * D_TOK..(tok_cursor + n_m) * D_TOK]
-                    .copy_from_slice(&scratch.mkt_h2[m0 * D_TOK..m1 * D_TOK]);
+                scratch.tok_buf[tok_cursor * d_tok..(tok_cursor + n_m) * d_tok]
+                    .copy_from_slice(&scratch.mkt_h2[m0 * d_tok..m1 * d_tok]);
                 tok_cursor += n_m;
             }
         }
         let total_toks = tok_cursor;
         scratch.sample_tok_starts[batch_size] = total_toks;
 
-        // 5. Joint Masked Attention (2x Pre-LN 4-head + FFN 64->128->64).
+        // 5. Joint Masked Attention (attn_layers x Pre-LN multi-head + FFN).
         if total_toks > 0 {
             for layer in &self.attn_layers {
                 for t in 0..total_toks {
-                    let off = t * D_TOK;
+                    let off = t * d_tok;
                     layer.attn_ln.forward(
-                        &scratch.tok_buf[off..off + D_TOK],
-                        &mut scratch.u_buf[off..off + D_TOK],
+                        &scratch.tok_buf[off..off + d_tok],
+                        &mut scratch.u_buf[off..off + d_tok],
                     );
                 }
                 layer.attn_qkv.forward_batch(
-                    &scratch.u_buf[..total_toks * D_TOK],
-                    &mut scratch.qkv_buf[..total_toks * D_TOK * 3],
+                    &scratch.u_buf[..total_toks * d_tok],
+                    &mut scratch.qkv_buf[..total_toks * d_tok * 3],
                     total_toks,
                 );
 
-                scratch.ctx_buf[..total_toks * D_TOK].fill(0.0);
+                scratch.ctx_buf[..total_toks * d_tok].fill(0.0);
                 for b in 0..batch_size {
                     let start = scratch.sample_tok_starts[b];
                     let end = scratch.sample_tok_starts[b + 1];
                     let n_tok = end - start;
                     for i_local in 0..n_tok {
                         let i_tok = start + i_local;
-                        let q_base = i_tok * (D_TOK * 3);
-                        let ctx_row = &mut scratch.ctx_buf[i_tok * D_TOK..(i_tok + 1) * D_TOK];
-                        for h in 0..ATTN_HEADS {
-                            let off = h * D_HEAD;
-                            let qi = &scratch.qkv_buf[q_base + off..q_base + off + D_HEAD];
+                        let q_base = i_tok * (d_tok * 3);
+                        let ctx_row = &mut scratch.ctx_buf[i_tok * d_tok..(i_tok + 1) * d_tok];
+                        for h in 0..attn_heads {
+                            let off = h * d_head;
+                            let qi = &scratch.qkv_buf[q_base + off..q_base + off + d_head];
                             let mut scores = [f32::NEG_INFINITY; MAX_TOKS_V4];
                             let mut max_s = f32::NEG_INFINITY;
                             for j_local in 0..n_tok {
-                                let k_base = (start + j_local) * (D_TOK * 3) + D_TOK;
-                                let kj = &scratch.qkv_buf[k_base + off..k_base + off + D_HEAD];
-                                let sc = dot(qi, kj) * INV_SQRT_D_HEAD;
+                                let k_base = (start + j_local) * (d_tok * 3) + d_tok;
+                                let kj = &scratch.qkv_buf[k_base + off..k_base + off + d_head];
+                                let sc = dot(qi, kj) * inv_sqrt_d_head;
                                 scores[j_local] = sc;
                                 if sc > max_s {
                                     max_s = sc;
@@ -1671,9 +1889,9 @@ impl PolicyValueNetV4 {
                             let inv_sum = 1.0 / sum_exp;
                             for j_local in 0..n_tok {
                                 let w = weights[j_local] * inv_sum;
-                                let v_base = (start + j_local) * (D_TOK * 3) + D_TOK * 2;
-                                let vj = &scratch.qkv_buf[v_base + off..v_base + off + D_HEAD];
-                                for d in 0..D_HEAD {
+                                let v_base = (start + j_local) * (d_tok * 3) + d_tok * 2;
+                                let vj = &scratch.qkv_buf[v_base + off..v_base + off + d_head];
+                                for d in 0..d_head {
                                     ctx_row[off + d] += w * vj[d];
                                 }
                             }
@@ -1682,41 +1900,39 @@ impl PolicyValueNetV4 {
                 }
 
                 layer.attn_o.forward_batch(
-                    &scratch.ctx_buf[..total_toks * D_TOK],
-                    &mut scratch.o_buf[..total_toks * D_TOK],
+                    &scratch.ctx_buf[..total_toks * d_tok],
+                    &mut scratch.o_buf[..total_toks * d_tok],
                     total_toks,
                 );
-                for i in 0..total_toks * D_TOK {
+                for i in 0..total_toks * d_tok {
                     scratch.tok_buf[i] += scratch.o_buf[i];
                 }
 
                 for t in 0..total_toks {
-                    let off = t * D_TOK;
+                    let off = t * d_tok;
                     layer.ffn_ln.forward(
-                        &scratch.tok_buf[off..off + D_TOK],
-                        &mut scratch.u_buf[off..off + D_TOK],
+                        &scratch.tok_buf[off..off + d_tok],
+                        &mut scratch.u_buf[off..off + d_tok],
                     );
                 }
                 layer.ffn_fc1.forward_batch(
-                    &scratch.u_buf[..total_toks * D_TOK],
-                    &mut scratch.ffn_mid[..total_toks * FFN_DIM],
+                    &scratch.u_buf[..total_toks * d_tok],
+                    &mut scratch.ffn_mid[..total_toks * ffn_dim],
                     total_toks,
                 );
-                silu_in_place(&mut scratch.ffn_mid[..total_toks * FFN_DIM]);
+                silu_in_place(&mut scratch.ffn_mid[..total_toks * ffn_dim]);
                 layer.ffn_fc2.forward_batch(
-                    &scratch.ffn_mid[..total_toks * FFN_DIM],
-                    &mut scratch.o_buf[..total_toks * D_TOK],
+                    &scratch.ffn_mid[..total_toks * ffn_dim],
+                    &mut scratch.o_buf[..total_toks * d_tok],
                     total_toks,
                 );
-                for i in 0..total_toks * D_TOK {
+                for i in 0..total_toks * d_tok {
                     scratch.tok_buf[i] += scratch.o_buf[i];
                 }
             }
         }
 
         // 6. Trunk Pooling + pack post-attention seat tokens for batched value heads.
-        // Wire contract §3: [h_seat[0]*(1-is_afterstate), mean_active_seats, max_active_seats,
-        //                    mean_active_mkt, max_active_mkt, unseen_mean, global_scalars].
         for b in 0..batch_size {
             let tok_start = scratch.sample_tok_starts[b];
             let s0 = scratch.sample_seat_starts[b];
@@ -1726,25 +1942,27 @@ impl PolicyValueNetV4 {
             let m1 = scratch.sample_mkt_starts[b + 1];
             let n_m = m1 - m0;
 
-            let ti = &mut scratch.trunk_in[b * TRUNK_IN_DIM..(b + 1) * TRUNK_IN_DIM];
+            let ti = &mut scratch.trunk_in[b * trunk_in_dim..(b + 1) * trunk_in_dim];
             let hero_scale = 1.0 - obs[b].global_scalars[GLOB_IS_AFTERSTATE_IDX];
 
             if n_s > 0 {
                 // Pack seat tokens contiguously for batched v_ws.
-                scratch.seat_tok_pack[s0 * D_TOK..s1 * D_TOK]
-                    .copy_from_slice(&scratch.tok_buf[tok_start * D_TOK..(tok_start + n_s) * D_TOK]);
+                scratch.seat_tok_pack[s0 * d_tok..s1 * d_tok]
+                    .copy_from_slice(&scratch.tok_buf[tok_start * d_tok..(tok_start + n_s) * d_tok]);
 
-                let seat0 = &scratch.tok_buf[tok_start * D_TOK..(tok_start + 1) * D_TOK];
-                for d in 0..D_TOK {
+                let seat0 = &scratch.tok_buf[tok_start * d_tok..(tok_start + 1) * d_tok];
+                for d in 0..d_tok {
                     ti[d] = seat0[d] * hero_scale;
                 }
 
-                let mut mean_s = [0.0f32; D_TOK];
-                let mut max_s = [f32::NEG_INFINITY; D_TOK];
+                let mean_s = &mut scratch.pool_mean[..d_tok];
+                let max_s = &mut scratch.pool_max[..d_tok];
+                mean_s.fill(0.0);
+                max_s.fill(f32::NEG_INFINITY);
                 for k in 0..n_s {
-                    let src = (tok_start + k) * D_TOK;
-                    let row = &scratch.tok_buf[src..src + D_TOK];
-                    for d in 0..D_TOK {
+                    let src = (tok_start + k) * d_tok;
+                    let row = &scratch.tok_buf[src..src + d_tok];
+                    for d in 0..d_tok {
                         let v = row[d];
                         mean_s[d] += v;
                         if v > max_s[d] {
@@ -1753,22 +1971,24 @@ impl PolicyValueNetV4 {
                     }
                 }
                 let inv_s = 1.0 / (n_s as f32);
-                for d in 0..D_TOK {
+                for d in 0..d_tok {
                     mean_s[d] *= inv_s;
                 }
-                ti[D_TOK..D_TOK * 2].copy_from_slice(&mean_s);
-                ti[D_TOK * 2..D_TOK * 3].copy_from_slice(&max_s);
+                ti[d_tok..d_tok * 2].copy_from_slice(mean_s);
+                ti[d_tok * 2..d_tok * 3].copy_from_slice(max_s);
             } else {
-                ti[0..D_TOK * 3].fill(0.0);
+                ti[0..d_tok * 3].fill(0.0);
             }
 
             if n_m > 0 {
-                let mut mean_m = [0.0f32; D_TOK];
-                let mut max_m = [f32::NEG_INFINITY; D_TOK];
+                let mean_m = &mut scratch.pool_mean[..d_tok];
+                let max_m = &mut scratch.pool_max[..d_tok];
+                mean_m.fill(0.0);
+                max_m.fill(f32::NEG_INFINITY);
                 for k in 0..n_m {
-                    let src = (tok_start + n_s + k) * D_TOK;
-                    let row = &scratch.tok_buf[src..src + D_TOK];
-                    for d in 0..D_TOK {
+                    let src = (tok_start + n_s + k) * d_tok;
+                    let row = &scratch.tok_buf[src..src + d_tok];
+                    for d in 0..d_tok {
                         let v = row[d];
                         mean_m[d] += v;
                         if v > max_m[d] {
@@ -1777,32 +1997,29 @@ impl PolicyValueNetV4 {
                     }
                 }
                 let inv_m = 1.0 / (n_m as f32);
-                for d in 0..D_TOK {
+                for d in 0..d_tok {
                     mean_m[d] *= inv_m;
                 }
-                ti[D_TOK * 3..D_TOK * 4].copy_from_slice(&mean_m);
-                ti[D_TOK * 4..D_TOK * 5].copy_from_slice(&max_m);
+                ti[d_tok * 3..d_tok * 4].copy_from_slice(mean_m);
+                ti[d_tok * 4..d_tok * 5].copy_from_slice(max_m);
             } else {
-                ti[D_TOK * 3..D_TOK * 5].fill(0.0);
+                ti[d_tok * 3..d_tok * 5].fill(0.0);
             }
 
-            // Unseen Toon deck mean embedding [48] + global_scalars [48].
-            let mut unseen_mean = [0.0f32; D_CARD];
-            self.pool_card_mean(&obs[b].unseen_cards, &mut unseen_mean);
-            ti[D_TOK * 5..D_TOK * 5 + D_CARD].copy_from_slice(&unseen_mean);
-            ti[D_TOK * 5 + D_CARD..TRUNK_IN_DIM].copy_from_slice(&obs[b].global_scalars);
+            // Unseen Toon deck mean embedding [d_card] + global_scalars [48].
+            self.pool_card_mean(&obs[b].unseen_cards, &mut ti[d_tok * 5..d_tok * 5 + d_card]);
+            ti[d_tok * 5 + d_card..trunk_in_dim].copy_from_slice(&obs[b].global_scalars);
         }
 
-        // 7. Trunk 416->256 + Single FiLM + 4x Pre-LN ResBlocks + Trunk LN.
+        // 7. Trunk trunk_in_dim->d_trunk + Single FiLM + res_blocks x Pre-LN ResBlocks + Trunk LN.
         self.trunk_in_fc.forward_batch(
-            &scratch.trunk_in[..batch_size * TRUNK_IN_DIM],
-            &mut scratch.h_trunk[..batch_size * D_TRUNK],
+            &scratch.trunk_in[..batch_size * trunk_in_dim],
+            &mut scratch.h_trunk[..batch_size * d_trunk],
             batch_size,
         );
 
         let mut cond = [0.0f32; MODE_DIM];
         let mut film_hid = [0.0f32; FILM_HID];
-        let mut film_gb = [0.0f32; D_TRUNK * 2];
         for b in 0..batch_size {
             let g = &obs[b].global_scalars;
             for (i, &gi) in MODE_FILM_INDICES.iter().enumerate() {
@@ -1810,59 +2027,58 @@ impl PolicyValueNetV4 {
             }
             self.film_fc1.forward_one(&cond, &mut film_hid);
             silu_in_place(&mut film_hid);
-            self.film_fc2.forward_one(&film_hid, &mut film_gb);
+            self.film_fc2.forward_one(&film_hid, &mut scratch.film_gb[..d_trunk * 2]);
 
-            let h_row = &mut scratch.h_trunk[b * D_TRUNK..(b + 1) * D_TRUNK];
-            for d in 0..D_TRUNK {
-                h_row[d] = (1.0 + film_gb[d]) * h_row[d] + film_gb[D_TRUNK + d];
+            let h_row = &mut scratch.h_trunk[b * d_trunk..(b + 1) * d_trunk];
+            for d in 0..d_trunk {
+                h_row[d] = (1.0 + scratch.film_gb[d]) * h_row[d] + scratch.film_gb[d_trunk + d];
             }
         }
 
         for blk in &self.res_blocks {
             for b in 0..batch_size {
-                let off = b * D_TRUNK;
+                let off = b * d_trunk;
                 blk.ln.forward(
-                    &scratch.h_trunk[off..off + D_TRUNK],
-                    &mut scratch.tmp_norm[off..off + D_TRUNK],
+                    &scratch.h_trunk[off..off + d_trunk],
+                    &mut scratch.tmp_norm[off..off + d_trunk],
                 );
             }
             blk.fc1.forward_batch(
-                &scratch.tmp_norm[..batch_size * D_TRUNK],
-                &mut scratch.tmp_mid[..batch_size * D_TRUNK],
+                &scratch.tmp_norm[..batch_size * d_trunk],
+                &mut scratch.tmp_mid[..batch_size * d_trunk],
                 batch_size,
             );
-            silu_in_place(&mut scratch.tmp_mid[..batch_size * D_TRUNK]);
+            silu_in_place(&mut scratch.tmp_mid[..batch_size * d_trunk]);
             blk.fc2.forward_batch(
-                &scratch.tmp_mid[..batch_size * D_TRUNK],
-                &mut scratch.tmp_out[..batch_size * D_TRUNK],
+                &scratch.tmp_mid[..batch_size * d_trunk],
+                &mut scratch.tmp_out[..batch_size * d_trunk],
                 batch_size,
             );
-            for i in 0..batch_size * D_TRUNK {
+            for i in 0..batch_size * d_trunk {
                 scratch.h_trunk[i] += scratch.tmp_out[i];
             }
         }
 
         for b in 0..batch_size {
-            let off = b * D_TRUNK;
+            let off = b * d_trunk;
             self.trunk_ln
-                .forward_in_place(&mut scratch.h_trunk[off..off + D_TRUNK]);
+                .forward_in_place(&mut scratch.h_trunk[off..off + d_trunk]);
         }
 
         (total_seats, total_mkt)
     }
 
-    /// Sparse CardEmbed + PMA-1 seat encoder input (`5 * 48 + 32 = 272`).
-    fn encode_seat_input(
-        &self,
-        seat_cards: &[u8],
-        seat_scalars: &[f32],
-        dst: &mut [f32],
-    ) {
-        debug_assert_eq!(dst.len(), SEAT_IN_DIM);
-        // 0..48: owned_sum / 6.0
-        // 48..96: owned_pma1 (1-query attention over unique owned cards using E_card[c] + count_emb[min(cnt,4)-1])
+    /// Sparse CardEmbed + PMA-1 seat encoder input (`5 * d_card + F_SEAT_SCALARS_V4`).
+    fn encode_seat_input(&self, seat_cards: &[u8], seat_scalars: &[f32], dst: &mut [f32]) {
+        let d_card = self.cfg.d_card;
+        let seat_in_dim = self.cfg.seat_in_dim();
+        let inv_sqrt_d_card = self.cfg.inv_sqrt_d_card();
+        debug_assert_eq!(dst.len(), seat_in_dim);
+
+        // 0..d_card: owned_sum / 6.0
+        // d_card..2*d_card: owned_pma1 (1-query attention over unique owned cards using E_card[c] + count_emb[min(cnt,4)-1])
         let owned = &seat_cards[0..CARD_BINS_V4];
-        let mut owned_sum = [0.0f32; D_CARD];
+        dst[0..d_card].fill(0.0);
         let mut uniq_ids = [0usize; CARD_BINS_V4];
         let mut uniq_ci = [0usize; CARD_BINS_V4];
         let mut uniq_scores = [0.0f32; CARD_BINS_V4];
@@ -1875,17 +2091,17 @@ impl PolicyValueNetV4 {
                 continue;
             }
             let cf = cnt as f32;
-            let emb = &self.card_embed[c];
-            for d in 0..D_CARD {
-                owned_sum[d] += cf * emb[d];
+            let emb = &self.card_embed[c * d_card..(c + 1) * d_card];
+            for d in 0..d_card {
+                dst[d] += cf * emb[d];
             }
             let ci = (cnt as usize).min(4) - 1;
-            let cemb = &self.count_emb[ci];
+            let cemb = &self.count_emb[ci * d_card..(ci + 1) * d_card];
             let mut sc = 0.0f32;
-            for d in 0..D_CARD {
+            for d in 0..d_card {
                 sc += self.pma_q[d] * (emb[d] + cemb[d]);
             }
-            sc *= INV_SQRT_D_CARD;
+            sc *= inv_sqrt_d_card;
             uniq_ids[n_uniq] = c;
             uniq_ci[n_uniq] = ci;
             uniq_scores[n_uniq] = sc;
@@ -1895,11 +2111,11 @@ impl PolicyValueNetV4 {
             n_uniq += 1;
         }
         let inv6 = 1.0 / 6.0;
-        for d in 0..D_CARD {
-            dst[d] = owned_sum[d] * inv6;
+        for d in 0..d_card {
+            dst[d] *= inv6;
         }
 
-        let pma_dst = &mut dst[D_CARD..D_CARD * 2];
+        let pma_dst = &mut dst[d_card..d_card * 2];
         pma_dst.fill(0.0);
         if n_uniq > 0 {
             let mut sum_exp = 0.0f32;
@@ -1911,26 +2127,39 @@ impl PolicyValueNetV4 {
             let inv_sum = 1.0 / sum_exp;
             for i in 0..n_uniq {
                 let w = uniq_scores[i] * inv_sum;
-                let emb = &self.card_embed[uniq_ids[i]];
-                let cemb = &self.count_emb[uniq_ci[i]];
-                for d in 0..D_CARD {
+                let cid = uniq_ids[i];
+                let ci = uniq_ci[i];
+                let emb = &self.card_embed[cid * d_card..(cid + 1) * d_card];
+                let cemb = &self.count_emb[ci * d_card..(ci + 1) * d_card];
+                for d in 0..d_card {
                     pma_dst[d] += w * (emb[d] + cemb[d]);
                 }
             }
         }
 
-        // 96..144: undrawn_mean
-        self.pool_card_mean(&seat_cards[CARD_BINS_V4..2 * CARD_BINS_V4], &mut dst[D_CARD * 2..D_CARD * 3]);
-        // 144..192: dismissed_mean
-        self.pool_card_mean(&seat_cards[2 * CARD_BINS_V4..3 * CARD_BINS_V4], &mut dst[D_CARD * 3..D_CARD * 4]);
-        // 192..240: grid_face_up_mean
-        self.pool_card_mean(&seat_cards[3 * CARD_BINS_V4..4 * CARD_BINS_V4], &mut dst[D_CARD * 4..D_CARD * 5]);
-        // 240..272: seat_scalars[32]
-        dst[D_CARD * 5..SEAT_IN_DIM].copy_from_slice(seat_scalars);
+        // 2*d_card..3*d_card: undrawn_mean
+        self.pool_card_mean(
+            &seat_cards[CARD_BINS_V4..2 * CARD_BINS_V4],
+            &mut dst[d_card * 2..d_card * 3],
+        );
+        // 3*d_card..4*d_card: dismissed_mean
+        self.pool_card_mean(
+            &seat_cards[2 * CARD_BINS_V4..3 * CARD_BINS_V4],
+            &mut dst[d_card * 3..d_card * 4],
+        );
+        // 4*d_card..5*d_card: grid_face_up_mean
+        self.pool_card_mean(
+            &seat_cards[3 * CARD_BINS_V4..4 * CARD_BINS_V4],
+            &mut dst[d_card * 4..d_card * 5],
+        );
+        // 5*d_card..seat_in_dim: seat_scalars[32]
+        dst[d_card * 5..seat_in_dim].copy_from_slice(seat_scalars);
     }
 
     #[inline]
     fn pool_card_mean(&self, counts: &[u8], dst: &mut [f32]) {
+        let d_card = self.cfg.d_card;
+        debug_assert_eq!(dst.len(), d_card);
         dst.fill(0.0);
         let mut total = 0u32;
         for c in 0..CARD_BINS_V4 {
@@ -1940,8 +2169,8 @@ impl PolicyValueNetV4 {
             }
             total += cnt as u32;
             let cf = cnt as f32;
-            let emb = &self.card_embed[c];
-            for d in 0..D_CARD {
+            let emb = &self.card_embed[c * d_card..(c + 1) * d_card];
+            for d in 0..d_card {
                 dst[d] += cf * emb[d];
             }
         }
@@ -1954,6 +2183,7 @@ impl PolicyValueNetV4 {
     }
 
     /// Computes subphase-gated policy logits (`NUM_ACTIONS_V4 = 147`) for sample `b`.
+    #[allow(clippy::too_many_arguments)]
     fn compute_policy_logits(
         &self,
         obs: &ObsV4,
@@ -1964,9 +2194,15 @@ impl PolicyValueNetV4 {
         mkt_meta: &[(usize, usize)],
         mkt_start: usize,
         mkt_end: usize,
+        q_tok: &mut [f32],
+        q_card: &mut [f32],
         out_logits: &mut [f32; NUM_ACTIONS_V4],
     ) {
         out_logits.fill(INACTIVE_LOGIT);
+        let d_card = self.cfg.d_card;
+        let d_tok = self.cfg.d_tok;
+        let inv_sqrt_d_card = self.cfg.inv_sqrt_d_card();
+        let inv_sqrt_d_tok = self.cfg.inv_sqrt_d_tok();
 
         // Decode active subphase from global_scalars[12..22] (default to 0=MarketAction if unset).
         let mut subphase = 0usize;
@@ -1983,53 +2219,50 @@ impl PolicyValueNetV4 {
         match subphase {
             0 => {
                 // MarketAction: market hire (0..7) + grid dismiss target (7..67) + pass (146).
-                let mut q_vec = [0.0f32; D_TOK];
-                self.q_mkt.forward_one(h_trunk, &mut q_vec);
+                self.q_mkt.forward_one(h_trunk, q_tok);
                 for (k, &(_, m)) in mkt_meta[mkt_start..mkt_end].iter().enumerate() {
-                    let h_m = &tok_buf[(mkt_tok_base + k) * D_TOK..(mkt_tok_base + k + 1) * D_TOK];
+                    let h_m = &tok_buf[(mkt_tok_base + k) * d_tok..(mkt_tok_base + k + 1) * d_tok];
                     out_logits[ACT_MKT_START + m] =
-                        dot(&q_vec, h_m) * INV_SQRT_D_TOK + self.b_mkt[m];
+                        dot(q_tok, h_m) * inv_sqrt_d_tok + self.b_mkt[m];
                 }
-                self.fill_grid_target_logits(obs, h_trunk, out_logits);
+                self.fill_grid_target_logits(obs, h_trunk, q_card, out_logits);
                 self.head_pass
                     .forward_one(h_trunk, &mut out_logits[ACT_PASS_V4..ACT_PASS_V4 + 1]);
             }
             1 => {
                 // CrowHire: crow hire (0..7) + pass (146).
-                let mut q_vec = [0.0f32; D_TOK];
-                self.q_crow.forward_one(h_trunk, &mut q_vec);
+                self.q_crow.forward_one(h_trunk, q_tok);
                 for (k, &(_, m)) in mkt_meta[mkt_start..mkt_end].iter().enumerate() {
-                    let h_m = &tok_buf[(mkt_tok_base + k) * D_TOK..(mkt_tok_base + k + 1) * D_TOK];
+                    let h_m = &tok_buf[(mkt_tok_base + k) * d_tok..(mkt_tok_base + k + 1) * d_tok];
                     out_logits[ACT_MKT_START + m] =
-                        dot(&q_vec, h_m) * INV_SQRT_D_TOK + self.b_crow[m];
+                        dot(q_tok, h_m) * inv_sqrt_d_tok + self.b_crow[m];
                 }
                 self.head_pass
                     .forward_one(h_trunk, &mut out_logits[ACT_PASS_V4..ACT_PASS_V4 + 1]);
             }
             2 | 5 | 6 | 9 => {
                 // PantherDismiss, ButterflyDismiss, SkunkDismiss, AlligatorDismiss: grid target (7..67) + pass (146).
-                self.fill_grid_target_logits(obs, h_trunk, out_logits);
+                self.fill_grid_target_logits(obs, h_trunk, q_card, out_logits);
                 self.head_pass
                     .forward_one(h_trunk, &mut out_logits[ACT_PASS_V4..ACT_PASS_V4 + 1]);
             }
             3 => {
                 // RaccoonPile: relative seat (136..136+N) + pass (146).
-                let mut q_vec = [0.0f32; D_TOK];
-                self.q_racc_pile.forward_one(h_trunk, &mut q_vec);
+                self.q_racc_pile.forward_one(h_trunk, q_tok);
                 for s in 0..n_seats {
-                    let h_s = &tok_buf[(tok_start + s) * D_TOK..(tok_start + s + 1) * D_TOK];
-                    out_logits[ACT_RACC_PILE_START + s] = dot(&q_vec, h_s) * INV_SQRT_D_TOK;
+                    let h_s = &tok_buf[(tok_start + s) * d_tok..(tok_start + s + 1) * d_tok];
+                    out_logits[ACT_RACC_PILE_START + s] = dot(q_tok, h_s) * inv_sqrt_d_tok;
                 }
                 self.head_pass
                     .forward_one(h_trunk, &mut out_logits[ACT_PASS_V4..ACT_PASS_V4 + 1]);
             }
             4 => {
                 // RaccoonCard: card-bilinear (67..127) + pass (146).
-                let mut q_vec = [0.0f32; D_CARD];
-                self.q_racc_card.forward_one(h_trunk, &mut q_vec);
+                self.q_racc_card.forward_one(h_trunk, q_card);
                 for c in 0..CARD_BINS_V4 {
+                    let emb = &self.card_embed[c * d_card..(c + 1) * d_card];
                     out_logits[ACT_RACC_CARD_START + c] =
-                        dot(&q_vec, &self.card_embed[c]) * INV_SQRT_D_CARD + self.b_racc_card[c];
+                        dot(q_card, emb) * inv_sqrt_d_card + self.b_racc_card[c];
                 }
                 self.head_pass
                     .forward_one(h_trunk, &mut out_logits[ACT_PASS_V4..ACT_PASS_V4 + 1]);
@@ -2041,11 +2274,10 @@ impl PolicyValueNetV4 {
             }
             8 => {
                 // PigPlacement: relative seat (127..127+N) + toon deck (135).
-                let mut q_vec = [0.0f32; D_TOK];
-                self.q_pig.forward_one(h_trunk, &mut q_vec);
+                self.q_pig.forward_one(h_trunk, q_tok);
                 for s in 0..n_seats {
-                    let h_s = &tok_buf[(tok_start + s) * D_TOK..(tok_start + s + 1) * D_TOK];
-                    out_logits[ACT_PIG_START + s] = dot(&q_vec, h_s) * INV_SQRT_D_TOK;
+                    let h_s = &tok_buf[(tok_start + s) * d_tok..(tok_start + s + 1) * d_tok];
+                    out_logits[ACT_PIG_START + s] = dot(q_tok, h_s) * inv_sqrt_d_tok;
                 }
                 self.head_pig_toon
                     .forward_one(h_trunk, &mut out_logits[ACT_PIG_TOON..ACT_PIG_TOON + 1]);
@@ -2059,14 +2291,17 @@ impl PolicyValueNetV4 {
         &self,
         obs: &ObsV4,
         h_trunk: &[f32],
+        q_grid: &mut [f32],
         out_logits: &mut [f32; NUM_ACTIONS_V4],
     ) {
-        let mut q_grid = [0.0f32; D_CARD];
-        self.q_grid.forward_one(h_trunk, &mut q_grid);
+        let d_card = self.cfg.d_card;
+        let inv_sqrt_d_card = self.cfg.inv_sqrt_d_card();
+        self.q_grid.forward_one(h_trunk, q_grid);
         let mut w_dis = [0.0f32; F_DISMISS_V4];
         self.w_dis.forward_one(h_trunk, &mut w_dis);
         for c in 0..CARD_BINS_V4 {
-            out_logits[ACT_GRID_START + c] = dot(&q_grid, &self.card_embed[c]) * INV_SQRT_D_CARD
+            let emb = &self.card_embed[c * d_card..(c + 1) * d_card];
+            out_logits[ACT_GRID_START + c] = dot(q_grid, emb) * inv_sqrt_d_card
                 + self.b_grid[c]
                 + dot(&w_dis, &obs.obs_dismiss[c * F_DISMISS_V4..(c + 1) * F_DISMISS_V4]);
         }
@@ -2093,17 +2328,21 @@ impl PolicyValueNetV4 {
         }
 
         let (total_seats, _) = self.forward_backbone(obs, scratch);
+        let d_card = self.cfg.d_card;
+        let d_tok = self.cfg.d_tok;
+        let d_trunk = self.cfg.d_trunk;
+        let d_v = self.cfg.d_v;
 
         // Batched V_dec head: vc = v_dec_wc(h_trunk), vs = v_dec_ws(seat_tok_pack).
         self.v_dec_wc.forward_batch(
-            &scratch.h_trunk[..batch_size * D_TRUNK],
-            &mut scratch.vc_all[..batch_size * D_V],
+            &scratch.h_trunk[..batch_size * d_trunk],
+            &mut scratch.vc_all[..batch_size * d_v],
             batch_size,
         );
         if total_seats > 0 {
             self.v_dec_ws.forward_batch(
-                &scratch.seat_tok_pack[..total_seats * D_TOK],
-                &mut scratch.vs_all[..total_seats * D_V],
+                &scratch.seat_tok_pack[..total_seats * d_tok],
+                &mut scratch.vs_all[..total_seats * d_v],
                 total_seats,
             );
         }
@@ -2115,20 +2354,20 @@ impl PolicyValueNetV4 {
             let s0 = scratch.sample_seat_starts[b];
             let s1 = scratch.sample_seat_starts[b + 1];
             let n_s = s1 - s0;
-            let vc = &scratch.vc_all[b * D_V..(b + 1) * D_V];
+            let vc = &scratch.vc_all[b * d_v..(b + 1) * d_v];
 
             let mut v_logits = [f32::NEG_INFINITY; MAX_PLAYERS];
             for k in 0..n_s {
-                let vs = &scratch.vs_all[(s0 + k) * D_V..(s0 + k + 1) * D_V];
+                let vs = &scratch.vs_all[(s0 + k) * d_v..(s0 + k + 1) * d_v];
                 let mut acc = v_dec_b;
-                for d in 0..D_V {
+                for d in 0..d_v {
                     acc += v_dec_w[d] * silu(vs[d] + vc[d]);
                 }
                 v_logits[k] = acc;
             }
             masked_softmax_prefix(&v_logits, n_s, &mut out_v_dec[b]);
 
-            let h_trunk = &scratch.h_trunk[b * D_TRUNK..(b + 1) * D_TRUNK];
+            let h_trunk = &scratch.h_trunk[b * d_trunk..(b + 1) * d_trunk];
             let tok_start = scratch.sample_tok_starts[b];
             let m0 = scratch.sample_mkt_starts[b];
             let m1 = scratch.sample_mkt_starts[b + 1];
@@ -2141,6 +2380,8 @@ impl PolicyValueNetV4 {
                 &scratch.mkt_meta,
                 m0,
                 m1,
+                &mut scratch.q_tok[..d_tok],
+                &mut scratch.q_card[..d_card],
                 &mut out_logits[b],
             );
         }
@@ -2162,18 +2403,21 @@ impl PolicyValueNetV4 {
         }
 
         let (total_seats, _) = self.forward_backbone(obs, scratch);
+        let d_tok = self.cfg.d_tok;
+        let d_trunk = self.cfg.d_trunk;
+        let d_v = self.cfg.d_v;
 
         match &self.v_after_head {
             VAfterHeadV4::Standard { ws, wc, out } => {
                 wc.forward_batch(
-                    &scratch.h_trunk[..batch_size * D_TRUNK],
-                    &mut scratch.vc_all[..batch_size * D_V],
+                    &scratch.h_trunk[..batch_size * d_trunk],
+                    &mut scratch.vc_all[..batch_size * d_v],
                     batch_size,
                 );
                 if total_seats > 0 {
                     ws.forward_batch(
-                        &scratch.seat_tok_pack[..total_seats * D_TOK],
-                        &mut scratch.vs_all[..total_seats * D_V],
+                        &scratch.seat_tok_pack[..total_seats * d_tok],
+                        &mut scratch.vs_all[..total_seats * d_v],
                         total_seats,
                     );
                 }
@@ -2184,13 +2428,13 @@ impl PolicyValueNetV4 {
                     let s0 = scratch.sample_seat_starts[b];
                     let s1 = scratch.sample_seat_starts[b + 1];
                     let n_s = s1 - s0;
-                    let vc = &scratch.vc_all[b * D_V..(b + 1) * D_V];
+                    let vc = &scratch.vc_all[b * d_v..(b + 1) * d_v];
 
                     let mut v_logits = [f32::NEG_INFINITY; MAX_PLAYERS];
                     for k in 0..n_s {
-                        let vs = &scratch.vs_all[(s0 + k) * D_V..(s0 + k + 1) * D_V];
+                        let vs = &scratch.vs_all[(s0 + k) * d_v..(s0 + k + 1) * d_v];
                         let mut acc = b_out;
-                        for d in 0..D_V {
+                        for d in 0..d_v {
                             acc += w_out[d] * silu(vs[d] + vc[d]);
                         }
                         v_logits[k] = acc;
@@ -2200,41 +2444,41 @@ impl PolicyValueNetV4 {
             }
             VAfterHeadV4::PmfMixture { ws, wc, pmf, res, pi } => {
                 wc.forward_batch(
-                    &scratch.h_trunk[..batch_size * D_TRUNK],
-                    &mut scratch.vc_all[..batch_size * D_V],
+                    &scratch.h_trunk[..batch_size * d_trunk],
+                    &mut scratch.vc_all[..batch_size * d_v],
                     batch_size,
                 );
                 pi.forward_batch(
-                    &scratch.h_trunk[..batch_size * D_TRUNK],
+                    &scratch.h_trunk[..batch_size * d_trunk],
                     &mut scratch.pi_all[..batch_size * V_AFTER_PMF_MODES],
                     batch_size,
                 );
                 if total_seats > 0 {
                     ws.forward_batch(
-                        &scratch.seat_tok_pack[..total_seats * D_TOK],
-                        &mut scratch.vs_all[..total_seats * D_V],
+                        &scratch.seat_tok_pack[..total_seats * d_tok],
+                        &mut scratch.vs_all[..total_seats * d_v],
                         total_seats,
                     );
                     // Compute z = silu(vs + vc) per active seat.
                     for b in 0..batch_size {
                         let s0 = scratch.sample_seat_starts[b];
                         let s1 = scratch.sample_seat_starts[b + 1];
-                        let vc = &scratch.vc_all[b * D_V..(b + 1) * D_V];
+                        let vc = &scratch.vc_all[b * d_v..(b + 1) * d_v];
                         for idx in s0..s1 {
-                            let vs = &scratch.vs_all[idx * D_V..(idx + 1) * D_V];
-                            let z = &mut scratch.pmf_z_buf[idx * D_V..(idx + 1) * D_V];
-                            for d in 0..D_V {
+                            let vs = &scratch.vs_all[idx * d_v..(idx + 1) * d_v];
+                            let z = &mut scratch.pmf_z_buf[idx * d_v..(idx + 1) * d_v];
+                            for d in 0..d_v {
                                 z[d] = silu(vs[d] + vc[d]);
                             }
                         }
                     }
                     pmf.forward_batch(
-                        &scratch.pmf_z_buf[..total_seats * D_V],
+                        &scratch.pmf_z_buf[..total_seats * d_v],
                         &mut scratch.pmf_logits_all[..total_seats * V_AFTER_PMF_OUT],
                         total_seats,
                     );
                     res.forward_batch(
-                        &scratch.pmf_z_buf[..total_seats * D_V],
+                        &scratch.pmf_z_buf[..total_seats * d_v],
                         &mut scratch.res_all[..total_seats],
                         total_seats,
                     );
@@ -2304,6 +2548,16 @@ impl PolicyValueNetV4 {
         let mut v_after = [[0.0f32; MAX_PLAYERS]; 1];
         self.forward_v_after_batch(core::slice::from_ref(obs), scratch, &mut v_after);
         v_after[0]
+    }
+
+    /// Single-sample forward pass alias (matches `forward`).
+    #[inline]
+    pub fn forward_with_scratch(
+        &self,
+        obs: &ObsV4,
+        scratch: &mut NnScratchV4,
+    ) -> ([f32; NUM_ACTIONS_V4], [f32; MAX_PLAYERS]) {
+        self.forward(obs, scratch)
     }
 }
 
@@ -2568,5 +2822,102 @@ mod tests {
         for s in 0..3 {
             assert!((p0[s] - 1.0 / 3.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn ftn4_large_roundtrip_and_forward_with_auto_resize_scratch() {
+        let cfg = Ftn4Config::large();
+        cfg.validate().expect("FTN4-Large config must be valid");
+        assert_eq!(cfg.d_card % 4, 0);
+        assert_eq!(cfg.d_tok % 4, 0);
+        assert_eq!(cfg.d_tok % cfg.attn_heads, 0);
+        assert_eq!(cfg.ffn_dim % 4, 0);
+        assert_eq!(cfg.d_trunk % 4, 0);
+        assert_eq!(cfg.d_v % 4, 0);
+
+        let obs_list = [
+            make_synthetic_obs(701, 2, 5, false, false),
+            make_synthetic_obs(702, 4, 7, false, false),
+            make_synthetic_obs(703, 4, 7, true, true),
+        ];
+
+        for variant in [FTN4_ARCH_STANDARD, FTN4_ARCH_PMF_MIXTURE] {
+            let expected_params = expected_param_count(&cfg, variant).unwrap();
+            assert!(
+                (2_400_000..=3_200_000).contains(&expected_params),
+                "unexpected FTN4-Large param count: {expected_params}"
+            );
+
+            let net = PolicyValueNetV4::new_deterministic_with_config(
+                3030 + variant as u64,
+                variant,
+                cfg,
+            )
+            .unwrap();
+            assert_eq!(net.config(), cfg);
+            assert_eq!(net.param_count(), expected_params);
+
+            let bytes = net.to_bytes();
+            assert_eq!(bytes.len(), FTN4_HEADER_BYTES + expected_params * 2);
+
+            let loaded = PolicyValueNetV4::from_bytes(&bytes).expect("FTN4-Large load must succeed");
+            assert_eq!(loaded.config(), cfg);
+            assert_eq!(loaded.arch_variant(), variant);
+            assert_eq!(loaded.param_count(), expected_params);
+            assert_eq!(loaded.to_bytes(), bytes, "FTN4-Large f16 round-trip must be idempotent");
+
+            // Base-default scratch must auto-resize seamlessly for FTN4-Large.
+            let mut auto_scratch = NnScratchV4::new(4);
+            assert_eq!(auto_scratch.config(), Ftn4Config::base());
+            let (s_logits, s_v_dec) = loaded.forward_with_scratch(&obs_list[0], &mut auto_scratch);
+            assert_eq!(auto_scratch.config(), cfg);
+            let s_v_after = loaded.forward_v_after(&obs_list[2], &mut auto_scratch);
+
+            let mut sized_scratch = NnScratchV4::new_for_net(&loaded, 4);
+            let mut b_logits = [[0.0f32; NUM_ACTIONS_V4]; 3];
+            let mut b_v_dec = [[0.0f32; MAX_PLAYERS]; 3];
+            let mut b_v_after = [[0.0f32; MAX_PLAYERS]; 3];
+            loaded.forward_batch(&obs_list, &mut sized_scratch, &mut b_logits, &mut b_v_dec);
+            loaded.forward_v_after_batch(&obs_list, &mut sized_scratch, &mut b_v_after);
+
+            for a in 0..NUM_ACTIONS_V4 {
+                assert!(s_logits[a].is_finite());
+                assert!((s_logits[a] - b_logits[0][a]).abs() < 1e-5);
+            }
+            let sum_dec: f32 = s_v_dec.iter().sum();
+            let sum_after: f32 = s_v_after.iter().sum();
+            assert!((sum_dec - 1.0).abs() < 1e-5, "large v_dec sum={sum_dec}");
+            assert!((sum_after - 1.0).abs() < 1e-5, "large v_after sum={sum_after}");
+            for k in 0..2 {
+                assert!((s_v_dec[k] - b_v_dec[0][k]).abs() < 1e-5);
+            }
+            for k in 0..4 {
+                assert!((s_v_after[k] - b_v_after[2][k]).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn ftn4_backward_compat_existing_880k_checkpoint_if_present() {
+        let rel = ".scratch/kaggle/out_wave1_f4_arms12/wave1_f4_arms12/arm2_full_agae/latest.bin";
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let ckpt_path = repo_root.join(rel);
+        if !ckpt_path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(&ckpt_path).expect("read existing 880K FTN4 checkpoint");
+        let net = PolicyValueNetV4::from_bytes(&bytes).expect("existing 880K FTN4 checkpoint must load");
+        assert_eq!(net.config(), Ftn4Config::base());
+        assert_eq!(net.param_count(), FTN4_EXPECTED_PARAMS_V0);
+        let obs = make_synthetic_obs(42, 4, 7, false, false);
+        let mut scratch = NnScratchV4::new_for_net(&net, 1);
+        let (logits, v_dec) = net.forward_with_scratch(&obs, &mut scratch);
+        let v_after = net.forward_v_after(&obs, &mut scratch);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        assert!((v_dec.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!((v_after.iter().sum::<f32>() - 1.0).abs() < 1e-5);
     }
 }

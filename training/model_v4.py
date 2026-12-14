@@ -84,10 +84,187 @@ INV_SQRT_48 = 1.0 / math.sqrt(float(D_CARD_V4))
 INV_SQRT_64 = 1.0 / math.sqrt(float(D_TOK_V4))
 INV_SQRT_16 = 1.0 / math.sqrt(float(D_HEAD_V4))
 
-# Exact parameter counts matching ftn4-wire-contract.md §4
+# Exact parameter counts matching ftn4-wire-contract.md §4 (base scale)
 # (includes scalar bias on v_dec_out and v_after_out per §4 item 6)
 EXPECTED_V4_PARAMS_VAR0 = 879_856
 EXPECTED_V4_PARAMS_VAR1 = 886_867
+
+FTN4_SCALE_PRESETS: Dict[str, Dict[str, int]] = {
+    "base": {
+        "d_card": D_CARD_V4,
+        "d_tok": D_TOK_V4,
+        "attn_layers": ATTN_LAYERS_V4,
+        "attn_heads": ATTN_HEADS_V4,
+        "ffn_dim": FFN_DIM_V4,
+        "d_trunk": D_TRUNK_V4,
+        "res_blocks": RES_BLOCKS_V4,
+        "d_v": D_V_V4,
+    },
+    "large": {
+        "d_card": 64,
+        "d_tok": 96,
+        "attn_layers": 3,
+        "attn_heads": 6,
+        "ffn_dim": 256,
+        "d_trunk": 384,
+        "res_blocks": 6,
+        "d_v": 96,
+    },
+}
+
+
+def ftn4_config_for_scale(model_scale: str = "base") -> Dict[str, int]:
+    if model_scale not in FTN4_SCALE_PRESETS:
+        raise ValueError(
+            f"Unsupported FTN4 model_scale {model_scale!r} (expected one of {sorted(FTN4_SCALE_PRESETS)})"
+        )
+    return dict(FTN4_SCALE_PRESETS[model_scale])
+
+
+def validate_ftn4_dims(
+    *,
+    d_card: int,
+    d_tok: int,
+    attn_layers: int,
+    attn_heads: int,
+    ffn_dim: int,
+    d_trunk: int,
+    res_blocks: int,
+    d_v: int,
+) -> None:
+    for name, val in (
+        ("d_card", d_card),
+        ("d_tok", d_tok),
+        ("ffn_dim", ffn_dim),
+        ("d_trunk", d_trunk),
+        ("d_v", d_v),
+    ):
+        if val <= 0 or val % 4 != 0:
+            raise ValueError(f"FTN4 {name} must be a positive multiple of 4, got {val}")
+    if attn_layers <= 0 or attn_layers > 0xFFFF:
+        raise ValueError(f"FTN4 attn_layers out of range: {attn_layers}")
+    if attn_heads <= 0 or attn_heads > 0xFFFF:
+        raise ValueError(f"FTN4 attn_heads out of range: {attn_heads}")
+    if d_tok % attn_heads != 0:
+        raise ValueError(f"FTN4 d_tok ({d_tok}) must be divisible by attn_heads ({attn_heads})")
+    if res_blocks < 0 or res_blocks > 0xFFFF:
+        raise ValueError(f"FTN4 res_blocks out of range: {res_blocks}")
+    if d_v > 0xFFFF:
+        raise ValueError(f"FTN4 d_v out of u16 range: {d_v}")
+
+
+def expected_ftn4_param_count(
+    arch_variant: int = 0,
+    *,
+    d_card: int = D_CARD_V4,
+    d_tok: int = D_TOK_V4,
+    attn_layers: int = ATTN_LAYERS_V4,
+    attn_heads: int = ATTN_HEADS_V4,
+    ffn_dim: int = FFN_DIM_V4,
+    d_trunk: int = D_TRUNK_V4,
+    res_blocks: int = RES_BLOCKS_V4,
+    d_v: int = D_V_V4,
+) -> int:
+    if arch_variant not in (0, 1):
+        raise ValueError(f"Unsupported FTN4 arch_variant: {arch_variant}")
+    validate_ftn4_dims(
+        d_card=d_card,
+        d_tok=d_tok,
+        attn_layers=attn_layers,
+        attn_heads=attn_heads,
+        ffn_dim=ffn_dim,
+        d_trunk=d_trunk,
+        res_blocks=res_blocks,
+        d_v=d_v,
+    )
+    seat_in = 5 * d_card + F_SEAT_SCALARS_V4
+    mkt_in = d_card + F_MKT_SCALARS_V4
+    trunk_in = 5 * d_tok + d_card + F_GLOBAL_SCALARS_V4
+
+    p_card = CARD_BINS_V4 * d_card + 4 * d_card + d_card
+    p_seat = (seat_in * d_tok + d_tok) + 2 * d_tok + (d_tok * d_tok + d_tok) + 2 * d_tok + MAX_PLAYERS * d_tok
+    p_mkt = (mkt_in * d_tok + d_tok) + 2 * d_tok + (d_tok * d_tok + d_tok) + 2 * d_tok + MARKET_SLOTS_V4 * d_tok
+    p_attn_layer = (
+        2 * d_tok
+        + (d_tok * (3 * d_tok) + 3 * d_tok)
+        + (d_tok * d_tok + d_tok)
+        + 2 * d_tok
+        + (d_tok * ffn_dim + ffn_dim)
+        + (ffn_dim * d_tok + d_tok)
+    )
+    p_attn = attn_layers * p_attn_layer
+    p_res_blk = 2 * d_trunk + (d_trunk * d_trunk + d_trunk) * 2
+    p_trunk = (
+        (trunk_in * d_trunk + d_trunk)
+        + (MODE_DIM_V4 * FILM_HID_V4 + FILM_HID_V4)
+        + (FILM_HID_V4 * (2 * d_trunk) + 2 * d_trunk)
+        + res_blocks * p_res_blk
+        + 2 * d_trunk
+    )
+    p_v_dec = (d_tok * d_v) + (d_trunk * d_v + d_v) + (d_v + 1)
+    if arch_variant == 0:
+        p_v_after = (d_tok * d_v) + (d_trunk * d_v + d_v) + (d_v + 1)
+    else:
+        pmf_out = HORIZON_MODES_V4 * HORIZON_PMF_BINS_V4
+        p_v_after = (
+            (d_tok * d_v)
+            + (d_trunk * d_v + d_v)
+            + (d_v * pmf_out + pmf_out)
+            + (d_v + 1)
+            + (d_trunk * HORIZON_MODES_V4 + HORIZON_MODES_V4)
+        )
+    p_pol = (
+        (d_trunk * d_tok + d_tok)
+        + MARKET_SLOTS_V4
+        + (d_trunk * d_tok + d_tok)
+        + MARKET_SLOTS_V4
+        + (d_trunk * d_card + d_card)
+        + CARD_BINS_V4
+        + (d_trunk * F_DISMISS_V4 + F_DISMISS_V4)
+        + (d_trunk * d_card + d_card)
+        + CARD_BINS_V4
+        + (d_trunk * d_tok + d_tok)
+        + (d_trunk + 1)
+        + (d_trunk * d_tok + d_tok)
+        + (d_trunk * 2 + 2)
+        + (d_trunk + 1)
+    )
+    return p_card + p_seat + p_mkt + p_attn + p_trunk + p_v_dec + p_v_after + p_pol
+
+
+def infer_ftn4_dims_from_state_dict(
+    state_dict: Dict[str, torch.Tensor],
+    default_attn_heads: Optional[int] = None,
+) -> Dict[str, int]:
+    """Infer dynamic FTN4 architecture dims from a PyTorch state_dict."""
+    d_card = int(state_dict["card_id_emb"].shape[1])
+    d_tok = int(state_dict["seat_order_emb"].shape[1])
+    attn_layers = sum(
+        1 for k in state_dict if k.startswith("attn_blocks.") and k.endswith(".attn_o.weight")
+    )
+    ffn_dim = int(state_dict["attn_blocks.0.ffn_fc1.weight"].shape[0])
+    d_trunk = int(state_dict["trunk_in_fc.weight"].shape[0])
+    res_blocks = sum(
+        1 for k in state_dict if k.startswith("res_blocks.") and k.endswith(".fc1.weight")
+    )
+    d_v = int(state_dict["v_dec_ws.weight"].shape[0])
+    if default_attn_heads is not None and d_tok % default_attn_heads == 0:
+        attn_heads = int(default_attn_heads)
+    elif d_tok % 16 == 0:
+        attn_heads = d_tok // 16
+    else:
+        attn_heads = ATTN_HEADS_V4
+    return {
+        "d_card": d_card,
+        "d_tok": d_tok,
+        "attn_layers": attn_layers,
+        "attn_heads": attn_heads,
+        "ffn_dim": ffn_dim,
+        "d_trunk": d_trunk,
+        "res_blocks": res_blocks,
+        "d_v": d_v,
+    }
+
 
 InferenceTensorEntry = Tuple[str, torch.Tensor]
 
@@ -233,33 +410,44 @@ def compute_exact_tie_splitting_win_probs(
 
 
 class JointAttnBlockV4(nn.Module):
-    """Pre-LN 4-head Joint Seat-Market Attention + SiLU FFN (64 -> 128 -> 64)."""
+    """Pre-LN multi-head Joint Seat-Market Attention + SiLU FFN."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        d_tok: int = D_TOK_V4,
+        attn_heads: int = ATTN_HEADS_V4,
+        ffn_dim: int = FFN_DIM_V4,
+    ) -> None:
         super().__init__()
-        self.attn_ln = nn.LayerNorm(D_TOK_V4, eps=LN_EPS)
-        self.attn_qkv = nn.Linear(D_TOK_V4, D_TOK_V4 * 3, bias=True)
-        self.attn_o = nn.Linear(D_TOK_V4, D_TOK_V4, bias=True)
-        self.ffn_ln = nn.LayerNorm(D_TOK_V4, eps=LN_EPS)
-        self.ffn_fc1 = nn.Linear(D_TOK_V4, FFN_DIM_V4, bias=True)
-        self.ffn_fc2 = nn.Linear(FFN_DIM_V4, D_TOK_V4, bias=True)
+        if d_tok % attn_heads != 0:
+            raise ValueError(f"d_tok ({d_tok}) must be divisible by attn_heads ({attn_heads})")
+        self.d_tok = int(d_tok)
+        self.attn_heads = int(attn_heads)
+        self.d_head = self.d_tok // self.attn_heads
+        self.inv_sqrt_d_head = 1.0 / math.sqrt(float(self.d_head))
+        self.attn_ln = nn.LayerNorm(self.d_tok, eps=LN_EPS)
+        self.attn_qkv = nn.Linear(self.d_tok, self.d_tok * 3, bias=True)
+        self.attn_o = nn.Linear(self.d_tok, self.d_tok, bias=True)
+        self.ffn_ln = nn.LayerNorm(self.d_tok, eps=LN_EPS)
+        self.ffn_fc1 = nn.Linear(self.d_tok, int(ffn_dim), bias=True)
+        self.ffn_fc2 = nn.Linear(int(ffn_dim), self.d_tok, bias=True)
 
     def forward(self, x: torch.Tensor, tok_mask: torch.Tensor) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
         u = self.attn_ln(x)
         qkv = self.attn_qkv(u)
         q, k, v = qkv.chunk(3, dim=-1)
-        q = q.view(bsz, seq_len, ATTN_HEADS_V4, D_HEAD_V4).transpose(1, 2)
-        k = k.view(bsz, seq_len, ATTN_HEADS_V4, D_HEAD_V4).transpose(1, 2)
-        v = v.view(bsz, seq_len, ATTN_HEADS_V4, D_HEAD_V4).transpose(1, 2)
+        q = q.view(bsz, seq_len, self.attn_heads, self.d_head).transpose(1, 2)
+        k = k.view(bsz, seq_len, self.attn_heads, self.d_head).transpose(1, 2)
+        v = v.view(bsz, seq_len, self.attn_heads, self.d_head).transpose(1, 2)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) * INV_SQRT_16
+        scores = torch.matmul(q, k.transpose(-2, -1)) * self.inv_sqrt_d_head
         key_mask = tok_mask[:, None, None, :]
         scores = scores.float().masked_fill(~key_mask, float("-inf"))
         attn_w = torch.softmax(scores, dim=-1)
         attn_w = torch.where(key_mask, attn_w, torch.zeros_like(attn_w)).to(v.dtype)
 
-        ctx = torch.matmul(attn_w, v).transpose(1, 2).contiguous().view(bsz, seq_len, D_TOK_V4)
+        ctx = torch.matmul(attn_w, v).transpose(1, 2).contiguous().view(bsz, seq_len, self.d_tok)
         x = x + self.attn_o(ctx)
         x = x + self.ffn_fc2(F.silu(self.ffn_fc1(self.ffn_ln(x))))
         return x
@@ -285,13 +473,51 @@ class PolicyValueNetV4(nn.Module):
         self,
         use_horizon_mixture: bool = False,
         static_card_props: Optional[torch.Tensor] = None,
+        model_scale: str = "base",
+        *,
+        d_card: Optional[int] = None,
+        d_tok: Optional[int] = None,
+        attn_layers: Optional[int] = None,
+        attn_heads: Optional[int] = None,
+        ffn_dim: Optional[int] = None,
+        d_trunk: Optional[int] = None,
+        res_blocks: Optional[int] = None,
+        d_v: Optional[int] = None,
     ) -> None:
         super().__init__()
+        preset = ftn4_config_for_scale(model_scale)
+        self.model_scale = str(model_scale)
+        self.d_card = int(preset["d_card"] if d_card is None else d_card)
+        self.d_tok = int(preset["d_tok"] if d_tok is None else d_tok)
+        self.attn_layers = int(preset["attn_layers"] if attn_layers is None else attn_layers)
+        self.attn_heads = int(preset["attn_heads"] if attn_heads is None else attn_heads)
+        self.ffn_dim = int(preset["ffn_dim"] if ffn_dim is None else ffn_dim)
+        self.d_trunk = int(preset["d_trunk"] if d_trunk is None else d_trunk)
+        self.num_res_blocks = int(preset["res_blocks"] if res_blocks is None else res_blocks)
+        self.d_v = int(preset["d_v"] if d_v is None else d_v)
+
+        validate_ftn4_dims(
+            d_card=self.d_card,
+            d_tok=self.d_tok,
+            attn_layers=self.attn_layers,
+            attn_heads=self.attn_heads,
+            ffn_dim=self.ffn_dim,
+            d_trunk=self.d_trunk,
+            res_blocks=self.num_res_blocks,
+            d_v=self.d_v,
+        )
+        self.d_head = self.d_tok // self.attn_heads
+        self.seat_in_dim = 5 * self.d_card + F_SEAT_SCALARS_V4
+        self.mkt_in_dim = self.d_card + F_MKT_SCALARS_V4
+        self.trunk_in_dim = 5 * self.d_tok + self.d_card + F_GLOBAL_SCALARS_V4
+        self.inv_sqrt_d_card = 1.0 / math.sqrt(float(self.d_card))
+        self.inv_sqrt_d_tok = 1.0 / math.sqrt(float(self.d_tok))
+
         self.use_horizon_mixture = bool(use_horizon_mixture)
         self.arch_variant = 1 if self.use_horizon_mixture else 0
 
         # 1. CardEmbed + PMA-1
-        self.card_id_emb = nn.Parameter(torch.zeros(CARD_BINS_V4, D_CARD_V4))
+        self.card_id_emb = nn.Parameter(torch.zeros(CARD_BINS_V4, self.d_card))
         if static_card_props is not None:
             props = torch.as_tensor(static_card_props, dtype=torch.float32)
             if props.shape != (CARD_BINS_V4, STATIC_CARD_PROPS_DIM_V4):
@@ -299,84 +525,89 @@ class PolicyValueNetV4(nn.Module):
                     f"static_card_props shape must be {(CARD_BINS_V4, STATIC_CARD_PROPS_DIM_V4)}, got {tuple(props.shape)}"
                 )
             self.register_buffer("static_card_props", props.clone())
-            self.prop_proj: Optional[nn.Linear] = nn.Linear(STATIC_CARD_PROPS_DIM_V4, D_CARD_V4, bias=True)
+            self.prop_proj: Optional[nn.Linear] = nn.Linear(STATIC_CARD_PROPS_DIM_V4, self.d_card, bias=True)
         else:
             self.register_buffer("static_card_props", None)
             self.prop_proj = None
 
-        self.count_emb = nn.Parameter(torch.zeros(4, D_CARD_V4))
-        self.pma_q = nn.Parameter(torch.zeros(D_CARD_V4))
+        self.count_emb = nn.Parameter(torch.zeros(4, self.d_card))
+        self.pma_q = nn.Parameter(torch.zeros(self.d_card))
 
-        # 2. SeatEncoder (272 -> 64 -> 64) + seat_order_emb [8, 64]
-        self.seat_fc1 = nn.Linear(SEAT_IN_DIM_V4, D_TOK_V4, bias=True)
-        self.seat_ln1 = nn.LayerNorm(D_TOK_V4, eps=LN_EPS)
-        self.seat_fc2 = nn.Linear(D_TOK_V4, D_TOK_V4, bias=True)
-        self.seat_ln2 = nn.LayerNorm(D_TOK_V4, eps=LN_EPS)
-        self.seat_order_emb = nn.Parameter(torch.zeros(MAX_PLAYERS, D_TOK_V4))
+        # 2. SeatEncoder + seat_order_emb [8, d_tok]
+        self.seat_fc1 = nn.Linear(self.seat_in_dim, self.d_tok, bias=True)
+        self.seat_ln1 = nn.LayerNorm(self.d_tok, eps=LN_EPS)
+        self.seat_fc2 = nn.Linear(self.d_tok, self.d_tok, bias=True)
+        self.seat_ln2 = nn.LayerNorm(self.d_tok, eps=LN_EPS)
+        self.seat_order_emb = nn.Parameter(torch.zeros(MAX_PLAYERS, self.d_tok))
 
-        # 3. MarketEncoder (64 -> 64 -> 64) + mkt_slot_emb [7, 64]
-        self.mkt_fc1 = nn.Linear(MKT_IN_DIM_V4, D_TOK_V4, bias=True)
-        self.mkt_ln1 = nn.LayerNorm(D_TOK_V4, eps=LN_EPS)
-        self.mkt_fc2 = nn.Linear(D_TOK_V4, D_TOK_V4, bias=True)
-        self.mkt_ln2 = nn.LayerNorm(D_TOK_V4, eps=LN_EPS)
-        self.mkt_slot_emb = nn.Parameter(torch.zeros(MARKET_SLOTS_V4, D_TOK_V4))
+        # 3. MarketEncoder + mkt_slot_emb [7, d_tok]
+        self.mkt_fc1 = nn.Linear(self.mkt_in_dim, self.d_tok, bias=True)
+        self.mkt_ln1 = nn.LayerNorm(self.d_tok, eps=LN_EPS)
+        self.mkt_fc2 = nn.Linear(self.d_tok, self.d_tok, bias=True)
+        self.mkt_ln2 = nn.LayerNorm(self.d_tok, eps=LN_EPS)
+        self.mkt_slot_emb = nn.Parameter(torch.zeros(MARKET_SLOTS_V4, self.d_tok))
 
-        # 4. Joint Masked Attention (2x Pre-LN 4-head, d_tok=64, ffn=128)
-        self.attn_blocks = nn.ModuleList([JointAttnBlockV4() for _ in range(ATTN_LAYERS_V4)])
+        # 4. Joint Masked Attention
+        self.attn_blocks = nn.ModuleList(
+            [
+                JointAttnBlockV4(d_tok=self.d_tok, attn_heads=self.attn_heads, ffn_dim=self.ffn_dim)
+                for _ in range(self.attn_layers)
+            ]
+        )
 
-        # 5. Trunk (416 -> 256) + Single FiLM (8 -> 16 -> 512) + 4x Pre-LN ResBlocks + trunk_ln
-        self.trunk_in_fc = nn.Linear(TRUNK_IN_DIM_V4, D_TRUNK_V4, bias=True)
+        # 5. Trunk + Single FiLM + Pre-LN ResBlocks + trunk_ln
+        self.trunk_in_fc = nn.Linear(self.trunk_in_dim, self.d_trunk, bias=True)
         self.film_fc1 = nn.Linear(MODE_DIM_V4, FILM_HID_V4, bias=True)
-        self.film_fc2 = nn.Linear(FILM_HID_V4, D_TRUNK_V4 * 2, bias=True)
-        self.res_blocks = nn.ModuleList([ResBlockV4(D_TRUNK_V4) for _ in range(RES_BLOCKS_V4)])
-        self.trunk_ln = nn.LayerNorm(D_TRUNK_V4, eps=LN_EPS)
+        self.film_fc2 = nn.Linear(FILM_HID_V4, self.d_trunk * 2, bias=True)
+        self.res_blocks = nn.ModuleList([ResBlockV4(self.d_trunk) for _ in range(self.num_res_blocks)])
+        self.trunk_ln = nn.LayerNorm(self.d_trunk, eps=LN_EPS)
 
         # 6. Dual Equivariant Value Heads (v_dec, v_after)
-        self.v_dec_ws = nn.Linear(D_TOK_V4, D_V_V4, bias=False)
-        self.v_dec_wc = nn.Linear(D_TRUNK_V4, D_V_V4, bias=True)
-        self.v_dec_out = nn.Linear(D_V_V4, 1, bias=True)
+        self.v_dec_ws = nn.Linear(self.d_tok, self.d_v, bias=False)
+        self.v_dec_wc = nn.Linear(self.d_trunk, self.d_v, bias=True)
+        self.v_dec_out = nn.Linear(self.d_v, 1, bias=True)
 
-        self.v_after_ws = nn.Linear(D_TOK_V4, D_V_V4, bias=False)
-        self.v_after_wc = nn.Linear(D_TRUNK_V4, D_V_V4, bias=True)
+        self.v_after_ws = nn.Linear(self.d_tok, self.d_v, bias=False)
+        self.v_after_wc = nn.Linear(self.d_trunk, self.d_v, bias=True)
         if self.use_horizon_mixture:
             self.v_after_out: Optional[nn.Linear] = None
             self.v_after_pmf: Optional[nn.Linear] = nn.Linear(
-                D_V_V4, HORIZON_MODES_V4 * HORIZON_PMF_BINS_V4, bias=True
+                self.d_v, HORIZON_MODES_V4 * HORIZON_PMF_BINS_V4, bias=True
             )
-            self.v_after_res: Optional[nn.Linear] = nn.Linear(D_V_V4, 1, bias=True)
-            self.v_after_pi: Optional[nn.Linear] = nn.Linear(D_TRUNK_V4, HORIZON_MODES_V4, bias=True)
+            self.v_after_res: Optional[nn.Linear] = nn.Linear(self.d_v, 1, bias=True)
+            self.v_after_pi: Optional[nn.Linear] = nn.Linear(self.d_trunk, HORIZON_MODES_V4, bias=True)
         else:
-            self.v_after_out = nn.Linear(D_V_V4, 1, bias=True)
+            self.v_after_out = nn.Linear(self.d_v, 1, bias=True)
             self.v_after_pmf = None
             self.v_after_res = None
             self.v_after_pi = None
 
         # 7. Policy Heads + Dismiss Hook (147 actions)
-        self.q_mkt = nn.Linear(D_TRUNK_V4, D_TOK_V4, bias=True)
+        self.q_mkt = nn.Linear(self.d_trunk, self.d_tok, bias=True)
         self.b_mkt = nn.Parameter(torch.zeros(MARKET_SLOTS_V4))
-        self.q_crow = nn.Linear(D_TRUNK_V4, D_TOK_V4, bias=True)
+        self.q_crow = nn.Linear(self.d_trunk, self.d_tok, bias=True)
         self.b_crow = nn.Parameter(torch.zeros(MARKET_SLOTS_V4))
-        self.q_grid = nn.Linear(D_TRUNK_V4, D_CARD_V4, bias=True)
+        self.q_grid = nn.Linear(self.d_trunk, self.d_card, bias=True)
         self.b_grid = nn.Parameter(torch.zeros(CARD_BINS_V4))
-        self.w_dis = nn.Linear(D_TRUNK_V4, F_DISMISS_V4, bias=True)
-        self.q_racc_card = nn.Linear(D_TRUNK_V4, D_CARD_V4, bias=True)
+        self.w_dis = nn.Linear(self.d_trunk, F_DISMISS_V4, bias=True)
+        self.q_racc_card = nn.Linear(self.d_trunk, self.d_card, bias=True)
         self.b_racc_card = nn.Parameter(torch.zeros(CARD_BINS_V4))
-        self.q_pig = nn.Linear(D_TRUNK_V4, D_TOK_V4, bias=True)
-        self.head_pig_toon = nn.Linear(D_TRUNK_V4, 1, bias=True)
-        self.q_racc_pile = nn.Linear(D_TRUNK_V4, D_TOK_V4, bias=True)
-        self.head_horse = nn.Linear(D_TRUNK_V4, 2, bias=True)
-        self.head_pass = nn.Linear(D_TRUNK_V4, 1, bias=True)
+        self.q_pig = nn.Linear(self.d_trunk, self.d_tok, bias=True)
+        self.head_pig_toon = nn.Linear(self.d_trunk, 1, bias=True)
+        self.q_racc_pile = nn.Linear(self.d_trunk, self.d_tok, bias=True)
+        self.head_horse = nn.Linear(self.d_trunk, 2, bias=True)
+        self.head_pass = nn.Linear(self.d_trunk, 1, bias=True)
 
         # 8. Training-Only Auxiliary Heads (stripped at FTN4 export)
-        self.aux_flip_fc1 = nn.Linear(D_TOK_V4 + D_TRUNK_V4, 64, bias=True)
+        self.aux_flip_fc1 = nn.Linear(self.d_tok + self.d_trunk, 64, bias=True)
         self.aux_flip_out = nn.Linear(64, 4, bias=True)
-        self.aux_next_flip_fc1 = nn.Linear(D_TOK_V4 + D_TRUNK_V4, 64, bias=True)
+        self.aux_next_flip_fc1 = nn.Linear(self.d_tok + self.d_trunk, 64, bias=True)
         self.aux_next_flip_out = nn.Linear(64, AUX_NEXT_FLIP_BINS_V4, bias=True)
-        self.aux_final_fame_fc1 = nn.Linear(D_TOK_V4 + D_TRUNK_V4, 64, bias=True)
+        self.aux_final_fame_fc1 = nn.Linear(self.d_tok + self.d_trunk, 64, bias=True)
         self.aux_final_fame_out = nn.Linear(64, AUX_FINAL_FAME_BINS_V4, bias=True)
-        self.aux_margin_fc1 = nn.Linear(D_TOK_V4 + D_TRUNK_V4, 64, bias=True)
+        self.aux_margin_fc1 = nn.Linear(self.d_tok + self.d_trunk, 64, bias=True)
         self.aux_margin_out = nn.Linear(64, AUX_MARGIN_BINS_V4, bias=True)
-        self.aux_rem_fc1 = nn.Linear(D_TRUNK_V4, 64, bias=True)
+        self.aux_rem_fc1 = nn.Linear(self.d_trunk, 64, bias=True)
         self.aux_rem_out = nn.Linear(64, 1, bias=True)
 
         self._init_weights()
@@ -436,7 +667,17 @@ class PolicyValueNetV4(nn.Module):
         return self.card_id_emb
 
     def expected_inference_param_count(self) -> int:
-        return EXPECTED_V4_PARAMS_VAR1 if self.use_horizon_mixture else EXPECTED_V4_PARAMS_VAR0
+        return expected_ftn4_param_count(
+            self.arch_variant,
+            d_card=self.d_card,
+            d_tok=self.d_tok,
+            attn_layers=self.attn_layers,
+            attn_heads=self.attn_heads,
+            ffn_dim=self.ffn_dim,
+            d_trunk=self.d_trunk,
+            res_blocks=self.num_res_blocks,
+            d_v=self.d_v,
+        )
 
     def inference_tensors(self) -> Tuple[InferenceTensorEntry, ...]:
         """Exact ordered (name, tensor) list matching FTN4 f16 binary serialization order."""
@@ -609,7 +850,7 @@ class PolicyValueNetV4(nn.Module):
         cnt_idx = owned_cnt.long().clamp(1, 4) - 1  # [B, 8, 60] in {0, 1, 2, 3}
         q_card = torch.matmul(e_card.float(), pma_q.float())  # [60]
         q_cnt = torch.matmul(count_emb.float(), pma_q.float())  # [4]
-        pma_scores = (q_card.view(1, 1, CARD_BINS_V4) + q_cnt[cnt_idx]) * INV_SQRT_48
+        pma_scores = (q_card.view(1, 1, CARD_BINS_V4) + q_cnt[cnt_idx]) * self.inv_sqrt_d_card
         pma_scores = pma_scores.masked_fill(~has_card, float("-inf"))
         pma_w = torch.softmax(pma_scores, dim=-1)
         pma_w = torch.where(has_card, pma_w, torch.zeros_like(pma_w)).to(dtype)
@@ -641,7 +882,7 @@ class PolicyValueNetV4(nn.Module):
 
         # 3. MarketEncoder
         e_card_pad = torch.cat(
-            [e_card, torch.zeros((1, D_CARD_V4), dtype=dtype, device=device)], dim=0
+            [e_card, torch.zeros((1, self.d_card), dtype=dtype, device=device)], dim=0
         )  # [61, 48]
         mkt_ids = mkt_cards.long().clamp(0, EMPTY_CARD_ID_V4)
         e_mkt = e_card_pad[mkt_ids] * mkt_mask_f  # [B, 7, 48]
@@ -814,9 +1055,9 @@ class PolicyValueNetV4(nn.Module):
         is_mkt = (sp == SUBPHASE_MARKET_ACTION).unsqueeze(-1)
         is_crow = (sp == SUBPHASE_CROW_HIRE).unsqueeze(-1)
         q_mkt_vec = self.q_mkt(h_trunk).unsqueeze(1)  # [B, 1, 64]
-        l_mkt = ((h_mkt * q_mkt_vec).sum(dim=-1) * INV_SQRT_64).float() + self.b_mkt.float()
+        l_mkt = ((h_mkt * q_mkt_vec).sum(dim=-1) * self.inv_sqrt_d_tok).float() + self.b_mkt.float()
         q_crow_vec = self.q_crow(h_trunk).unsqueeze(1)
-        l_crow = ((h_mkt * q_crow_vec).sum(dim=-1) * INV_SQRT_64).float() + self.b_crow.float()
+        l_crow = ((h_mkt * q_crow_vec).sum(dim=-1) * self.inv_sqrt_d_tok).float() + self.b_crow.float()
         slot_0_7 = torch.where(
             is_mkt & mkt_mask_bool,
             l_mkt,
@@ -836,7 +1077,7 @@ class PolicyValueNetV4(nn.Module):
             | (sp == SUBPHASE_ALLIGATOR_DISMISS)
         ).unsqueeze(-1)
         q_grid_vec = self.q_grid(h_trunk)  # [B, 48]
-        l_grid_card = (torch.matmul(q_grid_vec, e_card.transpose(0, 1)) * INV_SQRT_48).float() + self.b_grid.float()
+        l_grid_card = (torch.matmul(q_grid_vec, e_card.transpose(0, 1)) * self.inv_sqrt_d_card).float() + self.b_grid.float()
         w_dis_vec = self.w_dis(h_trunk).float().unsqueeze(1)  # [B, 1, 4]
         l_grid_dis = (obs_dismiss.float() * w_dis_vec).sum(dim=-1)  # [B, 60]
         slot_7_67 = torch.where(
@@ -849,7 +1090,7 @@ class PolicyValueNetV4(nn.Module):
         is_rac_card = (sp == SUBPHASE_RACCOON_CARD).unsqueeze(-1)
         q_racc_vec = self.q_racc_card(h_trunk)  # [B, 48]
         l_rac_card = (
-            torch.matmul(q_racc_vec, e_card.transpose(0, 1)) * INV_SQRT_48
+            torch.matmul(q_racc_vec, e_card.transpose(0, 1)) * self.inv_sqrt_d_card
         ).float() + self.b_racc_card.float()
         slot_67_127 = torch.where(
             is_rac_card,
@@ -860,7 +1101,7 @@ class PolicyValueNetV4(nn.Module):
         # 127..135: Pig Relative Seat (bilinear) + 135: Pig Toon Deck
         is_pig = (sp == SUBPHASE_PIG_PLACEMENT).unsqueeze(-1)
         q_pig_vec = self.q_pig(h_trunk).unsqueeze(1)
-        l_pig = ((h_seat * q_pig_vec).sum(dim=-1) * INV_SQRT_64).float()
+        l_pig = ((h_seat * q_pig_vec).sum(dim=-1) * self.inv_sqrt_d_tok).float()
         slot_127_135 = torch.where(
             is_pig & seat_mask_bool,
             l_pig,
@@ -875,7 +1116,7 @@ class PolicyValueNetV4(nn.Module):
         # 136..144: Raccoon Pile (bilinear)
         is_rac_pile = (sp == SUBPHASE_RACCOON_PILE).unsqueeze(-1)
         q_pile_vec = self.q_racc_pile(h_trunk).unsqueeze(1)
-        l_rac_pile = ((h_seat * q_pile_vec).sum(dim=-1) * INV_SQRT_64).float()
+        l_rac_pile = ((h_seat * q_pile_vec).sum(dim=-1) * self.inv_sqrt_d_tok).float()
         slot_136_144 = torch.where(
             is_rac_pile & seat_mask_bool,
             l_rac_pile,
