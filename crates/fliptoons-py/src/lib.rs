@@ -1157,5 +1157,6 @@ fn fliptoons_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<vec_env_v4::VecEnvV4>()?;
     m.add_function(wrap_pyfunction!(vec_env_v4::eval_ftn4_bin_parity, m)?)?;
     m.add_function(wrap_pyfunction!(vec_env_v4::get_static_card_props_v4, m)?)?;
+    m.add_function(wrap_pyfunction!(vec_env_v4::generate_reanalyze_v4_batch, m)?)?;
     Ok(())
 }

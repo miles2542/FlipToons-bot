@@ -17,10 +17,13 @@ use fliptoons_core::rl_v4::{
     F_MKT_SCALARS_V4, F_SEAT_SCALARS_V4, MARKET_SLOTS_V4, NUM_ACTIONS_V4,
 };
 use fliptoons_core::rng::{splitmix64, Xoshiro256PlusPlus};
+use fliptoons_core::search::SearchAdvice;
+use fliptoons_core::search_v3::{advise_search_v3_v4, SearchV3Config};
 use fliptoons_core::solver::{
     enumerate_market_turn_candidates, evaluate_deck_flip_ev, sanitize_search_state,
     solve_final_flip, TurnCandidate,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use fliptoons_core::state::{
     Action, GameConfig, GameState, IllegalActionReason, Phase, SubPhase, CRITICS_CHOICE_BONUS,
     MAX_PLAYERS,
@@ -1958,4 +1961,714 @@ pub fn eval_ftn4_bin_parity<'py>(
         &out_v_after.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
     )?;
     Ok((logits_arr, v_dec_arr, v_after_arr))
+}
+struct ReanalyzeDecisionV4 {
+    obs: ObsV4,
+    seat_mask: [bool; MAX_PLAYERS],
+    action_mask: [bool; NUM_ACTIONS_V4],
+    pi_search: [f32; NUM_ACTIONS_V4],
+    v_search_root: [f32; MAX_PLAYERS],
+    z_game: [f32; MAX_PLAYERS],
+    subphase: i32,
+    mode_id: i32,
+    num_players: i32,
+    active_seat: u8,
+}
+
+struct ReanalyzeAfterstateV4 {
+    obs: ObsV4,
+    seat_mask: [bool; MAX_PLAYERS],
+    after_z: [f32; MAX_PLAYERS],
+    first_player: u8,
+}
+
+fn parse_reanalyze_v4_preset(preset: &str) -> Result<SearchV3Config, String> {
+    match preset.to_ascii_lowercase().as_str() {
+        "regime-r4-w48" => Ok(SearchV3Config::regime_split_r4_w48()),
+        "regime-r4-w64" => Ok(SearchV3Config::regime_split_r4_w64()),
+        "regime-r3-w48" => Ok(SearchV3Config::regime_split_r3_w48()),
+        "mid" => Ok(SearchV3Config {
+            fast_budget_ms: 400.0,
+            max_budget_ms: 2_500.0,
+            fast_worlds: 16,
+            max_deep_worlds: 64,
+            m0_crn: 8.0,
+            tau_phase: 0.005,
+            ..SearchV3Config::default()
+        }),
+        "fast" => Ok(SearchV3Config {
+            fast_budget_ms: 400.0,
+            max_budget_ms: 400.0,
+            fast_worlds: 24,
+            max_deep_worlds: 0,
+            m0_crn: 8.0,
+            tau_phase: 0.005,
+            ..SearchV3Config::default()
+        }),
+        other => Err(format!(
+            "unknown preset '{other}' (expected regime-r4-w48, regime-r4-w64, regime-r3-w48, mid, or fast)"
+        )),
+    }
+}
+
+#[inline]
+fn map_root_action_to_canonical_v4(rl: &RlStateV4, action: Action) -> Option<usize> {
+    let state = &rl.game;
+    let active = state.active_player as usize;
+    let n = state.num_players as usize;
+    match rl.rl_subphase() {
+        RlSubphase::MarketAction => match action {
+            Action::HireMarketSlot(slot) if slot < MARKET_SLOTS_V4 => {
+                Some(ACT_MARKET_START_V4 + slot)
+            }
+            Action::DismissGridCard { slot_idx, depth } => state.players[active]
+                .grid
+                .stacks
+                .get(slot_idx)
+                .and_then(|st| st.as_slice().get(depth))
+                .map(|gc| ACT_GRID_TARGET_START_V4 + gc.card.index()),
+            Action::PassMarketTurn => Some(ACT_PASS_V4),
+            _ => None,
+        },
+        RlSubphase::CrowHire => match action {
+            Action::CrowChoose(Some(slot)) if slot < MARKET_SLOTS_V4 => {
+                Some(ACT_MARKET_START_V4 + slot)
+            }
+            Action::CrowChoose(None) => Some(ACT_PASS_V4),
+            _ => None,
+        },
+        RlSubphase::PantherDismiss
+        | RlSubphase::ButterflyDismiss
+        | RlSubphase::SkunkDismiss
+        | RlSubphase::AlligatorDismiss => match action {
+            Action::TargetGridCard(Some((slot_idx, depth))) => state.players[active]
+                .grid
+                .stacks
+                .get(slot_idx)
+                .and_then(|st| st.as_slice().get(depth))
+                .map(|gc| ACT_GRID_TARGET_START_V4 + gc.card.index()),
+            Action::TargetGridCard(None) => Some(ACT_PASS_V4),
+            _ => None,
+        },
+        RlSubphase::RaccoonPile => match action {
+            Action::RaccoonChoose(Some((owner_seat, _))) => {
+                let rel = ((owner_seat as usize) + n - active) % n;
+                Some(ACT_RACCOON_PILE_START_V4 + rel)
+            }
+            Action::RaccoonChoose(None) => Some(ACT_PASS_V4),
+            _ => None,
+        },
+        RlSubphase::RaccoonCard => match action {
+            Action::RaccoonChoose(Some((owner_seat, dismissed_idx))) => {
+                if rl.effective_raccoon_pile() == Some(owner_seat) {
+                    state.players[owner_seat as usize]
+                        .dismissed
+                        .as_slice()
+                        .get(dismissed_idx)
+                        .map(|ci| ACT_RACCOON_CARD_START_V4 + ci.card.index())
+                } else {
+                    None
+                }
+            }
+            Action::RaccoonChoose(None) => Some(ACT_PASS_V4),
+            _ => None,
+        },
+        RlSubphase::HorseMarketCycle => match action {
+            Action::HorseDiscardSlot(false) => Some(ACT_HORSE_KEEP_V4),
+            Action::HorseDiscardSlot(true) => Some(ACT_HORSE_DISCARD_V4),
+            _ => None,
+        },
+        RlSubphase::PigPlacement => match action {
+            Action::PigPlaceInDeck(Some(seat)) => {
+                let rel = ((seat as usize) + n - active) % n;
+                Some(ACT_PIG_START_V4 + rel)
+            }
+            Action::PigPlaceInDeck(None) => Some(ACT_PIG_TOON_DECK_V4),
+            _ => None,
+        },
+    }
+}
+
+fn legal_softmax_v4(
+    logits: &[f32; NUM_ACTIONS_V4],
+    mask: &[bool; NUM_ACTIONS_V4],
+) -> [f32; NUM_ACTIONS_V4] {
+    let mut max_l = f32::NEG_INFINITY;
+    let mut n_legal = 0usize;
+    for a in 0..NUM_ACTIONS_V4 {
+        if mask[a] {
+            n_legal += 1;
+            if logits[a].is_finite() && logits[a] > max_l {
+                max_l = logits[a];
+            }
+        }
+    }
+    let mut out = [0.0f32; NUM_ACTIONS_V4];
+    if n_legal == 0 {
+        return out;
+    }
+    if !max_l.is_finite() {
+        let p = 1.0 / (n_legal as f32);
+        for a in 0..NUM_ACTIONS_V4 {
+            if mask[a] {
+                out[a] = p;
+            }
+        }
+        return out;
+    }
+    let mut sum = 0.0f64;
+    let mut exps = [0.0f64; NUM_ACTIONS_V4];
+    for a in 0..NUM_ACTIONS_V4 {
+        if mask[a] {
+            let v = if logits[a].is_finite() {
+                ((logits[a] - max_l) as f64).exp()
+            } else {
+                0.0
+            };
+            exps[a] = v;
+            sum += v;
+        }
+    }
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for a in 0..NUM_ACTIONS_V4 {
+            if mask[a] {
+                out[a] = (exps[a] * inv) as f32;
+            }
+        }
+    } else {
+        let p = 1.0 / (n_legal as f32);
+        for a in 0..NUM_ACTIONS_V4 {
+            if mask[a] {
+                out[a] = p;
+            }
+        }
+    }
+    out
+}
+
+/// Computes Gumbel MuZero completed-Q improved policy over all 147 legal canonical v4 actions,
+/// returning `(pi_search, best_evaluated_win_prob)`.
+fn compute_completed_q_policy_v4(
+    rl: &RlStateV4,
+    root_logits: &[f32; NUM_ACTIONS_V4],
+    action_mask: &[bool; NUM_ACTIONS_V4],
+    advice: &SearchAdvice,
+    v_root: f64,
+    c_scale: f64,
+) -> ([f32; NUM_ACTIONS_V4], Option<f64>) {
+    let mut q_eval = [None::<f64>; NUM_ACTIONS_V4];
+    let mut best_q: Option<f64> = None;
+
+    for cand in &advice.candidates {
+        if !cand.win_prob.is_finite() {
+            continue;
+        }
+        if let Some(&first_act) = cand.actions.first() {
+            if let Some(a) = map_root_action_to_canonical_v4(rl, first_act) {
+                if a < NUM_ACTIONS_V4 && action_mask[a] {
+                    q_eval[a] = Some(match q_eval[a] {
+                        Some(prev) => prev.max(cand.win_prob),
+                        None => cand.win_prob,
+                    });
+                    best_q = Some(match best_q {
+                        Some(prev) => prev.max(cand.win_prob),
+                        None => cand.win_prob,
+                    });
+                }
+            }
+        }
+    }
+
+    let scale = if c_scale.is_finite() { c_scale } else { 0.0 };
+    let v_base = if v_root.is_finite() { v_root } else { 0.5 };
+    let mut improved = [f32::NEG_INFINITY; NUM_ACTIONS_V4];
+    for a in 0..NUM_ACTIONS_V4 {
+        if action_mask[a] {
+            let q_a = q_eval[a].unwrap_or(v_base);
+            improved[a] = root_logits[a] + (scale * (q_a - v_base)) as f32;
+        }
+    }
+    (legal_softmax_v4(&improved, action_mask), best_q)
+}
+
+#[inline]
+fn sample_legal_action_v4(
+    pi: &[f32; NUM_ACTIONS_V4],
+    mask: &[bool; NUM_ACTIONS_V4],
+    rng: &mut Xoshiro256PlusPlus,
+) -> usize {
+    let u = next_unit_f64(rng);
+    let mut cdf = 0.0f64;
+    let mut last_legal = 0usize;
+    for a in 0..NUM_ACTIONS_V4 {
+        if mask[a] {
+            last_legal = a;
+            cdf += (pi[a] as f64).max(0.0);
+            if u < cdf {
+                return a;
+            }
+        }
+    }
+    last_legal
+}
+
+#[inline]
+fn argmax_legal_action_v4(pi: &[f32; NUM_ACTIONS_V4], mask: &[bool; NUM_ACTIONS_V4]) -> usize {
+    let mut best_a = 0usize;
+    let mut best_p = f32::NEG_INFINITY;
+    for a in 0..NUM_ACTIONS_V4 {
+        if mask[a] && pi[a] > best_p {
+            best_p = pi[a];
+            best_a = a;
+        }
+    }
+    best_a
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_reanalyze_v4_game(
+    game_seed: u64,
+    mode_mix_s1_s2_comb: [f64; 3],
+    player_mix: [f64; 3],
+    registry: &CardRegistry,
+    net: &PolicyValueNetV4,
+    search_cfg: &SearchV3Config,
+    structural_only: bool,
+    c_scale: f64,
+) -> (Vec<ReanalyzeDecisionV4>, Vec<ReanalyzeAfterstateV4>) {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(game_seed);
+    // `sample_game_config` expects [Combined, S2, S1]; convert from [S1, S2, Combined].
+    let mode_mix_internal = [
+        mode_mix_s1_s2_comb[2],
+        mode_mix_s1_s2_comb[1],
+        mode_mix_s1_s2_comb[0],
+    ];
+    let cfg = sample_game_config(&mut rng, mode_mix_internal, player_mix);
+    let n_players = cfg.num_players;
+    let n = n_players as usize;
+    let mode_id = season_to_mode_id(cfg.season);
+
+    let m_seed = rng.next_u64();
+    let f_seed = rng.next_u64();
+    let mut rl = RlStateV4::new(GameState::new_with_config(registry, cfg, m_seed, f_seed));
+    rl.advance_to_decision_or_terminal(registry);
+
+    let mut scratch = NnScratchV4::new(1);
+    let mut decisions: Vec<ReanalyzeDecisionV4> = Vec::with_capacity(48);
+    let mut afterstates: Vec<ReanalyzeAfterstateV4> = Vec::with_capacity(10);
+    let mut cached_raccoon_advice: Option<SearchAdvice> = None;
+
+    let mut guard = 0u32;
+    while !rl.is_terminal() && guard < 1024 {
+        guard += 1;
+
+        let mut obs = ObsV4::zeroed();
+        encode_observation_v4_with_raccoon_into(
+            &rl.game,
+            rl.game.active_player as usize,
+            rl.raccoon_selected_pile,
+            registry,
+            structural_only,
+            &mut obs,
+        );
+        let mut am = [false; NUM_ACTIONS_V4];
+        rl.fill_action_mask(registry, &mut am);
+        let n_legal = am.iter().filter(|&&ok| ok).count();
+        if n_legal == 0 {
+            break;
+        }
+        let mut sm = [false; MAX_PLAYERS];
+        for s in 0..n {
+            sm[s] = true;
+        }
+        let sub = rl.rl_subphase();
+
+        let (root_logits, rel_v) = net.forward_with_scratch(&obs, &mut scratch);
+        let v_root = (rel_v[0] as f64).clamp(0.0, 1.0);
+
+        let advice = if sub == RlSubphase::RaccoonCard && rl.raccoon_selected_pile.is_some() {
+            match cached_raccoon_advice.take() {
+                Some(prev) => prev,
+                None => {
+                    let search_seed = rng.next_u64();
+                    advise_search_v3_v4(&rl.game, registry, net, search_cfg, search_seed)
+                }
+            }
+        } else {
+            cached_raccoon_advice = None;
+            let search_seed = rng.next_u64();
+            advise_search_v3_v4(&rl.game, registry, net, search_cfg, search_seed)
+        };
+
+        let (pi_search, best_q_opt) =
+            compute_completed_q_policy_v4(&rl, &root_logits, &am, &advice, v_root, c_scale);
+
+        if sub == RlSubphase::RaccoonPile {
+            cached_raccoon_advice = Some(advice);
+        }
+
+        let v_hero = best_q_opt
+            .filter(|v| v.is_finite())
+            .unwrap_or(v_root)
+            .clamp(0.0, 1.0);
+        let rem = (1.0 - v_hero).max(0.0);
+        let mut v_search_root = [0.0f32; MAX_PLAYERS];
+        v_search_root[0] = v_hero as f32;
+        if n > 1 {
+            let opp_sum: f64 = (1..n).map(|k| (rel_v[k] as f64).max(0.0)).sum();
+            if opp_sum > 1e-8 {
+                for k in 1..n {
+                    v_search_root[k] = (rem * (rel_v[k] as f64).max(0.0) / opp_sum) as f32;
+                }
+            } else {
+                let share = (rem / ((n - 1) as f64)) as f32;
+                for k in 1..n {
+                    v_search_root[k] = share;
+                }
+            }
+        }
+
+        let active_seat = rl.game.active_player;
+        let chosen_action = if rl.game.round <= 4 {
+            sample_legal_action_v4(&pi_search, &am, &mut rng)
+        } else {
+            argmax_legal_action_v4(&pi_search, &am)
+        };
+
+        decisions.push(ReanalyzeDecisionV4 {
+            obs,
+            seat_mask: sm,
+            action_mask: am,
+            pi_search,
+            v_search_root,
+            z_game: [0.0f32; MAX_PLAYERS],
+            subphase: sub as i32,
+            mode_id,
+            num_players: n_players as i32,
+            active_seat,
+        });
+
+        match rl.step_with_afterstate(registry, chosen_action) {
+            Ok((meta, after_opt)) => {
+                if let Some(s_after) = after_opt {
+                    let mut after_obs = ObsV4::zeroed();
+                    encode_afterstate_observation_v4_into(
+                        &s_after,
+                        registry,
+                        structural_only,
+                        &mut after_obs,
+                    );
+                    let mut asm = [false; MAX_PLAYERS];
+                    for s in 0..(s_after.num_players as usize) {
+                        asm[s] = true;
+                    }
+                    afterstates.push(ReanalyzeAfterstateV4 {
+                        obs: after_obs,
+                        seat_mask: asm,
+                        after_z: [0.0f32; MAX_PLAYERS],
+                        first_player: s_after.first_player,
+                    });
+                }
+                if meta.done {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let m_flips = if final_flips_are_independent(&rl.game) {
+        DEFAULT_M_FLIPS_INDEP
+    } else {
+        DEFAULT_M_FLIPS_COUPLED
+    };
+    let (z_abs, _) = evaluate_terminal_win_probs(&rl.game, registry, m_flips, rng.next_u64());
+    for dec in &mut decisions {
+        let active = dec.active_seat as usize;
+        let mut z_rot = [0.0f32; MAX_PLAYERS];
+        for k in 0..n {
+            z_rot[k] = z_abs[(active + k) % n];
+        }
+        dec.z_game = z_rot;
+    }
+    for after in &mut afterstates {
+        let fp = after.first_player as usize;
+        let mut z_rot = [0.0f32; MAX_PLAYERS];
+        for k in 0..n {
+            z_rot[k] = z_abs[(fp + k) % n];
+        }
+        after.after_z = z_rot;
+    }
+
+    (decisions, afterstates)
+}
+
+/// Multi-threaded Rust FTN4 Stage 2 Reanalyze self-play generator.
+/// Runs Regime-Split (or mid/fast) `SearchSessionV3` with `PolicyValueNetV4` (`base` or `large`),
+/// computes Gumbel MuZero completed-Q policy targets over the 147-action space, captures
+/// first-player-canonical pre-Flip afterstates, and returns a Python dict of NumPy arrays
+/// matching `training/reanalyze_v4.py`.
+#[pyfunction]
+#[pyo3(signature = (
+    bin_bytes,
+    num_games,
+    seed=42,
+    mode_mix=[0.25, 0.35, 0.40],
+    player_mix=[0.333, 0.333, 0.334],
+    preset="regime-r4-w48",
+    structural_only=false,
+    num_threads=0,
+    c_scale=15.0
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn generate_reanalyze_v4_batch(
+    py: Python<'_>,
+    bin_bytes: &[u8],
+    num_games: usize,
+    seed: u64,
+    mode_mix: [f64; 3],
+    player_mix: [f64; 3],
+    preset: &str,
+    structural_only: bool,
+    num_threads: usize,
+    c_scale: f64,
+) -> PyResult<Py<PyDict>> {
+    let net = PolicyValueNetV4::from_bytes(bin_bytes).map_err(PyValueError::new_err)?;
+    let search_cfg = parse_reanalyze_v4_preset(preset).map_err(PyValueError::new_err)?;
+
+    let mode_sum: f64 = mode_mix.iter().sum();
+    if mode_sum <= 0.0 || mode_mix.iter().any(|&p| !p.is_finite() || p < 0.0) {
+        return Err(PyValueError::new_err("invalid mode_mix probabilities"));
+    }
+    let mode_norm = [
+        mode_mix[0] / mode_sum,
+        mode_mix[1] / mode_sum,
+        mode_mix[2] / mode_sum,
+    ];
+
+    let player_sum: f64 = player_mix.iter().sum();
+    if player_sum <= 0.0 || player_mix.iter().any(|&p| !p.is_finite() || p < 0.0) {
+        return Err(PyValueError::new_err("invalid player_mix probabilities"));
+    }
+    let player_norm = [
+        player_mix[0] / player_sum,
+        player_mix[1] / player_sum,
+        player_mix[2] / player_sum,
+    ];
+
+    let threads = if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        num_threads
+    }
+    .min(num_games.max(1));
+
+    let registry = CardRegistry::new();
+    let mut game_results: Vec<(usize, Vec<ReanalyzeDecisionV4>, Vec<ReanalyzeAfterstateV4>)> =
+        py.allow_threads(|| {
+            if num_games == 0 {
+                return Vec::new();
+            }
+            let next_game = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(threads);
+                for _ in 0..threads {
+                    let next_ref = &next_game;
+                    let reg_ref = &registry;
+                    let net_ref = &net;
+                    let cfg_ref = &search_cfg;
+                    handles.push(s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let g = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if g >= num_games {
+                                break;
+                            }
+                            let g_seed = splitmix64(
+                                seed ^ ((g as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                            );
+                            let (decs, afters) = run_single_reanalyze_v4_game(
+                                g_seed,
+                                mode_norm,
+                                player_norm,
+                                reg_ref,
+                                net_ref,
+                                cfg_ref,
+                                structural_only,
+                                c_scale,
+                            );
+                            local.push((g, decs, afters));
+                        }
+                        local
+                    }));
+                }
+                let mut merged = Vec::with_capacity(num_games);
+                for h in handles {
+                    merged.extend(h.join().expect("reanalyze_v4 worker thread panicked"));
+                }
+                merged.sort_unstable_by_key(|(g, _, _)| *g);
+                merged
+            })
+        });
+
+    let total_m: usize = game_results.iter().map(|(_, d, _)| d.len()).sum();
+    let total_k: usize = game_results.iter().map(|(_, _, a)| a.len()).sum();
+
+    let seat_cards = PyArray4::<u8>::zeros(py, [total_m, MAX_PLAYERS, 4, CARD_BINS_V4], false);
+    let seat_scalars =
+        PyArray3::<f32>::zeros(py, [total_m, MAX_PLAYERS, F_SEAT_SCALARS_V4], false);
+    let mkt_cards = PyArray2::<u8>::zeros(py, [total_m, MARKET_SLOTS_V4], false);
+    let mkt_mask = PyArray2::<u8>::zeros(py, [total_m, MARKET_SLOTS_V4], false);
+    let mkt_scalars =
+        PyArray3::<f32>::zeros(py, [total_m, MARKET_SLOTS_V4, F_MKT_SCALARS_V4], false);
+    let unseen_cards = PyArray2::<u8>::zeros(py, [total_m, CARD_BINS_V4], false);
+    let global_scalars = PyArray2::<f32>::zeros(py, [total_m, F_GLOBAL_SCALARS_V4], false);
+    let obs_dismiss = PyArray3::<f32>::zeros(py, [total_m, CARD_BINS_V4, F_DISMISS_V4], false);
+    let active_seats = PyArray1::<u8>::zeros(py, [total_m], false);
+
+    let action_mask = PyArray2::<bool>::zeros(py, [total_m, NUM_ACTIONS_V4], false);
+    let pi_search = PyArray2::<f32>::zeros(py, [total_m, NUM_ACTIONS_V4], false);
+    let v_search_root = PyArray2::<f32>::zeros(py, [total_m, MAX_PLAYERS], false);
+    let z_game = PyArray2::<f32>::zeros(py, [total_m, MAX_PLAYERS], false);
+    let seat_mask = PyArray2::<bool>::zeros(py, [total_m, MAX_PLAYERS], false);
+    let subphase = PyArray1::<i32>::zeros(py, [total_m], false);
+    let mode_id = PyArray1::<i32>::zeros(py, [total_m], false);
+    let num_players = PyArray1::<i32>::zeros(py, [total_m], false);
+
+    let after_seat_cards =
+        PyArray4::<u8>::zeros(py, [total_k, MAX_PLAYERS, 4, CARD_BINS_V4], false);
+    let after_seat_scalars =
+        PyArray3::<f32>::zeros(py, [total_k, MAX_PLAYERS, F_SEAT_SCALARS_V4], false);
+    let after_mkt_cards = PyArray2::<u8>::zeros(py, [total_k, MARKET_SLOTS_V4], false);
+    let after_mkt_mask = PyArray2::<u8>::zeros(py, [total_k, MARKET_SLOTS_V4], false);
+    let after_mkt_scalars =
+        PyArray3::<f32>::zeros(py, [total_k, MARKET_SLOTS_V4, F_MKT_SCALARS_V4], false);
+    let after_unseen_cards = PyArray2::<u8>::zeros(py, [total_k, CARD_BINS_V4], false);
+    let after_global_scalars = PyArray2::<f32>::zeros(py, [total_k, F_GLOBAL_SCALARS_V4], false);
+    let after_active_seats = PyArray1::<u8>::zeros(py, [total_k], false);
+    let after_seat_mask = PyArray2::<bool>::zeros(py, [total_k, MAX_PLAYERS], false);
+    let after_z = PyArray2::<f32>::zeros(py, [total_k, MAX_PLAYERS], false);
+
+    {
+        let sc_s = unsafe { seat_cards.as_slice_mut()? };
+        let ss_s = unsafe { seat_scalars.as_slice_mut()? };
+        let mc_s = unsafe { mkt_cards.as_slice_mut()? };
+        let mm_s = unsafe { mkt_mask.as_slice_mut()? };
+        let ms_s = unsafe { mkt_scalars.as_slice_mut()? };
+        let uc_s = unsafe { unseen_cards.as_slice_mut()? };
+        let gs_s = unsafe { global_scalars.as_slice_mut()? };
+        let od_s = unsafe { obs_dismiss.as_slice_mut()? };
+        let as_s = unsafe { active_seats.as_slice_mut()? };
+
+        let am_s = unsafe { action_mask.as_slice_mut()? };
+        let pi_s = unsafe { pi_search.as_slice_mut()? };
+        let vs_s = unsafe { v_search_root.as_slice_mut()? };
+        let zg_s = unsafe { z_game.as_slice_mut()? };
+        let sm_s = unsafe { seat_mask.as_slice_mut()? };
+        let sp_s = unsafe { subphase.as_slice_mut()? };
+        let md_s = unsafe { mode_id.as_slice_mut()? };
+        let np_s = unsafe { num_players.as_slice_mut()? };
+
+        let asc_s = unsafe { after_seat_cards.as_slice_mut()? };
+        let ass_s = unsafe { after_seat_scalars.as_slice_mut()? };
+        let amc_s = unsafe { after_mkt_cards.as_slice_mut()? };
+        let amm_s = unsafe { after_mkt_mask.as_slice_mut()? };
+        let ams_s = unsafe { after_mkt_scalars.as_slice_mut()? };
+        let auc_s = unsafe { after_unseen_cards.as_slice_mut()? };
+        let ags_s = unsafe { after_global_scalars.as_slice_mut()? };
+        let aas_s = unsafe { after_active_seats.as_slice_mut()? };
+        let asm_s = unsafe { after_seat_mask.as_slice_mut()? };
+        let az_s = unsafe { after_z.as_slice_mut()? };
+
+        let sc_stride = MAX_PLAYERS * 4 * CARD_BINS_V4;
+        let ss_stride = MAX_PLAYERS * F_SEAT_SCALARS_V4;
+        let ms_stride = MARKET_SLOTS_V4 * F_MKT_SCALARS_V4;
+        let od_stride = CARD_BINS_V4 * F_DISMISS_V4;
+
+        let mut mi = 0usize;
+        let mut ki = 0usize;
+        for (_, decs, afters) in game_results.drain(..) {
+            for dec in decs {
+                sc_s[mi * sc_stride..(mi + 1) * sc_stride].copy_from_slice(&dec.obs.seat_cards);
+                ss_s[mi * ss_stride..(mi + 1) * ss_stride].copy_from_slice(&dec.obs.seat_scalars);
+                mc_s[mi * MARKET_SLOTS_V4..(mi + 1) * MARKET_SLOTS_V4]
+                    .copy_from_slice(&dec.obs.mkt_cards);
+                mm_s[mi * MARKET_SLOTS_V4..(mi + 1) * MARKET_SLOTS_V4]
+                    .copy_from_slice(&dec.obs.mkt_mask);
+                ms_s[mi * ms_stride..(mi + 1) * ms_stride].copy_from_slice(&dec.obs.mkt_scalars);
+                uc_s[mi * CARD_BINS_V4..(mi + 1) * CARD_BINS_V4]
+                    .copy_from_slice(&dec.obs.unseen_cards);
+                gs_s[mi * F_GLOBAL_SCALARS_V4..(mi + 1) * F_GLOBAL_SCALARS_V4]
+                    .copy_from_slice(&dec.obs.global_scalars);
+                od_s[mi * od_stride..(mi + 1) * od_stride].copy_from_slice(&dec.obs.obs_dismiss);
+                as_s[mi] = dec.obs.active_seats;
+
+                am_s[mi * NUM_ACTIONS_V4..(mi + 1) * NUM_ACTIONS_V4]
+                    .copy_from_slice(&dec.action_mask);
+                pi_s[mi * NUM_ACTIONS_V4..(mi + 1) * NUM_ACTIONS_V4]
+                    .copy_from_slice(&dec.pi_search);
+                vs_s[mi * MAX_PLAYERS..(mi + 1) * MAX_PLAYERS]
+                    .copy_from_slice(&dec.v_search_root);
+                zg_s[mi * MAX_PLAYERS..(mi + 1) * MAX_PLAYERS].copy_from_slice(&dec.z_game);
+                sm_s[mi * MAX_PLAYERS..(mi + 1) * MAX_PLAYERS].copy_from_slice(&dec.seat_mask);
+                sp_s[mi] = dec.subphase;
+                md_s[mi] = dec.mode_id;
+                np_s[mi] = dec.num_players;
+                mi += 1;
+            }
+            for after in afters {
+                asc_s[ki * sc_stride..(ki + 1) * sc_stride].copy_from_slice(&after.obs.seat_cards);
+                ass_s[ki * ss_stride..(ki + 1) * ss_stride]
+                    .copy_from_slice(&after.obs.seat_scalars);
+                amc_s[ki * MARKET_SLOTS_V4..(ki + 1) * MARKET_SLOTS_V4]
+                    .copy_from_slice(&after.obs.mkt_cards);
+                amm_s[ki * MARKET_SLOTS_V4..(ki + 1) * MARKET_SLOTS_V4]
+                    .copy_from_slice(&after.obs.mkt_mask);
+                ams_s[ki * ms_stride..(ki + 1) * ms_stride]
+                    .copy_from_slice(&after.obs.mkt_scalars);
+                auc_s[ki * CARD_BINS_V4..(ki + 1) * CARD_BINS_V4]
+                    .copy_from_slice(&after.obs.unseen_cards);
+                ags_s[ki * F_GLOBAL_SCALARS_V4..(ki + 1) * F_GLOBAL_SCALARS_V4]
+                    .copy_from_slice(&after.obs.global_scalars);
+                aas_s[ki] = after.obs.active_seats;
+                asm_s[ki * MAX_PLAYERS..(ki + 1) * MAX_PLAYERS].copy_from_slice(&after.seat_mask);
+                az_s[ki * MAX_PLAYERS..(ki + 1) * MAX_PLAYERS].copy_from_slice(&after.after_z);
+                ki += 1;
+            }
+        }
+    }
+
+    let d = PyDict::new(py);
+    d.set_item("seat_cards", seat_cards)?;
+    d.set_item("seat_scalars", seat_scalars)?;
+    d.set_item("mkt_cards", mkt_cards)?;
+    d.set_item("mkt_mask", mkt_mask)?;
+    d.set_item("mkt_scalars", mkt_scalars)?;
+    d.set_item("unseen_cards", unseen_cards)?;
+    d.set_item("global_scalars", global_scalars)?;
+    d.set_item("obs_dismiss", obs_dismiss)?;
+    d.set_item("active_seats", active_seats)?;
+    d.set_item("action_mask", action_mask)?;
+    d.set_item("pi_search", pi_search)?;
+    d.set_item("v_search_root", v_search_root)?;
+    d.set_item("z_game", z_game)?;
+    d.set_item("seat_mask", seat_mask)?;
+    d.set_item("subphase", subphase)?;
+    d.set_item("mode_id", mode_id)?;
+    d.set_item("num_players", num_players)?;
+
+    d.set_item("after_seat_cards", after_seat_cards)?;
+    d.set_item("after_seat_scalars", after_seat_scalars)?;
+    d.set_item("after_mkt_cards", after_mkt_cards)?;
+    d.set_item("after_mkt_mask", after_mkt_mask)?;
+    d.set_item("after_mkt_scalars", after_mkt_scalars)?;
+    d.set_item("after_unseen_cards", after_unseen_cards)?;
+    d.set_item("after_global_scalars", after_global_scalars)?;
+    d.set_item("after_active_seats", after_active_seats)?;
+    d.set_item("after_seat_mask", after_seat_mask)?;
+    d.set_item("after_z", after_z)?;
+    Ok(d.unbind())
 }
