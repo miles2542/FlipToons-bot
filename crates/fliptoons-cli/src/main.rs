@@ -33,7 +33,7 @@ use fliptoons_core::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
 use fliptoons_core::state::MAX_PLAYERS;
 use fliptoons_core::search::{advise_search, SearchConfig};
 use fliptoons_core::search_v3::{
-    advise_search_v3, run_flip_phase_priority_key, DeepAlgo, SearchV3Config,
+    advise_search_v3, advise_search_v3_v4, run_flip_phase_priority_key, DeepAlgo, SearchV3Config,
 };
 use fliptoons_core::solver::{
     enumerate_market_turn_candidates, evaluate_final_flip_candidates, solve_final_flip,
@@ -707,8 +707,13 @@ pub(crate) fn probe_non_revealing_same_turn(
     Some(probe)
 }
 
+enum V3BotNet {
+    V23(Arc<PolicyValueNet>),
+    V4(Arc<PolicyValueNetV4>),
+}
+
 pub(crate) struct TelemetryV3Bot {
-    net: Arc<PolicyValueNet>,
+    net: V3BotNet,
     config: SearchV3Config,
     label: String,
     telemetry: Arc<Mutex<SearchTelemetry>>,
@@ -728,7 +733,27 @@ impl TelemetryV3Bot {
         telemetry: Arc<Mutex<SearchTelemetry>>,
     ) -> Self {
         Self {
-            net,
+            net: V3BotNet::V23(net),
+            config,
+            label,
+            telemetry,
+            cached_plan: Vec::new(),
+            plan_cursor: 0,
+            plan_round: 0,
+            plan_seat: 255,
+            plan_phase: None,
+            expected_market: [None; MAX_MARKET_SLOTS],
+        }
+    }
+
+    pub(crate) fn new_v4(
+        net: Arc<PolicyValueNetV4>,
+        config: SearchV3Config,
+        label: String,
+        telemetry: Arc<Mutex<SearchTelemetry>>,
+    ) -> Self {
+        Self {
+            net: V3BotNet::V4(net),
             config,
             label,
             telemetry,
@@ -801,7 +826,14 @@ impl Bot for TelemetryV3Bot {
             rng.next_u64() ^ ((state.round as u64) << 16) ^ (state.active_player as u64),
         );
         let t0 = Instant::now();
-        let advice = advise_search_v3(state, registry, &self.net, &self.config, search_seed);
+        let advice = match &self.net {
+            V3BotNet::V23(net) => {
+                advise_search_v3(state, registry, net, &self.config, search_seed)
+            }
+            V3BotNet::V4(net) => {
+                advise_search_v3_v4(state, registry, net, &self.config, search_seed)
+            }
+        };
         let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if let Ok(mut t) = self.telemetry.lock() {
             t.durations_ms.push(dt_ms);
@@ -1158,37 +1190,20 @@ impl BotSpec {
                 cfg: search_cfg,
                 telemetry: Arc::new(Mutex::new(SearchTelemetry::default())),
             })
-        } else if let Some(path) = spec.strip_prefix("v3search:") {
+        } else if let Some(parsed) = parse_v3search_prefix(spec, v3_cfg) {
+            let (preset_name, cfg, path) = parsed?;
             let bytes = fs::read(path)
                 .map_err(|e| format!("failed to read NN weights '{path}': {e}"))?;
             let net = PolicyValueNet::from_f16_bytes(&bytes)
                 .map_err(|e| format!("failed to parse FTN2/FTN3 weights '{path}': {e}"))?;
-            let mode_tag = if v3_cfg.allows_deep() {
-                match v3_cfg.deep_algo {
-                    DeepAlgo::Puct => format!(
-                        "puct(w={},s={}),fw={},m0={:.1},tp={:.3}",
-                        v3_cfg.puct_worlds,
-                        v3_cfg.puct_sims,
-                        v3_cfg.fast_worlds,
-                        v3_cfg.m0_crn,
-                        v3_cfg.tau_phase
-                    ),
-                    DeepAlgo::TwoRound => format!(
-                        "w={},m0={:.1},tp={:.3}",
-                        v3_cfg.max_deep_worlds, v3_cfg.m0_crn, v3_cfg.tau_phase
-                    ),
-                }
-            } else {
-                format!("fast={},tp={:.3}", v3_cfg.fast_worlds, v3_cfg.tau_phase)
-            };
             Ok(Self::V3Search {
-                label: format!("v3search[{mode_tag}]:{path}"),
+                label: format_v3search_label(preset_name, &cfg, path, false),
                 net: Arc::new(net),
-                cfg: v3_cfg,
+                cfg,
                 telemetry: Arc::new(Mutex::new(SearchTelemetry::default())),
             })
         } else {
-            Err(format!("unknown bot spec '{spec}' (expected random, mc-ev, nn:<path.bin>, expectimax:<path.bin>, or v3search:<path.bin>)"))
+            Err(format!("unknown bot spec '{spec}' (expected random, mc-ev, nn:<path.bin>, expectimax:<path.bin>, v3search:<path.bin>, or v3search[<preset>]:<path.bin>)"))
         }
     }
 
@@ -1260,6 +1275,155 @@ impl BotSpec {
                 Some(Arc::clone(net))
             }
             _ => None,
+        }
+    }
+}
+
+fn parse_v3search_prefix<'a>(
+    spec: &'a str,
+    default_cfg: SearchV3Config,
+) -> Option<Result<(Option<&'static str>, SearchV3Config, &'a str), String>> {
+    if let Some(path) = spec.strip_prefix("v3search:") {
+        return Some(Ok((None, default_cfg, path)));
+    }
+    if let Some(rest) = spec.strip_prefix("v3search[") {
+        let Some((preset_str, path)) = rest.split_once("]:") else {
+            return Some(Err(format!(
+                "invalid v3search spec '{spec}' (expected v3search[<preset>]:<path.bin>)"
+            )));
+        };
+        return Some(
+            parse_v3_preset(preset_str)
+                .map(|(canon, cfg)| (Some(canon), cfg, path)),
+        );
+    }
+    None
+}
+
+fn format_v3search_label(
+    preset_name: Option<&str>,
+    cfg: &SearchV3Config,
+    path: &str,
+    is_v4: bool,
+) -> String {
+    let base_tag = if let Some(preset) = preset_name {
+        preset.to_string()
+    } else if cfg.regime_split {
+        format!(
+            "regime(r{}+,w={},mp={}x{})",
+            cfg.deep_min_round,
+            cfg.regime2_2p_worlds,
+            cfg.regime2_mp_puct_worlds,
+            cfg.regime2_mp_puct_sims
+        )
+    } else if cfg.allows_deep() {
+        match cfg.deep_algo {
+            DeepAlgo::Puct => format!(
+                "puct(w={},s={}),fw={},m0={:.1},tp={:.3}",
+                cfg.puct_worlds, cfg.puct_sims, cfg.fast_worlds, cfg.m0_crn, cfg.tau_phase
+            ),
+            DeepAlgo::TwoRound => format!(
+                "w={},m0={:.1},tp={:.3}",
+                cfg.max_deep_worlds, cfg.m0_crn, cfg.tau_phase
+            ),
+        }
+    } else {
+        format!("fast={},tp={:.3}", cfg.fast_worlds, cfg.tau_phase)
+    };
+    if is_v4 {
+        format!("v3search[{base_tag},ftn4]:{path}")
+    } else {
+        format!("v3search[{base_tag}]:{path}")
+    }
+}
+
+enum BenchBotSpec {
+    Standard(BotSpec),
+    V3SearchV4 {
+        label: String,
+        net: Arc<PolicyValueNetV4>,
+        cfg: SearchV3Config,
+        telemetry: Arc<Mutex<SearchTelemetry>>,
+    },
+}
+
+impl BenchBotSpec {
+    fn parse(
+        spec: &str,
+        mcev_cfg: McEvBotConfig,
+        nn_cfg: NnBotConfig,
+        search_preset_name: &str,
+        search_cfg: SearchConfig,
+        v3_cfg: SearchV3Config,
+    ) -> Result<Self, String> {
+        if let Some(parsed) = parse_v3search_prefix(spec, v3_cfg) {
+            let (preset_name, cfg, path) = parsed?;
+            let bytes = fs::read(path)
+                .map_err(|e| format!("failed to read NN weights '{path}': {e}"))?;
+            if bytes.len() >= 4 && bytes[..4] == FTN4_MAGIC {
+                let net = PolicyValueNetV4::from_bytes(&bytes)
+                    .map_err(|e| format!("failed to parse FTN4 weights '{path}': {e}"))?;
+                return Ok(Self::V3SearchV4 {
+                    label: format_v3search_label(preset_name, &cfg, path, true),
+                    net: Arc::new(net),
+                    cfg,
+                    telemetry: Arc::new(Mutex::new(SearchTelemetry::default())),
+                });
+            }
+            let net = PolicyValueNet::from_f16_bytes(&bytes)
+                .map_err(|e| format!("failed to parse FTN2/FTN3 weights '{path}': {e}"))?;
+            return Ok(Self::Standard(BotSpec::V3Search {
+                label: format_v3search_label(preset_name, &cfg, path, false),
+                net: Arc::new(net),
+                cfg,
+                telemetry: Arc::new(Mutex::new(SearchTelemetry::default())),
+            }));
+        }
+        BotSpec::parse(spec, mcev_cfg, nn_cfg, search_preset_name, search_cfg, v3_cfg)
+            .map(Self::Standard)
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Standard(s) => s.label(),
+            Self::V3SearchV4 { label, .. } => label.as_str(),
+        }
+    }
+
+    fn clear_telemetry(&self) {
+        match self {
+            Self::Standard(s) => s.clear_telemetry(),
+            Self::V3SearchV4 { telemetry, .. } => {
+                if let Ok(mut t) = telemetry.lock() {
+                    t.clear();
+                }
+            }
+        }
+    }
+
+    fn telemetry_summary(&self, role: &str) -> Option<String> {
+        match self {
+            Self::Standard(s) => s.telemetry_summary(role),
+            Self::V3SearchV4 {
+                label, telemetry, ..
+            } => telemetry.lock().ok().and_then(|t| t.summary_line(role, label)),
+        }
+    }
+
+    fn make_bot(&self) -> Box<dyn Bot> {
+        match self {
+            Self::Standard(s) => s.make_bot(),
+            Self::V3SearchV4 {
+                label,
+                net,
+                cfg,
+                telemetry,
+            } => Box::new(TelemetryV3Bot::new_v4(
+                Arc::clone(net),
+                *cfg,
+                label.clone(),
+                Arc::clone(telemetry),
+            )),
         }
     }
 }
@@ -1389,7 +1553,7 @@ fn run_bench(args: &[String]) -> ExitCode {
         }
     };
 
-    let hero_spec = match BotSpec::parse(
+    let hero_spec = match BenchBotSpec::parse(
         hero_arg,
         mcev_cfg,
         nn_cfg,
@@ -1403,7 +1567,7 @@ fn run_bench(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let opp_spec = match BotSpec::parse(
+    let opp_spec = match BenchBotSpec::parse(
         opp_arg,
         mcev_cfg,
         nn_cfg,
@@ -3025,6 +3189,48 @@ mod tests {
             } => assert!(structural_only),
             _ => panic!("expected BotSpec::NnV4 for nn-structural:"),
         }
+
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn bench_bot_spec_autodetects_ftn4_v3search_presets() {
+        let net = PolicyValueNetV4::new_deterministic(789, 0).unwrap();
+        let bytes = net.to_bytes();
+        let tmp_path = std::env::temp_dir().join("fliptoons_test_v3search_ftn4.bin");
+        fs::write(&tmp_path, &bytes).unwrap();
+        let path_str = tmp_path.to_str().unwrap();
+
+        let parsed_preset = BenchBotSpec::parse(
+            &format!("v3search[regime-r4-w48]:{path_str}"),
+            McEvBotConfig::default(),
+            NnBotConfig::default(),
+            "fast",
+            SearchConfig::fast_bench(),
+            SearchV3Config::default(),
+        )
+        .unwrap();
+        match &parsed_preset {
+            BenchBotSpec::V3SearchV4 { label, cfg, .. } => {
+                assert!(label.contains("regime-r4-w48"));
+                assert!(label.contains("ftn4"));
+                assert!(cfg.regime_split);
+                assert_eq!(cfg.deep_min_round, 4);
+                assert_eq!(cfg.regime2_2p_worlds, 48);
+            }
+            _ => panic!("expected BenchBotSpec::V3SearchV4 for v3search[regime-r4-w48]:<ftn4>"),
+        }
+
+        let parsed_plain = BenchBotSpec::parse(
+            &format!("v3search:{path_str}"),
+            McEvBotConfig::default(),
+            NnBotConfig::default(),
+            "fast",
+            SearchConfig::fast_bench(),
+            SearchV3Config::fast_only(4),
+        )
+        .unwrap();
+        assert!(matches!(parsed_plain, BenchBotSpec::V3SearchV4 { .. }));
 
         let _ = fs::remove_file(&tmp_path);
     }

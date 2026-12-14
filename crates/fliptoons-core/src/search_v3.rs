@@ -7,11 +7,18 @@ use crate::deck::DeckBuf;
 use crate::flip::{execute_player_flip, score_player_grid, ScoreContext};
 use crate::grid::PlayerGrid;
 use crate::nn::PolicyValueNet;
+use crate::nn_v4::{NnScratchV4, PolicyValueNetV4};
 use crate::rl::{
-    decode_canonical_action, effective_raccoon_pile, encode_afterstate_observation,
-    encode_observation_with_raccoon, fill_action_mask_with_raccoon, final_flips_are_independent,
-    rl_subphase_of, solve_independent_tie_dp, RlState, ACT_PASS, ACT_RACCOON_PILE_START, FAME_BINS,
-    FAME_MIN, F_GLOBAL, F_SEAT, NUM_ACTIONS,
+    advance_phases_until_decision_or_final_flip, decode_canonical_action, effective_raccoon_pile,
+    encode_afterstate_observation, encode_observation_with_raccoon, fill_action_mask_with_raccoon,
+    final_flips_are_independent, rl_subphase_of, solve_independent_tie_dp, RlState, RlSubphase,
+    ACT_PASS, ACT_RACCOON_PILE_START, FAME_BINS, FAME_MIN, F_GLOBAL, F_SEAT, NUM_ACTIONS,
+};
+use crate::rl_v4::{
+    action_to_index_v4, encode_afterstate_observation_v4_into,
+    encode_observation_v4_with_raccoon_into, fill_legal_action_mask_v4,
+    index_to_action_v4_with_raccoon, ObsV4, ACT_HORSE_KEEP_V4, ACT_MARKET_START_V4, ACT_PASS_V4,
+    ACT_RACCOON_CARD_START_V4, ACT_RACCOON_PILE_START_V4, NUM_ACTIONS_V4,
 };
 use crate::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
 use crate::search::{
@@ -21,8 +28,8 @@ use crate::search::{
 use crate::search_mcts::{select_top_b_actions, MctsTree, PuctEnsemble};
 use crate::solver::{evaluate_deck_flip_ev, sanitize_search_state, FlipStats};
 use crate::state::{
-    Action, GameState, Phase, SubPhase, CRITICS_CHOICE_BONUS, FINAL_FLIP_THRESHOLD,
-    MAX_PLAYERS,
+    Action, GameState, IllegalActionReason, Phase, SubPhase, CRITICS_CHOICE_BONUS,
+    FINAL_FLIP_THRESHOLD, MAX_PLAYERS,
 };
 
 pub(crate) const MAX_NN_BATCH: usize = 64;
@@ -302,6 +309,961 @@ fn select_top_k_with_pass(
     }
     top
 }
+
+#[derive(Clone, Copy)]
+enum SearchNet<'a> {
+    V23(&'a PolicyValueNet),
+    V4(&'a PolicyValueNetV4),
+}
+
+impl<'a> SearchNet<'a> {
+    #[inline]
+    fn is_v4(self) -> bool {
+        matches!(self, Self::V4(_))
+    }
+}
+
+struct V4ScratchBufs {
+    scratch: NnScratchV4,
+    obs_batch: Vec<ObsV4>,
+    logits_batch: Vec<[f32; NUM_ACTIONS_V4]>,
+    v_batch: Vec<[f32; MAX_PLAYERS]>,
+    masks_batch: Vec<[bool; NUM_ACTIONS_V4]>,
+}
+
+impl V4ScratchBufs {
+    fn new() -> Self {
+        Self {
+            scratch: NnScratchV4::new(MAX_NN_BATCH),
+            obs_batch: vec![ObsV4::zeroed(); MAX_NN_BATCH],
+            logits_batch: vec![[0.0f32; NUM_ACTIONS_V4]; MAX_NN_BATCH],
+            v_batch: vec![[0.0f32; MAX_PLAYERS]; MAX_NN_BATCH],
+            masks_batch: vec![[false; NUM_ACTIONS_V4]; MAX_NN_BATCH],
+        }
+    }
+}
+
+#[inline]
+fn legal_softmax_v4(
+    logits: &[f32; NUM_ACTIONS_V4],
+    mask: &[bool; NUM_ACTIONS_V4],
+) -> [f32; NUM_ACTIONS_V4] {
+    let mut max_l = f32::NEG_INFINITY;
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] && logits[i] > max_l {
+            max_l = logits[i];
+        }
+    }
+    let mut probs = [0.0f32; NUM_ACTIONS_V4];
+    if !max_l.is_finite() {
+        return probs;
+    }
+    let mut sum = 0.0f32;
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] {
+            let e = (logits[i] - max_l).exp();
+            probs[i] = e;
+            sum += e;
+        }
+    }
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for i in 0..NUM_ACTIONS_V4 {
+            if mask[i] {
+                probs[i] *= inv;
+            }
+        }
+    }
+    probs
+}
+
+#[inline]
+fn argmax_legal_v4(logits: &[f32; NUM_ACTIONS_V4], mask: &[bool; NUM_ACTIONS_V4]) -> usize {
+    let mut best = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] && logits[i] > best_v {
+            best_v = logits[i];
+            best = i;
+        }
+    }
+    best
+}
+
+fn select_top_k_with_pass_v4(
+    probs: &[f32; NUM_ACTIONS_V4],
+    mask: &[bool; NUM_ACTIONS_V4],
+    k: usize,
+) -> Vec<(usize, f32)> {
+    let mut top: Vec<(usize, f32)> = (0..NUM_ACTIONS_V4)
+        .filter(|&a| mask[a])
+        .map(|a| (a, probs[a]))
+        .collect();
+    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+    top.truncate(k);
+    if k > 0 && mask[ACT_PASS_V4] && !top.iter().any(|&(a, _)| a == ACT_PASS_V4) {
+        if top.len() < k {
+            top.push((ACT_PASS_V4, probs[ACT_PASS_V4]));
+        } else {
+            top[k - 1] = (ACT_PASS_V4, probs[ACT_PASS_V4]);
+        }
+    }
+    top
+}
+
+fn select_top_b_actions_v4(
+    rl: &RlState,
+    probs: &[f32; NUM_ACTIONS_V4],
+    mask: &[bool; NUM_ACTIONS_V4],
+) -> Vec<(usize, f32)> {
+    let b = if is_final_market_turn(&rl.game) || is_special_subphase(rl.game.subphase) {
+        6
+    } else {
+        4
+    };
+
+    let mut legal: Vec<(usize, f32)> = (0..NUM_ACTIONS_V4)
+        .filter(|&a| mask[a])
+        .map(|a| (a, probs[a]))
+        .collect();
+    legal.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut chosen: Vec<(usize, f32)> = legal.into_iter().take(b).collect();
+
+    if mask[ACT_PASS_V4] && !chosen.iter().any(|&(a, _)| a == ACT_PASS_V4) {
+        chosen.push((ACT_PASS_V4, probs[ACT_PASS_V4]));
+    }
+
+    if !is_special_subphase(rl.game.subphase) {
+        for slot in 0..rl.game.market_slot_count() {
+            let aid = ACT_MARKET_START_V4 + slot;
+            if aid < NUM_ACTIONS_V4 && mask[aid] {
+                if let Some(ci) = rl.game.market[slot] {
+                    if matches!(ci.card, CardId::CROW | CardId::RACCOON | CardId::PIG)
+                        && !chosen.iter().any(|&(a, _)| a == aid)
+                    {
+                        chosen.push((aid, probs[aid]));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sum = 0.0f32;
+    for &mut (_, ref mut p) in &mut chosen {
+        *p = p.max(1e-5);
+        sum += *p;
+    }
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for &mut (_, ref mut p) in &mut chosen {
+            *p *= inv;
+        }
+    }
+    chosen
+}
+
+fn select_gumbel_crn_action_v4(
+    logits: &[f32; NUM_ACTIONS_V4],
+    mask: &[bool; NUM_ACTIONS_V4],
+    rollout_seed: u64,
+    seat: u8,
+    market_action_index: u8,
+    subphase: RlSubphase,
+    tau: f32,
+    ratio_min: f32,
+    top_k: usize,
+) -> usize {
+    const GUMBEL_EPS_V4: f64 = 1e-12;
+    let mut best_greedy = 0usize;
+    let mut max_logit = f32::NEG_INFINITY;
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] && logits[i] > max_logit {
+            max_logit = logits[i];
+            best_greedy = i;
+        }
+    }
+    if tau <= 0.0 || !max_logit.is_finite() {
+        return best_greedy;
+    }
+
+    let mut candidates: [(usize, f32); NUM_ACTIONS_V4] = [(0, f32::NEG_INFINITY); NUM_ACTIONS_V4];
+    let mut count = 0usize;
+    let ln_ratio = if ratio_min > 0.0 {
+        ratio_min.ln()
+    } else {
+        f32::NEG_INFINITY
+    };
+    for i in 0..NUM_ACTIONS_V4 {
+        if mask[i] && (logits[i] - max_logit) >= ln_ratio {
+            candidates[count] = (i, logits[i]);
+            count += 1;
+        }
+    }
+    if count <= 1 {
+        return best_greedy;
+    }
+
+    candidates[..count].sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let keep = count.min(top_k.max(1));
+
+    let inv_tau = 1.0f64 / (tau as f64);
+    let sub_u64 = subphase as u8 as u64;
+    let base_key = rollout_seed
+        ^ ((seat as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ ((market_action_index as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        ^ (sub_u64.wrapping_mul(0x94D0_49BB_1331_11EB));
+
+    let mut chosen = candidates[0].0;
+    let mut best_perturbed = f64::NEG_INFINITY;
+    for &(act_id, logit) in &candidates[..keep] {
+        let h = splitmix64(base_key ^ ((act_id as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)));
+        let u = (((h >> 11) as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64));
+        let u = u.clamp(GUMBEL_EPS_V4, 1.0 - GUMBEL_EPS_V4);
+        let gumbel = -(-u.ln()).ln();
+        let val = (logit as f64) * inv_tau + gumbel;
+        if val > best_perturbed {
+            best_perturbed = val;
+            chosen = act_id;
+        }
+    }
+    chosen
+}
+
+fn apply_single_canonical_action_v4(
+    rl: &mut RlState,
+    registry: &CardRegistry,
+    action_id: usize,
+) -> Result<(bool, bool), IllegalActionReason> {
+    if let SubPhase::RaccoonHire { .. } = rl.game.subphase {
+        if (ACT_RACCOON_PILE_START_V4..ACT_HORSE_KEEP_V4).contains(&action_id) {
+            let rel_seat = action_id - ACT_RACCOON_PILE_START_V4;
+            let n = rl.game.num_players as usize;
+            if rel_seat >= n || rl.effective_raccoon_pile().is_some() {
+                return Err(IllegalActionReason::InvalidTarget);
+            }
+            let abs_seat = ((rl.game.active_player as usize) + rel_seat) % n;
+            if rl.game.players[abs_seat].dismissed.is_empty() {
+                return Err(IllegalActionReason::InvalidTarget);
+            }
+            rl.raccoon_selected_pile = Some(abs_seat as u8);
+            return Ok((false, false));
+        }
+    }
+
+    let engine_action = index_to_action_v4_with_raccoon(
+        &rl.game,
+        action_id,
+        rl.game.active_player as usize,
+        rl.raccoon_selected_pile,
+        registry,
+    )
+    .ok_or(IllegalActionReason::InvalidTarget)?;
+    let prev_toon_len = rl.game.toon_deck.len();
+    let is_pig_toon = matches!(engine_action, Action::PigPlaceInDeck(None));
+    let is_crow_hire = matches!(engine_action, Action::CrowChoose(Some(_)));
+    let is_horse_last = matches!(
+        rl.game.subphase,
+        SubPhase::HorseMarketCycle { market_slot, .. } if (market_slot as usize) + 1 >= rl.game.market_slot_count()
+    );
+    let is_pass_turn = matches!(engine_action, Action::PassMarketTurn);
+
+    rl.game.apply_action(registry, engine_action)?;
+    rl.raccoon_selected_pile = None;
+
+    let toon_drew = rl.game.toon_deck.len() < prev_toon_len;
+    let hidden_reveal = is_pig_toon || ((is_crow_hire || is_horse_last) && toon_drew);
+    Ok((hidden_reveal, is_pass_turn))
+}
+
+#[inline]
+fn apply_single_canonical_action_for(
+    rl: &mut RlState,
+    registry: &CardRegistry,
+    action_id: usize,
+    is_v4: bool,
+) -> Result<(bool, bool), IllegalActionReason> {
+    if is_v4 {
+        apply_single_canonical_action_v4(rl, registry, action_id)
+    } else {
+        rl.apply_single_canonical_action(registry, action_id)
+    }
+}
+
+#[inline]
+fn decode_action_for(
+    state: &GameState,
+    registry: &CardRegistry,
+    raccoon_pile: Option<u8>,
+    action_id: usize,
+    is_v4: bool,
+) -> Option<Action> {
+    if is_v4 {
+        index_to_action_v4_with_raccoon(
+            state,
+            action_id,
+            state.active_player as usize,
+            raccoon_pile,
+            registry,
+        )
+    } else {
+        decode_canonical_action(state, registry, raccoon_pile, action_id).ok()
+    }
+}
+
+fn advance_to_decision_or_terminal_for(
+    rl: &mut RlState,
+    registry: &CardRegistry,
+    is_v4: bool,
+) -> bool {
+    if !is_v4 {
+        return rl.advance_to_decision_or_terminal(registry).done;
+    }
+    loop {
+        let _ = advance_phases_until_decision_or_final_flip(&mut rl.game, registry);
+        if rl.is_terminal() {
+            rl.raccoon_selected_pile = None;
+            return true;
+        }
+        if !matches!(rl.game.subphase, SubPhase::RaccoonHire { .. }) {
+            rl.raccoon_selected_pile = None;
+        }
+        let mut mask = [false; NUM_ACTIONS_V4];
+        fill_legal_action_mask_v4(&rl.game, rl.raccoon_selected_pile, registry, &mut mask);
+        let mut count = 0usize;
+        let mut sole = 0usize;
+        for (i, &legal) in mask.iter().enumerate() {
+            if legal {
+                count += 1;
+                sole = i;
+            }
+        }
+        if count == 0 {
+            return true;
+        }
+        if count == 1 {
+            if apply_single_canonical_action_v4(rl, registry, sole).is_err() {
+                return true;
+            }
+            continue;
+        }
+        return false;
+    }
+}
+
+fn advance_until_decision_or_flip_for(
+    rl: &mut RlState,
+    registry: &CardRegistry,
+    is_v4: bool,
+) -> bool {
+    if !is_v4 {
+        return advance_until_decision_or_flip(rl, registry);
+    }
+    loop {
+        match rl.game.phase {
+            Phase::Flip | Phase::FinalFlip | Phase::GameOver => return true,
+            Phase::AfterMarket => rl.game.resolve_after_market(registry),
+            Phase::Cleanup => rl.game.resolve_cleanup(registry),
+            Phase::CheckFame => rl.game.resolve_check_fame(registry),
+            Phase::AfterFlip | Phase::Market => {
+                if rl.game.subphase == SubPhase::None {
+                    if rl.game.phase == Phase::AfterFlip {
+                        rl.game.phase = Phase::Market;
+                        rl.game.subphase = SubPhase::MarketAction;
+                        rl.game.active_player = rl.game.first_player;
+                        continue;
+                    }
+                    rl.game.phase = Phase::AfterMarket;
+                    continue;
+                }
+                if !matches!(rl.game.subphase, SubPhase::RaccoonHire { .. }) {
+                    rl.raccoon_selected_pile = None;
+                }
+                let mut mask = [false; NUM_ACTIONS_V4];
+                fill_legal_action_mask_v4(&rl.game, rl.raccoon_selected_pile, registry, &mut mask);
+                let mut legal_n = 0usize;
+                let mut sole = 0usize;
+                for (a, &ok) in mask.iter().enumerate() {
+                    if ok {
+                        legal_n += 1;
+                        sole = a;
+                    }
+                }
+                if legal_n == 0 {
+                    return true;
+                }
+                if legal_n == 1 {
+                    let _ = apply_single_canonical_action_v4(rl, registry, sole);
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Self-contained V4 Max-N PUCT Ensemble (147-action space, zero-alloc NnScratchV4)
+// ============================================================================
+
+const NO_CHILD_V4: u32 = u32::MAX;
+const PUCT_FINAL_LEAF_MC_FLIPS_V4: u32 = 128;
+const MAX_SELECT_DEPTH_V4: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
+struct MctsEdgeV4 {
+    action_id: u16,
+    prior: f32,
+    child: u32,
+}
+
+#[derive(Clone, Debug)]
+enum MctsNodeKindV4 {
+    Decision {
+        expanded: bool,
+        edges_start: u32,
+        edges_len: u16,
+    },
+    FlipChance {
+        cached_v: Option<[f64; MAX_PLAYERS]>,
+    },
+    Terminal {
+        cached_v: Option<[f64; MAX_PLAYERS]>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct MctsNodeV4 {
+    state: RlState,
+    depth: u16,
+    visits: u32,
+    w_vec: [f64; MAX_PLAYERS],
+    v_prior: [f64; MAX_PLAYERS],
+    kind: MctsNodeKindV4,
+}
+
+#[derive(Clone, Debug)]
+struct MctsTreeV4 {
+    cand_idx: usize,
+    world_idx: u32,
+    num_players: usize,
+    nodes: Vec<MctsNodeV4>,
+    edges: Vec<MctsEdgeV4>,
+}
+
+impl MctsTreeV4 {
+    fn new_terminal(
+        cand_idx: usize,
+        world_idx: u32,
+        num_players: usize,
+        state: RlState,
+        v_vec: [f64; MAX_PLAYERS],
+    ) -> Self {
+        let node = MctsNodeV4 {
+            state,
+            depth: 0,
+            visits: 1,
+            w_vec: v_vec,
+            v_prior: v_vec,
+            kind: MctsNodeKindV4::Terminal {
+                cached_v: Some(v_vec),
+            },
+        };
+        Self {
+            cand_idx,
+            world_idx,
+            num_players,
+            nodes: vec![node],
+            edges: Vec::new(),
+        }
+    }
+
+    fn new_decision_root(
+        cand_idx: usize,
+        world_idx: u32,
+        num_players: usize,
+        state: RlState,
+        v_dec: [f64; MAX_PLAYERS],
+        top_actions: &[(usize, f32)],
+    ) -> Self {
+        let mut edges = Vec::with_capacity(top_actions.len() * 8);
+        for &(aid, pr) in top_actions {
+            edges.push(MctsEdgeV4 {
+                action_id: aid as u16,
+                prior: pr,
+                child: NO_CHILD_V4,
+            });
+        }
+        let edges_len = edges.len() as u16;
+        let root = MctsNodeV4 {
+            state,
+            depth: 0,
+            visits: 1,
+            w_vec: v_dec,
+            v_prior: v_dec,
+            kind: MctsNodeKindV4::Decision {
+                expanded: true,
+                edges_start: 0,
+                edges_len,
+            },
+        };
+        let mut nodes = Vec::with_capacity(32);
+        nodes.push(root);
+        Self {
+            cand_idx,
+            world_idx,
+            num_players,
+            nodes,
+            edges,
+        }
+    }
+
+    #[inline]
+    fn is_terminal_root(&self) -> bool {
+        matches!(self.nodes[0].kind, MctsNodeKindV4::Terminal { .. })
+    }
+
+    #[inline]
+    fn root_q_hero(&self, hero: usize) -> f64 {
+        let root = &self.nodes[0];
+        if root.visits == 0 {
+            return 0.0;
+        }
+        let (edges_start, edges_len) = match root.kind {
+            MctsNodeKindV4::Decision {
+                expanded: true,
+                edges_start,
+                edges_len,
+            } if edges_len > 0 => (edges_start as usize, edges_len as usize),
+            _ => return root.w_vec[hero] / (root.visits as f64),
+        };
+
+        let mut max_visits = 0u32;
+        for ei in edges_start..(edges_start + edges_len) {
+            let child = self.edges[ei].child;
+            if child != NO_CHILD_V4 {
+                let v = self.nodes[child as usize].visits;
+                if v > max_visits {
+                    max_visits = v;
+                }
+            }
+        }
+        if max_visits == 0 {
+            return root.w_vec[hero] / (root.visits as f64);
+        }
+        if max_visits == 1 {
+            let p = root.state.game.active_player as usize;
+            let mut best_q_p = f64::NEG_INFINITY;
+            let mut best_q_hero = root.w_vec[hero] / (root.visits as f64);
+            for ei in edges_start..(edges_start + edges_len) {
+                let child = self.edges[ei].child;
+                if child != NO_CHILD_V4 {
+                    let cn = &self.nodes[child as usize];
+                    if cn.visits > 0 {
+                        let q_p = cn.w_vec[p] / (cn.visits as f64);
+                        if q_p > best_q_p {
+                            best_q_p = q_p;
+                            best_q_hero = cn.w_vec[hero] / (cn.visits as f64);
+                        }
+                    }
+                }
+            }
+            return best_q_hero;
+        }
+
+        let mut w_sum = 0.0f64;
+        let mut q_sum = 0.0f64;
+        for ei in edges_start..(edges_start + edges_len) {
+            let child = self.edges[ei].child;
+            if child != NO_CHILD_V4 {
+                let cn = &self.nodes[child as usize];
+                if cn.visits > 0 && cn.visits.saturating_mul(3) >= max_visits.saturating_mul(2) {
+                    let vf = cn.visits as f64;
+                    let weight = vf * vf;
+                    w_sum += weight;
+                    q_sum += weight * (cn.w_vec[hero] / vf);
+                }
+            }
+        }
+        if w_sum > 0.0 {
+            q_sum / w_sum
+        } else {
+            root.w_vec[hero] / (root.visits as f64)
+        }
+    }
+
+    #[inline]
+    fn backup(&mut self, path: &[u32], val: &[f64; MAX_PLAYERS]) {
+        let n = self.num_players;
+        for &ni in path {
+            let node = &mut self.nodes[ni as usize];
+            node.visits += 1;
+            for s in 0..n {
+                node.w_vec[s] += val[s];
+            }
+        }
+    }
+
+    fn select_decision_edge(&self, node_idx: u32, c_puct: f64, fpu_penalty: f64) -> Option<usize> {
+        let node = &self.nodes[node_idx as usize];
+        let (edges_start, edges_len) = match node.kind {
+            MctsNodeKindV4::Decision {
+                expanded: true,
+                edges_start,
+                edges_len,
+            } => (edges_start as usize, edges_len as usize),
+            _ => return None,
+        };
+        if edges_len == 0 {
+            return None;
+        }
+        let p = node.state.game.active_player as usize;
+        let sqrt_n = (node.visits.max(1) as f64).sqrt();
+        let fpu = (node.v_prior[p] - fpu_penalty).clamp(0.0, 1.0);
+
+        let mut best_edge_idx = edges_start;
+        let mut best_score = f64::NEG_INFINITY;
+        for ei in edges_start..(edges_start + edges_len) {
+            let e = self.edges[ei];
+            let (n_child, q_p) = if e.child == NO_CHILD_V4 {
+                (0u32, fpu)
+            } else {
+                let cn = &self.nodes[e.child as usize];
+                if cn.visits == 0 {
+                    (0u32, fpu)
+                } else {
+                    (cn.visits, cn.w_vec[p] / (cn.visits as f64))
+                }
+            };
+            let score = q_p + c_puct * (e.prior as f64) * sqrt_n / (1.0 + (n_child as f64));
+            if score > best_score {
+                best_score = score;
+                best_edge_idx = ei;
+            }
+        }
+        Some(best_edge_idx)
+    }
+
+    fn expand_decision_node(
+        &mut self,
+        node_idx: u32,
+        v_dec: [f64; MAX_PLAYERS],
+        top_actions: &[(usize, f32)],
+    ) {
+        let edges_start = self.edges.len() as u32;
+        for &(aid, pr) in top_actions {
+            self.edges.push(MctsEdgeV4 {
+                action_id: aid as u16,
+                prior: pr,
+                child: NO_CHILD_V4,
+            });
+        }
+        let edges_len = top_actions.len() as u16;
+        let node = &mut self.nodes[node_idx as usize];
+        node.v_prior = v_dec;
+        node.kind = MctsNodeKindV4::Decision {
+            expanded: true,
+            edges_start,
+            edges_len,
+        };
+    }
+
+    fn push_child_from_state(&mut self, rl: RlState, depth: u16, stopped: bool) -> u32 {
+        let kind = if matches!(rl.game.phase, Phase::FinalFlip | Phase::GameOver) {
+            MctsNodeKindV4::Terminal { cached_v: None }
+        } else if rl.game.phase == Phase::Flip {
+            MctsNodeKindV4::FlipChance { cached_v: None }
+        } else if stopped {
+            MctsNodeKindV4::Terminal { cached_v: None }
+        } else {
+            MctsNodeKindV4::Decision {
+                expanded: false,
+                edges_start: 0,
+                edges_len: 0,
+            }
+        };
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(MctsNodeV4 {
+            state: rl,
+            depth,
+            visits: 0,
+            w_vec: [0.0; MAX_PLAYERS],
+            v_prior: [0.0; MAX_PLAYERS],
+            kind,
+        });
+        idx
+    }
+}
+
+struct PendingLeafV4 {
+    tree_idx: usize,
+    node_idx: u32,
+    path: Vec<u32>,
+}
+
+struct PuctEnsembleV4 {
+    trees: Vec<MctsTreeV4>,
+    cand_active: Vec<bool>,
+    base_seed: u64,
+    c_puct: f64,
+    fpu_penalty: f64,
+    sims_done: u32,
+}
+
+impl PuctEnsembleV4 {
+    fn new(num_cands: usize, base_seed: u64, c_puct: f64, fpu_penalty: f64) -> Self {
+        Self {
+            trees: Vec::new(),
+            cand_active: vec![false; num_cands],
+            base_seed,
+            c_puct,
+            fpu_penalty,
+            sims_done: 0,
+        }
+    }
+
+    fn set_cand_active(&mut self, cand_idx: usize, active: bool) {
+        if cand_idx < self.cand_active.len() {
+            self.cand_active[cand_idx] = active;
+        }
+    }
+
+    fn push_tree(&mut self, tree: MctsTreeV4) {
+        self.trees.push(tree);
+    }
+
+    fn trees(&self) -> &[MctsTreeV4] {
+        &self.trees
+    }
+
+    fn sims_done(&self) -> u32 {
+        self.sims_done
+    }
+
+    fn active_tree_count(&self) -> usize {
+        self.trees
+            .iter()
+            .filter(|t| self.cand_active.get(t.cand_idx).copied().unwrap_or(false) && !t.is_terminal_root())
+            .count()
+    }
+
+    fn run_lockstep_sims(
+        &mut self,
+        n_sims: u32,
+        registry: &CardRegistry,
+        net: &PolicyValueNetV4,
+        bufs: &mut V4ScratchBufs,
+        nn_evals: &mut u32,
+    ) {
+        if n_sims == 0 || self.trees.is_empty() {
+            return;
+        }
+        let mut pending_dec: Vec<PendingLeafV4> = Vec::with_capacity(self.trees.len());
+        let mut pending_flip: Vec<PendingLeafV4> = Vec::with_capacity(self.trees.len());
+
+        for _ in 0..n_sims {
+            pending_dec.clear();
+            pending_flip.clear();
+
+            for ti in 0..self.trees.len() {
+                let ci = self.trees[ti].cand_idx;
+                if !self.cand_active.get(ci).copied().unwrap_or(false)
+                    || self.trees[ti].is_terminal_root()
+                {
+                    continue;
+                }
+
+                let mut node_idx = 0u32;
+                let mut path = Vec::with_capacity(16);
+                path.push(0u32);
+
+                for _step in 0..MAX_SELECT_DEPTH_V4 {
+                    let kind_tag = match &self.trees[ti].nodes[node_idx as usize].kind {
+                        MctsNodeKindV4::Terminal { cached_v } => {
+                            if let Some(v) = *cached_v {
+                                self.trees[ti].backup(&path, &v);
+                                break;
+                            }
+                            0u8
+                        }
+                        MctsNodeKindV4::FlipChance { cached_v } => {
+                            if let Some(v) = *cached_v {
+                                self.trees[ti].backup(&path, &v);
+                                break;
+                            }
+                            1u8
+                        }
+                        MctsNodeKindV4::Decision { expanded, .. } => {
+                            if *expanded { 3u8 } else { 2u8 }
+                        }
+                    };
+
+                    match kind_tag {
+                        0 => {
+                            let depth = self.trees[ti].nodes[node_idx as usize].depth;
+                            let world_idx = self.trees[ti].world_idx;
+                            let leaf_seed = splitmix64(
+                                self.base_seed
+                                    ^ 0xF1A1_7E00
+                                    ^ ((world_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                                    ^ ((node_idx as u64) << 16)
+                                    ^ (depth as u64),
+                            );
+                            let v = evaluate_final_state_win_probs(
+                                &self.trees[ti].nodes[node_idx as usize].state.game,
+                                registry,
+                                PUCT_FINAL_LEAF_MC_FLIPS_V4,
+                                leaf_seed,
+                            );
+                            self.trees[ti].nodes[node_idx as usize].kind =
+                                MctsNodeKindV4::Terminal { cached_v: Some(v) };
+                            self.trees[ti].backup(&path, &v);
+                            break;
+                        }
+                        1 => {
+                            pending_flip.push(PendingLeafV4 {
+                                tree_idx: ti,
+                                node_idx,
+                                path,
+                            });
+                            break;
+                        }
+                        2 => {
+                            pending_dec.push(PendingLeafV4 {
+                                tree_idx: ti,
+                                node_idx,
+                                path,
+                            });
+                            break;
+                        }
+                        _ => {
+                            let Some(edge_idx) = self.trees[ti].select_decision_edge(
+                                node_idx,
+                                self.c_puct,
+                                self.fpu_penalty,
+                            ) else {
+                                let v = self.trees[ti].nodes[node_idx as usize].v_prior;
+                                self.trees[ti].backup(&path, &v);
+                                break;
+                            };
+                            let existing_child = self.trees[ti].edges[edge_idx].child;
+                            let next_child = if existing_child != NO_CHILD_V4 {
+                                existing_child
+                            } else {
+                                let act_id = self.trees[ti].edges[edge_idx].action_id as usize;
+                                let depth = self.trees[ti].nodes[node_idx as usize].depth;
+                                let mut child_rl =
+                                    self.trees[ti].nodes[node_idx as usize].state.clone();
+                                if apply_single_canonical_action_v4(&mut child_rl, registry, act_id)
+                                    .is_err()
+                                {
+                                    let v = self.trees[ti].nodes[node_idx as usize].v_prior;
+                                    self.trees[ti].backup(&path, &v);
+                                    break;
+                                }
+                                let stopped =
+                                    advance_until_decision_or_flip_for(&mut child_rl, registry, true);
+                                let child_idx = self.trees[ti].push_child_from_state(
+                                    child_rl,
+                                    depth.saturating_add(1),
+                                    stopped,
+                                );
+                                self.trees[ti].edges[edge_idx].child = child_idx;
+                                child_idx
+                            };
+                            path.push(next_child);
+                            node_idx = next_child;
+                        }
+                    }
+                }
+            }
+
+            // Batched V4 Decision leaf expansion.
+            for chunk in pending_dec.chunks(MAX_NN_BATCH) {
+                let b = chunk.len();
+                for (bi, leaf) in chunk.iter().enumerate() {
+                    let rl = &self.trees[leaf.tree_idx].nodes[leaf.node_idx as usize].state;
+                    encode_observation_v4_with_raccoon_into(
+                        &rl.game,
+                        rl.game.active_player as usize,
+                        rl.raccoon_selected_pile,
+                        registry,
+                        false,
+                        &mut bufs.obs_batch[bi],
+                    );
+                    fill_legal_action_mask_v4(
+                        &rl.game,
+                        rl.raccoon_selected_pile,
+                        registry,
+                        &mut bufs.masks_batch[bi],
+                    );
+                }
+                net.forward_batch(
+                    &bufs.obs_batch[..b],
+                    &mut bufs.scratch,
+                    &mut bufs.logits_batch[..b],
+                    &mut bufs.v_batch[..b],
+                );
+                *nn_evals += b as u32;
+
+                for (bi, leaf) in chunk.iter().enumerate() {
+                    let tree = &mut self.trees[leaf.tree_idx];
+                    let rl = &tree.nodes[leaf.node_idx as usize].state;
+                    let abs_v_f32 = rotate_v_vec_to_absolute(
+                        &bufs.v_batch[bi],
+                        rl.game.active_player,
+                        rl.game.num_players,
+                    );
+                    let mut abs_v = [0.0f64; MAX_PLAYERS];
+                    for s in 0..tree.num_players {
+                        abs_v[s] = abs_v_f32[s] as f64;
+                    }
+                    let probs = legal_softmax_v4(&bufs.logits_batch[bi], &bufs.masks_batch[bi]);
+                    let top = select_top_b_actions_v4(rl, &probs, &bufs.masks_batch[bi]);
+                    tree.expand_decision_node(leaf.node_idx, abs_v, &top);
+                    tree.backup(&leaf.path, &abs_v);
+                }
+            }
+
+            // Batched V4 V_after evaluation for FlipChance leaves.
+            for chunk in pending_flip.chunks(MAX_NN_BATCH) {
+                let b = chunk.len();
+                for (bi, leaf) in chunk.iter().enumerate() {
+                    let st = &self.trees[leaf.tree_idx].nodes[leaf.node_idx as usize].state.game;
+                    encode_afterstate_observation_v4_into(st, registry, false, &mut bufs.obs_batch[bi]);
+                }
+                net.forward_v_after_batch(
+                    &bufs.obs_batch[..b],
+                    &mut bufs.scratch,
+                    &mut bufs.v_batch[..b],
+                );
+                *nn_evals += b as u32;
+
+                for (bi, leaf) in chunk.iter().enumerate() {
+                    let tree = &mut self.trees[leaf.tree_idx];
+                    let st = &tree.nodes[leaf.node_idx as usize].state.game;
+                    // encode_afterstate_observation_v4_into uses perspective = first_player.
+                    let abs_v_f32 = rotate_v_vec_to_absolute(
+                        &bufs.v_batch[bi],
+                        st.first_player,
+                        st.num_players,
+                    );
+                    let mut v_after = [0.0f64; MAX_PLAYERS];
+                    for s in 0..tree.num_players {
+                        v_after[s] = abs_v_f32[s] as f64;
+                    }
+                    tree.nodes[leaf.node_idx as usize].kind = MctsNodeKindV4::FlipChance {
+                        cached_v: Some(v_after),
+                    };
+                    tree.backup(&leaf.path, &v_after);
+                }
+            }
+
+            self.sims_done += 1;
+        }
+    }
+}
+
 
 #[inline]
 fn build_owned_deck(state: &GameState, seat: usize) -> DeckBuf {
@@ -796,6 +1758,61 @@ fn canonical_action_prob(
     canon.map(|id| probs[id]).unwrap_or(1e-7).max(1e-7)
 }
 
+fn canonical_action_prob_v4(
+    state: &GameState,
+    action: Action,
+    probs: &[f32; NUM_ACTIONS_V4],
+    registry: &CardRegistry,
+    net: &PolicyValueNetV4,
+    bufs: &mut V4ScratchBufs,
+    raccoon_cache: &mut [Option<[f32; NUM_ACTIONS_V4]>; MAX_PLAYERS],
+    nn_evals: &mut u32,
+) -> f32 {
+    let hero = state.active_player as usize;
+    if let Action::RaccoonChoose(Some((owner, idx))) = action {
+        let card_id = state.players[owner as usize]
+            .dismissed
+            .as_slice()
+            .get(idx)
+            .map(|c| c.card);
+        if effective_raccoon_pile(state, None) == Some(owner) {
+            return card_id
+                .filter(|cid| cid.is_valid())
+                .map(|cid| probs[ACT_RACCOON_CARD_START_V4 + cid.index()])
+                .unwrap_or(1e-4f32)
+                .max(1e-7f32);
+        }
+        let n = state.num_players as usize;
+        let rel = (owner as usize + n - hero) % n;
+        let p_pile = probs[ACT_RACCOON_PILE_START_V4 + rel].max(1e-7);
+        let card_probs = raccoon_cache[owner as usize].get_or_insert_with(|| {
+            encode_observation_v4_with_raccoon_into(
+                state,
+                hero,
+                Some(owner),
+                registry,
+                false,
+                &mut bufs.obs_batch[0],
+            );
+            let (logits, _vv) = net.forward(&bufs.obs_batch[0], &mut bufs.scratch);
+            *nn_evals += 1;
+            fill_legal_action_mask_v4(state, Some(owner), registry, &mut bufs.masks_batch[0]);
+            legal_softmax_v4(&logits, &bufs.masks_batch[0])
+        });
+        let p_card: f32 = card_id
+            .filter(|cid| cid.is_valid())
+            .map(|cid| card_probs[ACT_RACCOON_CARD_START_V4 + cid.index()])
+            .unwrap_or(1e-4f32)
+            .max(1e-7f32);
+        return (p_pile * p_card).max(1e-7f32);
+    }
+
+    action_to_index_v4(state, action, hero, registry)
+        .map(|id| probs[id])
+        .unwrap_or(1e-7)
+        .max(1e-7)
+}
+
 fn is_force_included_root_action(
     state: &GameState,
     action: Action,
@@ -1019,6 +2036,133 @@ fn build_greedy_pv(
     (pv, false)
 }
 
+fn build_greedy_pv_v4(
+    sanitized_root: &GameState,
+    root_action: Action,
+    registry: &CardRegistry,
+    net: &PolicyValueNetV4,
+    bufs: &mut V4ScratchBufs,
+    nn_evals: &mut u32,
+) -> (Vec<Action>, bool) {
+    let hero = sanitized_root.active_player;
+    let root_phase = sanitized_root.phase;
+    let mut cur = *sanitized_root;
+    let mut pv = vec![root_action];
+
+    let mut next = cur;
+    if next.apply_action(registry, root_action).is_err() {
+        return (pv, false);
+    }
+    let rev0 = step_reveals_hidden(&cur, root_action, &next);
+    let turn_ended0 = next.phase != root_phase || next.active_player != hero;
+    if turn_ended0 {
+        return (pv, false);
+    }
+    if rev0 {
+        return (pv, true);
+    }
+    cur = next;
+
+    for _ in 0..7 {
+        fill_legal_action_mask_v4(&cur, None, registry, &mut bufs.masks_batch[0]);
+        let mut count = 0usize;
+        let mut sole = 0usize;
+        for (i, &ok) in bufs.masks_batch[0].iter().enumerate() {
+            if ok {
+                count += 1;
+                sole = i;
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        let chosen_id = if count == 1 {
+            sole
+        } else {
+            encode_observation_v4_with_raccoon_into(
+                &cur,
+                cur.active_player as usize,
+                None,
+                registry,
+                false,
+                &mut bufs.obs_batch[0],
+            );
+            let (logits, _vv) = net.forward(&bufs.obs_batch[0], &mut bufs.scratch);
+            *nn_evals += 1;
+            argmax_legal_v4(&logits, &bufs.masks_batch[0])
+        };
+
+        if matches!(cur.subphase, SubPhase::RaccoonHire { .. })
+            && (ACT_RACCOON_PILE_START_V4..ACT_HORSE_KEEP_V4).contains(&chosen_id)
+        {
+            let rel = chosen_id - ACT_RACCOON_PILE_START_V4;
+            let owner = ((cur.active_player as usize + rel) % (cur.num_players as usize)) as u8;
+            encode_observation_v4_with_raccoon_into(
+                &cur,
+                cur.active_player as usize,
+                Some(owner),
+                registry,
+                false,
+                &mut bufs.obs_batch[0],
+            );
+            let (logits, _vv) = net.forward(&bufs.obs_batch[0], &mut bufs.scratch);
+            *nn_evals += 1;
+            fill_legal_action_mask_v4(&cur, Some(owner), registry, &mut bufs.masks_batch[0]);
+            let card_act_id = argmax_legal_v4(&logits, &bufs.masks_batch[0]);
+            let Some(act) = index_to_action_v4_with_raccoon(
+                &cur,
+                card_act_id,
+                cur.active_player as usize,
+                Some(owner),
+                registry,
+            ) else {
+                break;
+            };
+            let mut nxt = cur;
+            if nxt.apply_action(registry, act).is_err() {
+                break;
+            }
+            pv.push(act);
+            let rev = step_reveals_hidden(&cur, act, &nxt);
+            let ended = nxt.phase != root_phase || nxt.active_player != hero;
+            if ended {
+                return (pv, false);
+            }
+            if rev {
+                return (pv, true);
+            }
+            cur = nxt;
+            continue;
+        }
+
+        let Some(act) = index_to_action_v4_with_raccoon(
+            &cur,
+            chosen_id,
+            cur.active_player as usize,
+            None,
+            registry,
+        ) else {
+            break;
+        };
+        let mut nxt = cur;
+        if nxt.apply_action(registry, act).is_err() {
+            break;
+        }
+        pv.push(act);
+        let rev = step_reveals_hidden(&cur, act, &nxt);
+        let ended = nxt.phase != root_phase || nxt.active_player != hero;
+        if ended {
+            return (pv, false);
+        }
+        if rev {
+            return (pv, true);
+        }
+        cur = nxt;
+    }
+
+    (pv, false)
+}
+
 /// Appends only forced (single-legal-action) non-revealing same-turn steps to `pv`.
 fn append_forced_same_turn_steps(
     cur: &mut GameState,
@@ -1026,24 +2170,48 @@ fn append_forced_same_turn_steps(
     root_phase: Phase,
     registry: &CardRegistry,
     pv: &mut Vec<Action>,
+    is_v4: bool,
 ) -> bool {
     for _ in 0..7 {
-        let rl = RlState::new(*cur);
-        let mut mask = [false; NUM_ACTIONS];
-        rl.fill_action_mask(registry, &mut mask);
-        let mut count = 0usize;
-        let mut sole = 0usize;
-        for (i, &ok) in mask.iter().enumerate() {
-            if ok {
-                count += 1;
-                sole = i;
+        let act = if is_v4 {
+            let mut mask = [false; NUM_ACTIONS_V4];
+            fill_legal_action_mask_v4(cur, None, registry, &mut mask);
+            let mut count = 0usize;
+            let mut sole = 0usize;
+            for (i, &ok) in mask.iter().enumerate() {
+                if ok {
+                    count += 1;
+                    sole = i;
+                }
             }
-        }
-        if count != 1 {
-            return false;
-        }
-        let Ok(act) = decode_canonical_action(cur, registry, None, sole) else {
-            return false;
+            if count != 1 {
+                return false;
+            }
+            let Some(a) =
+                index_to_action_v4_with_raccoon(cur, sole, cur.active_player as usize, None, registry)
+            else {
+                return false;
+            };
+            a
+        } else {
+            let rl = RlState::new(*cur);
+            let mut mask = [false; NUM_ACTIONS];
+            rl.fill_action_mask(registry, &mut mask);
+            let mut count = 0usize;
+            let mut sole = 0usize;
+            for (i, &ok) in mask.iter().enumerate() {
+                if ok {
+                    count += 1;
+                    sole = i;
+                }
+            }
+            if count != 1 {
+                return false;
+            }
+            let Ok(a) = decode_canonical_action(cur, registry, None, sole) else {
+                return false;
+            };
+            a
         };
         let mut nxt = *cur;
         if nxt.apply_action(registry, act).is_err() {
@@ -1068,6 +2236,7 @@ fn build_forced_only_pv(
     sanitized_root: &GameState,
     root_action: Action,
     registry: &CardRegistry,
+    is_v4: bool,
 ) -> (Vec<Action>, bool) {
     let hero = sanitized_root.active_player;
     let root_phase = sanitized_root.phase;
@@ -1086,7 +2255,7 @@ fn build_forced_only_pv(
         return (pv, true);
     }
     cur = next;
-    let trunc = append_forced_same_turn_steps(&mut cur, hero, root_phase, registry, &mut pv);
+    let trunc = append_forced_same_turn_steps(&mut cur, hero, root_phase, registry, &mut pv, is_v4);
     (pv, trunc)
 }
 
@@ -1098,6 +2267,7 @@ fn build_searched_pv(
     root_action: Action,
     searched_second: Action,
     registry: &CardRegistry,
+    is_v4: bool,
 ) -> Option<(Vec<Action>, bool)> {
     let hero = sanitized_root.active_player;
     let root_phase = sanitized_root.phase;
@@ -1114,7 +2284,7 @@ fn build_searched_pv(
         return None;
     }
     cur = next;
-    if append_forced_same_turn_steps(&mut cur, hero, root_phase, registry, &mut pv) {
+    if append_forced_same_turn_steps(&mut cur, hero, root_phase, registry, &mut pv, is_v4) {
         return None;
     }
     if cur.phase != root_phase || cur.active_player != hero {
@@ -1134,7 +2304,7 @@ fn build_searched_pv(
         return Some((pv, true));
     }
     cur = next2;
-    let trunc = append_forced_same_turn_steps(&mut cur, hero, root_phase, registry, &mut pv);
+    let trunc = append_forced_same_turn_steps(&mut cur, hero, root_phase, registry, &mut pv, is_v4);
     Some((pv, trunc))
 }
 
@@ -1276,11 +2446,12 @@ pub(crate) fn advance_until_decision_or_flip(rl: &mut RlState, registry: &CardRe
 /// round until every state reaches `Phase::Flip`, `Phase::FinalFlip`, or `Phase::GameOver`.
 /// If `gumbel_tau > 0.0`, uses CRN Gumbel-Max keyed by `(world_seed, round, seat, dec_idx)`.
 /// Otherwise uses greedy top-1 NN policy.
-fn rollout_to_afterstate_batched(
+fn rollout_to_afterstate_batched_net(
     states: &mut [RlState],
     world_seeds: &[u64],
     registry: &CardRegistry,
-    net: &PolicyValueNet,
+    net: SearchNet<'_>,
+    v4_bufs: &mut Option<V4ScratchBufs>,
     gumbel_tau: f32,
     nn_evals: &mut u32,
 ) {
@@ -1288,11 +2459,12 @@ fn rollout_to_afterstate_batched(
     if count == 0 {
         return;
     }
+    let is_v4 = net.is_v4();
     let mut dec_counters = vec![[0u8; MAX_PLAYERS]; count];
     let mut done = vec![false; count];
 
     for i in 0..count {
-        done[i] = advance_until_decision_or_flip(&mut states[i], registry);
+        done[i] = advance_until_decision_or_flip_for(&mut states[i], registry, is_v4);
     }
 
     for _iter in 0..64 {
@@ -1302,69 +2474,137 @@ fn rollout_to_afterstate_batched(
         }
         for chunk in pending.chunks(MAX_NN_BATCH) {
             let b = chunk.len();
-            let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
-            let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
-            let mut batch_sm = vec![false; b * MAX_PLAYERS];
-            let mut batch_subs = Vec::with_capacity(b);
-            let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
+            match net {
+                SearchNet::V23(net23) => {
+                    let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+                    let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
+                    let mut batch_sm = vec![false; b * MAX_PLAYERS];
+                    let mut batch_subs = Vec::with_capacity(b);
+                    let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
 
-            for (bi, &wi) in chunk.iter().enumerate() {
-                let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-                let mut xg = [0.0f32; F_GLOBAL];
-                let mut sm = [false; MAX_PLAYERS];
-                states[wi].encode_observation(registry, &mut xs, &mut xg, &mut sm);
-                let flat_s = &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
-                for s in 0..MAX_PLAYERS {
-                    flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
-                }
-                batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
-                batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
-                batch_subs.push(states[wi].rl_subphase());
-                states[wi].fill_action_mask(registry, &mut batch_masks[bi]);
-            }
+                    for (bi, &wi) in chunk.iter().enumerate() {
+                        let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                        let mut xg = [0.0f32; F_GLOBAL];
+                        let mut sm = [false; MAX_PLAYERS];
+                        states[wi].encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                        let flat_s =
+                            &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                        for s in 0..MAX_PLAYERS {
+                            flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                        }
+                        batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
+                        batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
+                        batch_subs.push(states[wi].rl_subphase());
+                        states[wi].fill_action_mask(registry, &mut batch_masks[bi]);
+                    }
 
-            let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
-            let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
-            net.forward_batch(
-                &batch_xs,
-                &batch_xg,
-                &batch_sm,
-                &batch_subs,
-                b,
-                &mut out_logits,
-                &mut out_v,
-            );
-            *nn_evals += b as u32;
-
-            for (bi, &wi) in chunk.iter().enumerate() {
-                let mut logits = [0.0f32; NUM_ACTIONS];
-                logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
-                let seat = states[wi].game.active_player;
-                let dec_idx = dec_counters[wi][seat as usize];
-                dec_counters[wi][seat as usize] = dec_idx.wrapping_add(1);
-                let act_id = if gumbel_tau > 0.0 {
-                    let round_seed = splitmix64(
-                        world_seeds[wi]
-                            ^ ((states[wi].game.round as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                    let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+                    let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
+                    net23.forward_batch(
+                        &batch_xs,
+                        &batch_xg,
+                        &batch_sm,
+                        &batch_subs,
+                        b,
+                        &mut out_logits,
+                        &mut out_v,
                     );
-                    select_gumbel_crn_action(
-                        &logits,
-                        &batch_masks[bi],
-                        round_seed,
-                        seat,
-                        dec_idx,
-                        batch_subs[bi],
-                        gumbel_tau,
-                        0.0,
-                        NUM_ACTIONS,
-                    )
-                } else {
-                    argmax_legal(&logits, &batch_masks[bi])
-                };
-                if states[wi].apply_single_canonical_action(registry, act_id).is_err() {
-                    done[wi] = true;
-                } else {
-                    done[wi] = advance_until_decision_or_flip(&mut states[wi], registry);
+                    *nn_evals += b as u32;
+
+                    for (bi, &wi) in chunk.iter().enumerate() {
+                        let mut logits = [0.0f32; NUM_ACTIONS];
+                        logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
+                        let seat = states[wi].game.active_player;
+                        let dec_idx = dec_counters[wi][seat as usize];
+                        dec_counters[wi][seat as usize] = dec_idx.wrapping_add(1);
+                        let act_id = if gumbel_tau > 0.0 {
+                            let round_seed = splitmix64(
+                                world_seeds[wi]
+                                    ^ ((states[wi].game.round as u64)
+                                        .wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                            );
+                            select_gumbel_crn_action(
+                                &logits,
+                                &batch_masks[bi],
+                                round_seed,
+                                seat,
+                                dec_idx,
+                                batch_subs[bi],
+                                gumbel_tau,
+                                0.0,
+                                NUM_ACTIONS,
+                            )
+                        } else {
+                            argmax_legal(&logits, &batch_masks[bi])
+                        };
+                        if states[wi].apply_single_canonical_action(registry, act_id).is_err() {
+                            done[wi] = true;
+                        } else {
+                            done[wi] = advance_until_decision_or_flip(&mut states[wi], registry);
+                        }
+                    }
+                }
+                SearchNet::V4(net4) => {
+                    let bufs = v4_bufs.get_or_insert_with(V4ScratchBufs::new);
+                    for (bi, &wi) in chunk.iter().enumerate() {
+                        let rl = &states[wi];
+                        encode_observation_v4_with_raccoon_into(
+                            &rl.game,
+                            rl.game.active_player as usize,
+                            rl.raccoon_selected_pile,
+                            registry,
+                            false,
+                            &mut bufs.obs_batch[bi],
+                        );
+                        fill_legal_action_mask_v4(
+                            &rl.game,
+                            rl.raccoon_selected_pile,
+                            registry,
+                            &mut bufs.masks_batch[bi],
+                        );
+                    }
+                    net4.forward_batch(
+                        &bufs.obs_batch[..b],
+                        &mut bufs.scratch,
+                        &mut bufs.logits_batch[..b],
+                        &mut bufs.v_batch[..b],
+                    );
+                    *nn_evals += b as u32;
+
+                    for (bi, &wi) in chunk.iter().enumerate() {
+                        let seat = states[wi].game.active_player;
+                        let dec_idx = dec_counters[wi][seat as usize];
+                        dec_counters[wi][seat as usize] = dec_idx.wrapping_add(1);
+                        let act_id = if gumbel_tau > 0.0 {
+                            let round_seed = splitmix64(
+                                world_seeds[wi]
+                                    ^ ((states[wi].game.round as u64)
+                                        .wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                            );
+                            let sub = states[wi].rl_subphase();
+                            select_gumbel_crn_action_v4(
+                                &bufs.logits_batch[bi],
+                                &bufs.masks_batch[bi],
+                                round_seed,
+                                seat,
+                                dec_idx,
+                                sub,
+                                gumbel_tau,
+                                0.0,
+                                NUM_ACTIONS_V4,
+                            )
+                        } else {
+                            argmax_legal_v4(&bufs.logits_batch[bi], &bufs.masks_batch[bi])
+                        };
+                        if apply_single_canonical_action_v4(&mut states[wi], registry, act_id)
+                            .is_err()
+                        {
+                            done[wi] = true;
+                        } else {
+                            done[wi] =
+                                advance_until_decision_or_flip_for(&mut states[wi], registry, true);
+                        }
+                    }
                 }
             }
         }
@@ -1373,11 +2613,12 @@ fn rollout_to_afterstate_batched(
 
 /// Evaluates `V_after(s_after)` across all seats in batches for `Phase::Flip` states, and
 /// Final-Flip PMF DP for `Phase::FinalFlip` / `Phase::GameOver` states.
-fn eval_afterstates_batched_all_seats(
+fn eval_afterstates_batched_all_seats_net(
     states: &[GameState],
     world_seeds: &[u64],
     registry: &CardRegistry,
-    net: &PolicyValueNet,
+    net: SearchNet<'_>,
+    v4_bufs: &mut Option<V4ScratchBufs>,
     mc_flips: u32,
     nn_evals: &mut u32,
 ) -> Vec<[f64; MAX_PLAYERS]> {
@@ -1400,32 +2641,65 @@ fn eval_afterstates_batched_all_seats(
 
     for chunk in nn_indices.chunks(MAX_NN_BATCH) {
         let b = chunk.len();
-        let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
-        let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
-        let mut batch_sm = vec![false; b * MAX_PLAYERS];
+        match net {
+            SearchNet::V23(net23) => {
+                let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+                let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
+                let mut batch_sm = vec![false; b * MAX_PLAYERS];
 
-        for (bi, &idx) in chunk.iter().enumerate() {
-            let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-            let mut xg = [0.0f32; F_GLOBAL];
-            let mut sm = [false; MAX_PLAYERS];
-            encode_afterstate_observation(&states[idx], registry, &mut xs, &mut xg, &mut sm);
-            let flat_s = &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
-            for s in 0..MAX_PLAYERS {
-                flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                for (bi, &idx) in chunk.iter().enumerate() {
+                    let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                    let mut xg = [0.0f32; F_GLOBAL];
+                    let mut sm = [false; MAX_PLAYERS];
+                    encode_afterstate_observation(&states[idx], registry, &mut xs, &mut xg, &mut sm);
+                    let flat_s =
+                        &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                    for s in 0..MAX_PLAYERS {
+                        flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                    }
+                    batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
+                    batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
+                }
+
+                let mut out_v_after = vec![0.0f32; b * MAX_PLAYERS];
+                net23.forward_v_after_batch(&batch_xs, &batch_xg, &batch_sm, b, &mut out_v_after);
+                *nn_evals += b as u32;
+
+                for (bi, &idx) in chunk.iter().enumerate() {
+                    let n = states[idx].num_players as usize;
+                    // encode_afterstate_observation uses perspective_seat = 0 (canonical seat order).
+                    for s in 0..n {
+                        vals[idx][s] = out_v_after[bi * MAX_PLAYERS + s] as f64;
+                    }
+                }
             }
-            batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
-            batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
-        }
+            SearchNet::V4(net4) => {
+                let bufs = v4_bufs.get_or_insert_with(V4ScratchBufs::new);
+                for (bi, &idx) in chunk.iter().enumerate() {
+                    encode_afterstate_observation_v4_into(
+                        &states[idx],
+                        registry,
+                        false,
+                        &mut bufs.obs_batch[bi],
+                    );
+                }
+                net4.forward_v_after_batch(
+                    &bufs.obs_batch[..b],
+                    &mut bufs.scratch,
+                    &mut bufs.v_batch[..b],
+                );
+                *nn_evals += b as u32;
 
-        let mut out_v_after = vec![0.0f32; b * MAX_PLAYERS];
-        net.forward_v_after_batch(&batch_xs, &batch_xg, &batch_sm, b, &mut out_v_after);
-        *nn_evals += b as u32;
-
-        for (bi, &idx) in chunk.iter().enumerate() {
-            let n = states[idx].num_players as usize;
-            // encode_afterstate_observation uses perspective_seat = 0 (canonical seat order).
-            for s in 0..n {
-                vals[idx][s] = out_v_after[bi * MAX_PLAYERS + s] as f64;
+                for (bi, &idx) in chunk.iter().enumerate() {
+                    let st = &states[idx];
+                    let n = st.num_players as usize;
+                    // encode_afterstate_observation_v4_into uses perspective = first_player.
+                    let abs_v =
+                        rotate_v_vec_to_absolute(&bufs.v_batch[bi], st.first_player, st.num_players);
+                    for s in 0..n {
+                        vals[idx][s] = abs_v[s] as f64;
+                    }
+                }
             }
         }
     }
@@ -1435,6 +2709,32 @@ fn eval_afterstates_batched_all_seats(
 
 /// Evaluates `V_after(s_after)` for `hero` in batches for all `Phase::Flip` states, and
 /// Final-Flip PMF DP for `Phase::FinalFlip` / `Phase::GameOver` states.
+fn eval_afterstates_batched_net(
+    states: &[GameState],
+    world_seeds: &[u64],
+    registry: &CardRegistry,
+    net: SearchNet<'_>,
+    v4_bufs: &mut Option<V4ScratchBufs>,
+    hero: usize,
+    mc_flips: u32,
+    nn_evals: &mut u32,
+) -> Vec<f64> {
+    eval_afterstates_batched_all_seats_net(
+        states,
+        world_seeds,
+        registry,
+        net,
+        v4_bufs,
+        mc_flips,
+        nn_evals,
+    )
+    .into_iter()
+    .map(|v| v[hero])
+    .collect()
+}
+
+/// Legacy V2/V3 wrapper retained for unit tests.
+#[cfg(test)]
 fn eval_afterstates_batched(
     states: &[GameState],
     world_seeds: &[u64],
@@ -1444,10 +2744,17 @@ fn eval_afterstates_batched(
     mc_flips: u32,
     nn_evals: &mut u32,
 ) -> Vec<f64> {
-    eval_afterstates_batched_all_seats(states, world_seeds, registry, net, mc_flips, nn_evals)
-        .into_iter()
-        .map(|v| v[hero])
-        .collect()
+    let mut none_bufs = None;
+    eval_afterstates_batched_net(
+        states,
+        world_seeds,
+        registry,
+        SearchNet::V23(net),
+        &mut none_bufs,
+        hero,
+        mc_flips,
+        nn_evals,
+    )
 }
 
 /// Fast deterministic CRN estimate of `P(any seat scores >= 30 on next Flip)`, including
@@ -1564,10 +2871,11 @@ fn is_shared_market_contested(
 }
 
 /// Evaluates `V_dec(s')` in batches at decision states (rotated back to absolute `hero`).
-fn eval_v_dec_batched(
+fn eval_v_dec_batched_net(
     rls: &[RlState],
     registry: &CardRegistry,
-    net: &PolicyValueNet,
+    net: SearchNet<'_>,
+    v4_bufs: &mut Option<V4ScratchBufs>,
     hero: usize,
     nn_evals: &mut u32,
 ) -> Vec<f64> {
@@ -1576,43 +2884,78 @@ fn eval_v_dec_batched(
     for (chunk_start, chunk) in rls.chunks(MAX_NN_BATCH).enumerate() {
         let base = chunk_start * MAX_NN_BATCH;
         let b = chunk.len();
-        let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
-        let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
-        let mut batch_sm = vec![false; b * MAX_PLAYERS];
-        let mut batch_subs = Vec::with_capacity(b);
+        match net {
+            SearchNet::V23(net23) => {
+                let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+                let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
+                let mut batch_sm = vec![false; b * MAX_PLAYERS];
+                let mut batch_subs = Vec::with_capacity(b);
 
-        for (bi, rl) in chunk.iter().enumerate() {
-            let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-            let mut xg = [0.0f32; F_GLOBAL];
-            let mut sm = [false; MAX_PLAYERS];
-            rl.encode_observation(registry, &mut xs, &mut xg, &mut sm);
-            let flat_s = &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
-            for s in 0..MAX_PLAYERS {
-                flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                for (bi, rl) in chunk.iter().enumerate() {
+                    let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                    let mut xg = [0.0f32; F_GLOBAL];
+                    let mut sm = [false; MAX_PLAYERS];
+                    rl.encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                    let flat_s =
+                        &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                    for s in 0..MAX_PLAYERS {
+                        flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                    }
+                    batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
+                    batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
+                    batch_subs.push(rl.rl_subphase());
+                }
+
+                let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+                let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
+                net23.forward_batch(
+                    &batch_xs,
+                    &batch_xg,
+                    &batch_sm,
+                    &batch_subs,
+                    b,
+                    &mut out_logits,
+                    &mut out_v,
+                );
+                *nn_evals += b as u32;
+
+                for (bi, rl) in chunk.iter().enumerate() {
+                    let mut rel_v = [0.0f32; MAX_PLAYERS];
+                    rel_v.copy_from_slice(&out_v[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS]);
+                    let abs_v =
+                        rotate_v_vec_to_absolute(&rel_v, rl.game.active_player, rl.game.num_players);
+                    vals[base + bi] = abs_v[hero] as f64;
+                }
             }
-            batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
-            batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
-            batch_subs.push(rl.rl_subphase());
-        }
+            SearchNet::V4(net4) => {
+                let bufs = v4_bufs.get_or_insert_with(V4ScratchBufs::new);
+                for (bi, rl) in chunk.iter().enumerate() {
+                    encode_observation_v4_with_raccoon_into(
+                        &rl.game,
+                        rl.game.active_player as usize,
+                        rl.raccoon_selected_pile,
+                        registry,
+                        false,
+                        &mut bufs.obs_batch[bi],
+                    );
+                }
+                net4.forward_batch(
+                    &bufs.obs_batch[..b],
+                    &mut bufs.scratch,
+                    &mut bufs.logits_batch[..b],
+                    &mut bufs.v_batch[..b],
+                );
+                *nn_evals += b as u32;
 
-        let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
-        let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
-        net.forward_batch(
-            &batch_xs,
-            &batch_xg,
-            &batch_sm,
-            &batch_subs,
-            b,
-            &mut out_logits,
-            &mut out_v,
-        );
-        *nn_evals += b as u32;
-
-        for (bi, rl) in chunk.iter().enumerate() {
-            let mut rel_v = [0.0f32; MAX_PLAYERS];
-            rel_v.copy_from_slice(&out_v[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS]);
-            let abs_v = rotate_v_vec_to_absolute(&rel_v, rl.game.active_player, rl.game.num_players);
-            vals[base + bi] = abs_v[hero] as f64;
+                for (bi, rl) in chunk.iter().enumerate() {
+                    let abs_v = rotate_v_vec_to_absolute(
+                        &bufs.v_batch[bi],
+                        rl.game.active_player,
+                        rl.game.num_players,
+                    );
+                    vals[base + bi] = abs_v[hero] as f64;
+                }
+            }
         }
     }
     vals
@@ -1620,11 +2963,12 @@ fn eval_v_dec_batched(
 
 /// Rolls pre-hero seats in Round `r+1` with CRN Gumbel-Max (`tau = 1.0`) until hero's decision
 /// or the round ends (`Phase::Flip` / `Phase::FinalFlip` / `Phase::GameOver`).
-fn rollout_to_hero_r1_batched(
+fn rollout_to_hero_r1_batched_net(
     states: &mut [RlState],
     world_seeds: &[u64],
     registry: &CardRegistry,
-    net: &PolicyValueNet,
+    net: SearchNet<'_>,
+    v4_bufs: &mut Option<V4ScratchBufs>,
     hero: u8,
     gumbel_tau: f32,
     nn_evals: &mut u32,
@@ -1633,6 +2977,7 @@ fn rollout_to_hero_r1_batched(
     if count == 0 {
         return;
     }
+    let is_v4 = net.is_v4();
     let mut dec_counters = vec![[0u8; MAX_PLAYERS]; count];
     let mut stopped = vec![false; count];
 
@@ -1657,21 +3002,41 @@ fn rollout_to_hero_r1_batched(
                     if !matches!(rl.game.subphase, SubPhase::RaccoonHire { .. }) {
                         rl.raccoon_selected_pile = None;
                     }
-                    let mut mask = [false; NUM_ACTIONS];
-                    rl.fill_action_mask(registry, &mut mask);
-                    let mut legal_n = 0usize;
-                    let mut sole = 0usize;
-                    for (a, &ok) in mask.iter().enumerate() {
-                        if ok {
-                            legal_n += 1;
-                            sole = a;
+                    let (legal_n, sole) = if is_v4 {
+                        let mut mask = [false; NUM_ACTIONS_V4];
+                        fill_legal_action_mask_v4(
+                            &rl.game,
+                            rl.raccoon_selected_pile,
+                            registry,
+                            &mut mask,
+                        );
+                        let mut ln = 0usize;
+                        let mut s = 0usize;
+                        for (a, &ok) in mask.iter().enumerate() {
+                            if ok {
+                                ln += 1;
+                                s = a;
+                            }
                         }
-                    }
+                        (ln, s)
+                    } else {
+                        let mut mask = [false; NUM_ACTIONS];
+                        rl.fill_action_mask(registry, &mut mask);
+                        let mut ln = 0usize;
+                        let mut s = 0usize;
+                        for (a, &ok) in mask.iter().enumerate() {
+                            if ok {
+                                ln += 1;
+                                s = a;
+                            }
+                        }
+                        (ln, s)
+                    };
                     if legal_n == 0 {
                         return true;
                     }
                     if legal_n == 1 {
-                        let _ = rl.apply_single_canonical_action(registry, sole);
+                        let _ = apply_single_canonical_action_for(rl, registry, sole, is_v4);
                         continue;
                     }
                     // Stop if it's hero's decision!
@@ -1692,69 +3057,136 @@ fn rollout_to_hero_r1_batched(
         }
         for chunk in pending.chunks(MAX_NN_BATCH) {
             let b = chunk.len();
-            let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
-            let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
-            let mut batch_sm = vec![false; b * MAX_PLAYERS];
-            let mut batch_subs = Vec::with_capacity(b);
-            let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
+            match net {
+                SearchNet::V23(net23) => {
+                    let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+                    let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
+                    let mut batch_sm = vec![false; b * MAX_PLAYERS];
+                    let mut batch_subs = Vec::with_capacity(b);
+                    let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
 
-            for (bi, &wi) in chunk.iter().enumerate() {
-                let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-                let mut xg = [0.0f32; F_GLOBAL];
-                let mut sm = [false; MAX_PLAYERS];
-                states[wi].encode_observation(registry, &mut xs, &mut xg, &mut sm);
-                let flat_s = &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
-                for s in 0..MAX_PLAYERS {
-                    flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
-                }
-                batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
-                batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
-                batch_subs.push(states[wi].rl_subphase());
-                states[wi].fill_action_mask(registry, &mut batch_masks[bi]);
-            }
+                    for (bi, &wi) in chunk.iter().enumerate() {
+                        let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                        let mut xg = [0.0f32; F_GLOBAL];
+                        let mut sm = [false; MAX_PLAYERS];
+                        states[wi].encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                        let flat_s =
+                            &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                        for s in 0..MAX_PLAYERS {
+                            flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                        }
+                        batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
+                        batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
+                        batch_subs.push(states[wi].rl_subphase());
+                        states[wi].fill_action_mask(registry, &mut batch_masks[bi]);
+                    }
 
-            let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
-            let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
-            net.forward_batch(
-                &batch_xs,
-                &batch_xg,
-                &batch_sm,
-                &batch_subs,
-                b,
-                &mut out_logits,
-                &mut out_v,
-            );
-            *nn_evals += b as u32;
-
-            for (bi, &wi) in chunk.iter().enumerate() {
-                let mut logits = [0.0f32; NUM_ACTIONS];
-                logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
-                let act_id = if gumbel_tau <= 0.0 {
-                    argmax_legal(&logits, &batch_masks[bi])
-                } else {
-                    let seat = states[wi].game.active_player;
-                    let dec_idx = dec_counters[wi][seat as usize];
-                    dec_counters[wi][seat as usize] = dec_idx.wrapping_add(1);
-                    let round_seed = splitmix64(
-                        world_seeds[wi]
-                            ^ ((states[wi].game.round as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                    let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+                    let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
+                    net23.forward_batch(
+                        &batch_xs,
+                        &batch_xg,
+                        &batch_sm,
+                        &batch_subs,
+                        b,
+                        &mut out_logits,
+                        &mut out_v,
                     );
-                    select_gumbel_crn_action(
-                        &logits,
-                        &batch_masks[bi],
-                        round_seed,
-                        seat,
-                        dec_idx,
-                        batch_subs[bi],
-                        gumbel_tau,
-                        0.0,
-                        NUM_ACTIONS,
-                    )
-                };
-                if states[wi].apply_single_canonical_action(registry, act_id).is_err() {
-                    stopped[wi] = true;
-                } else {
-                    stopped[wi] = advance(&mut states[wi]);
+                    *nn_evals += b as u32;
+
+                    for (bi, &wi) in chunk.iter().enumerate() {
+                        let mut logits = [0.0f32; NUM_ACTIONS];
+                        logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
+                        let act_id = if gumbel_tau <= 0.0 {
+                            argmax_legal(&logits, &batch_masks[bi])
+                        } else {
+                            let seat = states[wi].game.active_player;
+                            let dec_idx = dec_counters[wi][seat as usize];
+                            dec_counters[wi][seat as usize] = dec_idx.wrapping_add(1);
+                            let round_seed = splitmix64(
+                                world_seeds[wi]
+                                    ^ ((states[wi].game.round as u64)
+                                        .wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                            );
+                            select_gumbel_crn_action(
+                                &logits,
+                                &batch_masks[bi],
+                                round_seed,
+                                seat,
+                                dec_idx,
+                                batch_subs[bi],
+                                gumbel_tau,
+                                0.0,
+                                NUM_ACTIONS,
+                            )
+                        };
+                        if states[wi].apply_single_canonical_action(registry, act_id).is_err() {
+                            stopped[wi] = true;
+                        } else {
+                            stopped[wi] = advance(&mut states[wi]);
+                        }
+                    }
+                }
+                SearchNet::V4(net4) => {
+                    let bufs = v4_bufs.get_or_insert_with(V4ScratchBufs::new);
+                    for (bi, &wi) in chunk.iter().enumerate() {
+                        let rl = &states[wi];
+                        encode_observation_v4_with_raccoon_into(
+                            &rl.game,
+                            rl.game.active_player as usize,
+                            rl.raccoon_selected_pile,
+                            registry,
+                            false,
+                            &mut bufs.obs_batch[bi],
+                        );
+                        fill_legal_action_mask_v4(
+                            &rl.game,
+                            rl.raccoon_selected_pile,
+                            registry,
+                            &mut bufs.masks_batch[bi],
+                        );
+                    }
+                    net4.forward_batch(
+                        &bufs.obs_batch[..b],
+                        &mut bufs.scratch,
+                        &mut bufs.logits_batch[..b],
+                        &mut bufs.v_batch[..b],
+                    );
+                    *nn_evals += b as u32;
+
+                    for (bi, &wi) in chunk.iter().enumerate() {
+                        let act_id = if gumbel_tau <= 0.0 {
+                            argmax_legal_v4(&bufs.logits_batch[bi], &bufs.masks_batch[bi])
+                        } else {
+                            let seat = states[wi].game.active_player;
+                            let dec_idx = dec_counters[wi][seat as usize];
+                            dec_counters[wi][seat as usize] = dec_idx.wrapping_add(1);
+                            let round_seed = splitmix64(
+                                world_seeds[wi]
+                                    ^ ((states[wi].game.round as u64)
+                                        .wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                            );
+                            let sub = states[wi].rl_subphase();
+                            select_gumbel_crn_action_v4(
+                                &bufs.logits_batch[bi],
+                                &bufs.masks_batch[bi],
+                                round_seed,
+                                seat,
+                                dec_idx,
+                                sub,
+                                gumbel_tau,
+                                0.0,
+                                NUM_ACTIONS_V4,
+                            )
+                        };
+                        if apply_single_canonical_action_v4(&mut states[wi], registry, act_id)
+                            .is_err()
+                        {
+                            stopped[wi] = true;
+                        } else {
+                            stopped[wi] = advance(&mut states[wi]);
+                        }
+                    }
                 }
             }
         }
@@ -1794,6 +3226,8 @@ pub struct SearchSessionV3 {
     deep_pruned_at_32: bool,
     deep_halving_stage: u8,
     puct_ensemble: Option<PuctEnsemble>,
+    puct_ensemble_v4: Option<PuctEnsembleV4>,
+    v4_bufs: Option<V4ScratchBufs>,
     puct_halved: bool,
     nn_evals: u32,
     stopped_early: bool,
@@ -1809,6 +3243,32 @@ impl SearchSessionV3 {
         config: SearchV3Config,
         seed: u64,
     ) -> Self {
+        Self::new_net(state, registry, SearchNet::V23(net), config, seed)
+    }
+
+    pub fn new_v4(
+        state: &GameState,
+        registry: &CardRegistry,
+        net: &PolicyValueNetV4,
+        config: SearchV3Config,
+        seed: u64,
+    ) -> Self {
+        Self::new_net(state, registry, SearchNet::V4(net), config, seed)
+    }
+
+    fn new_net(
+        state: &GameState,
+        registry: &CardRegistry,
+        net: SearchNet<'_>,
+        config: SearchV3Config,
+        seed: u64,
+    ) -> Self {
+        let is_v4 = net.is_v4();
+        let mut v4_bufs = if is_v4 {
+            Some(V4ScratchBufs::new())
+        } else {
+            None
+        };
         let sanitized_root = sanitize_search_state(state, seed);
         let hero = sanitized_root.active_player;
         let num_players = sanitized_root.num_players;
@@ -1845,20 +3305,47 @@ impl SearchSessionV3 {
             splitmix64(seed ^ 0xA11C_E501),
         );
 
-        let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-        let mut xg = [0.0f32; F_GLOBAL];
-        let mut sm = [false; MAX_PLAYERS];
-        encode_observation_with_raccoon(&sanitized_root, registry, None, &mut xs, &mut xg, &mut sm);
-        let sub = rl_subphase_of(&sanitized_root, None);
-        let mut logits = [0.0f32; NUM_ACTIONS];
-        let mut rel_v = [0.0f32; MAX_PLAYERS];
-        net.forward_one(&xs, &xg, &sm, sub, &mut logits, &mut rel_v);
         let mut nn_evals = 1u32;
-        let v_vec = rotate_v_vec_to_absolute(&rel_v, hero, num_players);
-
-        let mut mask = [false; NUM_ACTIONS];
-        fill_action_mask_with_raccoon(&sanitized_root, registry, None, &mut mask);
-        let probs = legal_softmax(&logits, &mask);
+        let (v_vec, probs_v23, probs_v4) = match net {
+            SearchNet::V23(net23) => {
+                let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                let mut xg = [0.0f32; F_GLOBAL];
+                let mut sm = [false; MAX_PLAYERS];
+                encode_observation_with_raccoon(
+                    &sanitized_root,
+                    registry,
+                    None,
+                    &mut xs,
+                    &mut xg,
+                    &mut sm,
+                );
+                let sub = rl_subphase_of(&sanitized_root, None);
+                let mut logits = [0.0f32; NUM_ACTIONS];
+                let mut rel_v = [0.0f32; MAX_PLAYERS];
+                net23.forward_one(&xs, &xg, &sm, sub, &mut logits, &mut rel_v);
+                let v_vec = rotate_v_vec_to_absolute(&rel_v, hero, num_players);
+                let mut mask = [false; NUM_ACTIONS];
+                fill_action_mask_with_raccoon(&sanitized_root, registry, None, &mut mask);
+                let probs = legal_softmax(&logits, &mask);
+                (v_vec, Some(probs), None)
+            }
+            SearchNet::V4(net4) => {
+                let bufs = v4_bufs.as_mut().expect("v4_bufs initialized");
+                encode_observation_v4_with_raccoon_into(
+                    &sanitized_root,
+                    hero as usize,
+                    None,
+                    registry,
+                    false,
+                    &mut bufs.obs_batch[0],
+                );
+                let (logits, rel_v) = net4.forward(&bufs.obs_batch[0], &mut bufs.scratch);
+                let v_vec = rotate_v_vec_to_absolute(&rel_v, hero, num_players);
+                fill_legal_action_mask_v4(&sanitized_root, None, registry, &mut bufs.masks_batch[0]);
+                let probs = legal_softmax_v4(&logits, &bufs.masks_batch[0]);
+                (v_vec, None, Some(probs))
+            }
+        };
 
         let legal = deduplicated_legal_actions(&sanitized_root, registry);
         if legal.len() <= 1 {
@@ -1912,6 +3399,8 @@ impl SearchSessionV3 {
                 deep_pruned_at_32: false,
                 deep_halving_stage: 0,
                 puct_ensemble: None,
+                puct_ensemble_v4: None,
+                v4_bufs,
                 puct_halved: false,
                 nn_evals,
                 stopped_early: false,
@@ -1921,23 +3410,52 @@ impl SearchSessionV3 {
         }
 
         // Score every legal immediate action by NN prior and apply nucleus pruning.
-        let mut raccoon_cache: [Option<[f32; NUM_ACTIONS]>; MAX_PLAYERS] = [None; MAX_PLAYERS];
-        let mut scored: Vec<(Action, f32, bool)> = legal
-            .into_iter()
-            .map(|act| {
-                let p = canonical_action_prob(
-                    &sanitized_root,
-                    act,
-                    &probs,
-                    registry,
-                    net,
-                    &mut raccoon_cache,
-                    &mut nn_evals,
-                );
-                let forced = is_force_included_root_action(&sanitized_root, act, registry);
-                (act, p, forced)
-            })
-            .collect();
+        let mut scored: Vec<(Action, f32, bool)> = match net {
+            SearchNet::V23(net23) => {
+                let probs = probs_v23.as_ref().expect("probs_v23 initialized");
+                let mut raccoon_cache: [Option<[f32; NUM_ACTIONS]>; MAX_PLAYERS] =
+                    [None; MAX_PLAYERS];
+                legal
+                    .into_iter()
+                    .map(|act| {
+                        let p = canonical_action_prob(
+                            &sanitized_root,
+                            act,
+                            probs,
+                            registry,
+                            net23,
+                            &mut raccoon_cache,
+                            &mut nn_evals,
+                        );
+                        let forced = is_force_included_root_action(&sanitized_root, act, registry);
+                        (act, p, forced)
+                    })
+                    .collect()
+            }
+            SearchNet::V4(net4) => {
+                let probs = probs_v4.as_ref().expect("probs_v4 initialized");
+                let bufs = v4_bufs.as_mut().expect("v4_bufs initialized");
+                let mut raccoon_cache: [Option<[f32; NUM_ACTIONS_V4]>; MAX_PLAYERS] =
+                    [None; MAX_PLAYERS];
+                legal
+                    .into_iter()
+                    .map(|act| {
+                        let p = canonical_action_prob_v4(
+                            &sanitized_root,
+                            act,
+                            probs,
+                            registry,
+                            net4,
+                            bufs,
+                            &mut raccoon_cache,
+                            &mut nn_evals,
+                        );
+                        let forced = is_force_included_root_action(&sanitized_root, act, registry);
+                        (act, p, forced)
+                    })
+                    .collect()
+            }
+        };
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let max_root_cands = if regime == SearchRegime::Regime1Early {
@@ -1962,14 +3480,25 @@ impl SearchSessionV3 {
         let top1_log_prior = kept[0].1.max(1e-7).ln();
         let mut candidates = Vec::with_capacity(kept.len());
         for (act, p, forced) in kept {
-            let (pv_actions, truncated_at_reveal) =
-                build_greedy_pv(&sanitized_root, act, registry, net, &mut nn_evals);
+            let (pv_actions, truncated_at_reveal) = match net {
+                SearchNet::V23(net23) => {
+                    build_greedy_pv(&sanitized_root, act, registry, net23, &mut nn_evals)
+                }
+                SearchNet::V4(net4) => build_greedy_pv_v4(
+                    &sanitized_root,
+                    act,
+                    registry,
+                    net4,
+                    v4_bufs.as_mut().expect("v4_bufs initialized"),
+                    &mut nn_evals,
+                ),
+            };
             let root_world_invariant = {
                 let mut st_chk = sanitized_root;
                 if st_chk.apply_action(registry, act).is_ok() {
                     let rev = step_reveals_hidden(&sanitized_root, act, &st_chk);
                     let mut rl_chk = RlState::new(st_chk);
-                    let _ = rl_chk.advance_to_decision_or_terminal(registry);
+                    let _ = advance_to_decision_or_terminal_for(&mut rl_chk, registry, is_v4);
                     !rev
                         && rl_chk.game.toon_deck.len() == sanitized_root.toon_deck.len()
                         && rl_chk.game.phase == sanitized_root.phase
@@ -2033,6 +3562,8 @@ impl SearchSessionV3 {
             deep_pruned_at_32: false,
             deep_halving_stage: 0,
             puct_ensemble: None,
+            puct_ensemble_v4: None,
+            v4_bufs,
             puct_halved: false,
             nn_evals,
             stopped_early: false,
@@ -2203,6 +3734,7 @@ impl SearchSessionV3 {
                         .puct_ensemble
                         .as_ref()
                         .map(|e| e.sims_done())
+                        .or_else(|| self.puct_ensemble_v4.as_ref().map(|e| e.sims_done()))
                         .unwrap_or(0) as f64;
                     let s_target = self.effective_puct_sims().max(1) as f64;
                     let s_frac = (s_done / s_target).clamp(0.0, 1.0);
@@ -2223,7 +3755,7 @@ impl SearchSessionV3 {
             0.0
         } else if self.phase == SearchV3Phase::Deep
             && (self.deep_worlds_done >= 32
-                || (self.use_puct_deep() && self.puct_ensemble.is_some()))
+                || (self.use_puct_deep() && (self.puct_ensemble.is_some() || self.puct_ensemble_v4.is_some())))
         {
             if self.regime == SearchRegime::Regime2MidLate || self.sanitized_root.round > 3 {
                 0.0
@@ -2259,7 +3791,8 @@ impl SearchSessionV3 {
     }
 
     /// Evaluates Final Market 0-opps branch at a given target MC sample count (`256`, `1024`, or `4096`).
-    fn run_final_pmf_stage(&mut self, registry: &CardRegistry, net: &PolicyValueNet, target_mc: u32) {
+    fn run_final_pmf_stage_net(&mut self, registry: &CardRegistry, net: SearchNet<'_>, target_mc: u32) {
+        let is_v4 = net.is_v4();
         let hero = self.hero as usize;
         let n = self.num_players as usize;
         let mut all_exact = self.base_independent;
@@ -2464,15 +3997,23 @@ impl SearchSessionV3 {
                     continue;
                 }
                 let mut rl = RlState::new(st);
-                let meta = rl.advance_to_decision_or_terminal(registry);
+                let done_rl = advance_to_decision_or_terminal_for(&mut rl, registry, is_v4);
 
-                if meta.done
+                if done_rl
                     || matches!(rl.game.phase, Phase::Flip | Phase::FinalFlip | Phase::GameOver)
                     || rl.game.active_player != self.hero
                 {
                     let mut arr = [rl];
                     let ws = [rw_seed];
-                    rollout_to_afterstate_batched(&mut arr, &ws, registry, net, 0.0, &mut self.nn_evals);
+                    rollout_to_afterstate_batched_net(
+                        &mut arr,
+                        &ws,
+                        registry,
+                        net,
+                        &mut self.v4_bufs,
+                        0.0,
+                        &mut self.nn_evals,
+                    );
                     let (wp, fstats, is_ex, _) = eval_final_post(
                         &arr[0].game,
                         mc_per_world,
@@ -2485,29 +4026,44 @@ impl SearchSessionV3 {
                     last_fstats = Some(fstats);
                 } else {
                     // Hero still has another action in Final Market: branch top-8 legal actions + Pass.
-                    let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-                    let mut xg = [0.0f32; F_GLOBAL];
-                    let mut sm = [false; MAX_PLAYERS];
-                    rl.encode_observation(registry, &mut xs, &mut xg, &mut sm);
-                    let sub = rl.rl_subphase();
-                    let mut logits = [0.0f32; NUM_ACTIONS];
-                    let mut rel_v = [0.0f32; MAX_PLAYERS];
-                    net.forward_one(&xs, &xg, &sm, sub, &mut logits, &mut rel_v);
-                    self.nn_evals += 1;
-                    let mut mask = [false; NUM_ACTIONS];
-                    rl.fill_action_mask(registry, &mut mask);
-                    let probs = legal_softmax(&logits, &mask);
-
-                    let mut top: Vec<(usize, f32)> = (0..NUM_ACTIONS)
-                        .filter(|&a| mask[a])
-                        .map(|a| (a, probs[a]))
-                        .collect();
-                    top.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    let has_pass_in_top = top.iter().take(8).any(|&(a, _)| a == ACT_PASS);
-                    top.truncate(8);
-                    if mask[ACT_PASS] && !has_pass_in_top {
-                        top.push((ACT_PASS, probs[ACT_PASS]));
-                    }
+                    let top: Vec<(usize, f32)> = match net {
+                        SearchNet::V23(net23) => {
+                            let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                            let mut xg = [0.0f32; F_GLOBAL];
+                            let mut sm = [false; MAX_PLAYERS];
+                            rl.encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                            let sub = rl.rl_subphase();
+                            let mut logits = [0.0f32; NUM_ACTIONS];
+                            let mut rel_v = [0.0f32; MAX_PLAYERS];
+                            net23.forward_one(&xs, &xg, &sm, sub, &mut logits, &mut rel_v);
+                            self.nn_evals += 1;
+                            let mut mask = [false; NUM_ACTIONS];
+                            rl.fill_action_mask(registry, &mut mask);
+                            let probs = legal_softmax(&logits, &mask);
+                            select_top_k_with_pass(&probs, &mask, 8)
+                        }
+                        SearchNet::V4(net4) => {
+                            let bufs = self.v4_bufs.get_or_insert_with(V4ScratchBufs::new);
+                            encode_observation_v4_with_raccoon_into(
+                                &rl.game,
+                                rl.game.active_player as usize,
+                                rl.raccoon_selected_pile,
+                                registry,
+                                false,
+                                &mut bufs.obs_batch[0],
+                            );
+                            let (logits, _rel_v) = net4.forward(&bufs.obs_batch[0], &mut bufs.scratch);
+                            self.nn_evals += 1;
+                            fill_legal_action_mask_v4(
+                                &rl.game,
+                                rl.raccoon_selected_pile,
+                                registry,
+                                &mut bufs.masks_batch[0],
+                            );
+                            let probs = legal_softmax_v4(&logits, &bufs.masks_batch[0]);
+                            select_top_k_with_pass_v4(&probs, &bufs.masks_batch[0], 8)
+                        }
+                    };
 
                     let mut best_wp = f64::NEG_INFINITY;
                     let mut best_fs: Option<FlipStats> = None;
@@ -2516,16 +4072,19 @@ impl SearchSessionV3 {
 
                     for (a2_id, _) in top {
                         let mut child = rl.clone();
-                        if child.apply_single_canonical_action(registry, a2_id).is_err() {
+                        if apply_single_canonical_action_for(&mut child, registry, a2_id, is_v4)
+                            .is_err()
+                        {
                             continue;
                         }
                         let mut arr = [child];
                         let ws = [rw_seed];
-                        rollout_to_afterstate_batched(
+                        rollout_to_afterstate_batched_net(
                             &mut arr,
                             &ws,
                             registry,
                             net,
+                            &mut self.v4_bufs,
                             0.0,
                             &mut self.nn_evals,
                         );
@@ -2550,12 +4109,13 @@ impl SearchSessionV3 {
                         last_fstats = best_fs;
                         if rw == 0 && !reveals {
                             if let Some(a2_id) = best_a2_id {
-                                best_followup_act = decode_canonical_action(
+                                best_followup_act = decode_action_for(
                                     &rl.game,
                                     registry,
                                     rl.raccoon_selected_pile,
                                     a2_id,
-                                ).ok();
+                                    is_v4,
+                                );
                             }
                         }
                     }
@@ -2574,7 +4134,7 @@ impl SearchSessionV3 {
             }
             if let Some(a2) = best_followup_act {
                 if let Some((pv, trunc)) =
-                    build_searched_pv(&self.sanitized_root, root_act, a2, registry)
+                    build_searched_pv(&self.sanitized_root, root_act, a2, registry, is_v4)
                 {
                     self.candidates[ci].pv_actions = pv;
                     self.candidates[ci].truncated_at_reveal = trunc;
@@ -2582,7 +4142,8 @@ impl SearchSessionV3 {
                     self.candidates[ci].pv_actions = vec![root_act, a2];
                 }
             } else if !reveals && self.candidates[ci].pv_actions.len() > 1 {
-                let (pv, trunc) = build_forced_only_pv(&self.sanitized_root, root_act, registry);
+                let (pv, trunc) =
+                    build_forced_only_pv(&self.sanitized_root, root_act, registry, is_v4);
                 self.candidates[ci].pv_actions = pv;
                 self.candidates[ci].truncated_at_reveal = trunc;
             }
@@ -2595,14 +4156,15 @@ impl SearchSessionV3 {
     /// Pass when legal) and caches world-invariant 2nd-action logits once per candidate.
     /// Returns `(after_games, v_after_vals)` where `after_games[idx]` is the best-scoring branch's
     /// afterstate for downstream Phase B continuation.
-    fn evaluate_round_r_full_turn(
+    fn evaluate_round_r_full_turn_net(
         &mut self,
         rls: &mut [RlState],
         world_seeds: &[u64],
         cand_indices: &[usize],
         registry: &CardRegistry,
-        net: &PolicyValueNet,
+        net: SearchNet<'_>,
     ) -> (Vec<GameState>, Vec<f64>) {
+        let is_v4 = net.is_v4();
         let hero = self.hero as usize;
         let count = rls.len();
         let mut after_games: Vec<GameState> = rls.iter().map(|r| r.game).collect();
@@ -2611,8 +4173,8 @@ impl SearchSessionV3 {
         let mut hero_dec_slots = Vec::new();
         let mut direct_slots = Vec::new();
         for (idx, rl) in rls.iter_mut().enumerate() {
-            let meta = rl.advance_to_decision_or_terminal(registry);
-            if !meta.done
+            let done_rl = advance_to_decision_or_terminal_for(rl, registry, is_v4);
+            if !done_rl
                 && !matches!(rl.game.phase, Phase::Flip | Phase::FinalFlip | Phase::GameOver)
                 && rl.game.active_player == self.hero
             {
@@ -2633,7 +4195,7 @@ impl SearchSessionV3 {
                 let mut opp_dec_slots = Vec::new();
                 let mut term_dir_slots = Vec::new();
                 for (di, rl) in dir_rls.iter_mut().enumerate() {
-                    let stopped = advance_until_decision_or_flip(rl, registry);
+                    let stopped = advance_until_decision_or_flip_for(rl, registry, is_v4);
                     if !stopped
                         && rl.game.phase == Phase::Market
                         && rl.game.active_player != self.hero
@@ -2647,13 +4209,22 @@ impl SearchSessionV3 {
                     let mut trls: Vec<RlState> =
                         term_dir_slots.iter().map(|&di| dir_rls[di].clone()).collect();
                     let tws: Vec<u64> = term_dir_slots.iter().map(|&di| dir_ws[di]).collect();
-                    rollout_to_afterstate_batched(&mut trls, &tws, registry, net, 0.0, &mut self.nn_evals);
+                    rollout_to_afterstate_batched_net(
+                        &mut trls,
+                        &tws,
+                        registry,
+                        net,
+                        &mut self.v4_bufs,
+                        0.0,
+                        &mut self.nn_evals,
+                    );
                     let tgames: Vec<GameState> = trls.iter().map(|r| r.game).collect();
-                    let tvals = eval_afterstates_batched(
+                    let tvals = eval_afterstates_batched_net(
                         &tgames,
                         &tws,
                         registry,
                         net,
+                        &mut self.v4_bufs,
                         hero,
                         FAST_FINAL_MC_FLIPS,
                         &mut self.nn_evals,
@@ -2665,79 +4236,145 @@ impl SearchSessionV3 {
                     }
                 }
                 if !opp_dec_slots.is_empty() {
-                    let mut opp_branch_rls: Vec<RlState> = Vec::with_capacity(opp_dec_slots.len() * opp_b);
-                    let mut opp_branch_ws: Vec<u64> = Vec::with_capacity(opp_dec_slots.len() * opp_b);
+                    let mut opp_branch_rls: Vec<RlState> =
+                        Vec::with_capacity(opp_dec_slots.len() * opp_b);
+                    let mut opp_branch_ws: Vec<u64> =
+                        Vec::with_capacity(opp_dec_slots.len() * opp_b);
                     let mut opp_slot_entries: Vec<(usize, usize, Vec<usize>)> =
                         Vec::with_capacity(opp_dec_slots.len());
 
                     for chunk in opp_dec_slots.chunks(MAX_NN_BATCH) {
                         let b = chunk.len();
-                        let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
-                        let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
-                        let mut batch_sm = vec![false; b * MAX_PLAYERS];
-                        let mut batch_subs = Vec::with_capacity(b);
-                        let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
-                        for (bi, &di) in chunk.iter().enumerate() {
-                            let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-                            let mut xg = [0.0f32; F_GLOBAL];
-                            let mut sm = [false; MAX_PLAYERS];
-                            dir_rls[di].encode_observation(registry, &mut xs, &mut xg, &mut sm);
-                            let flat_s = &mut batch_xs
-                                [bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
-                            for s in 0..MAX_PLAYERS {
-                                flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
-                            }
-                            batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
-                            batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
-                            batch_subs.push(dir_rls[di].rl_subphase());
-                            dir_rls[di].fill_action_mask(registry, &mut batch_masks[bi]);
-                        }
-                        let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
-                        let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
-                        net.forward_batch(
-                            &batch_xs,
-                            &batch_xg,
-                            &batch_sm,
-                            &batch_subs,
-                            b,
-                            &mut out_logits,
-                            &mut out_v,
-                        );
-                        self.nn_evals += b as u32;
+                        match net {
+                            SearchNet::V23(net23) => {
+                                let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+                                let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
+                                let mut batch_sm = vec![false; b * MAX_PLAYERS];
+                                let mut batch_subs = Vec::with_capacity(b);
+                                let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
+                                for (bi, &di) in chunk.iter().enumerate() {
+                                    let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                                    let mut xg = [0.0f32; F_GLOBAL];
+                                    let mut sm = [false; MAX_PLAYERS];
+                                    dir_rls[di].encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                                    let flat_s = &mut batch_xs
+                                        [bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                                    for s in 0..MAX_PLAYERS {
+                                        flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                                    }
+                                    batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
+                                    batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS]
+                                        .copy_from_slice(&sm);
+                                    batch_subs.push(dir_rls[di].rl_subphase());
+                                    dir_rls[di].fill_action_mask(registry, &mut batch_masks[bi]);
+                                }
+                                let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+                                let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
+                                net23.forward_batch(
+                                    &batch_xs,
+                                    &batch_xg,
+                                    &batch_sm,
+                                    &batch_subs,
+                                    b,
+                                    &mut out_logits,
+                                    &mut out_v,
+                                );
+                                self.nn_evals += b as u32;
 
-                        for (bi, &di) in chunk.iter().enumerate() {
-                            let mut logits = [0.0f32; NUM_ACTIONS];
-                            logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
-                            let probs = legal_softmax(&logits, &batch_masks[bi]);
-                            let top = select_top_k_with_pass(&probs, &batch_masks[bi], opp_b);
-                            let opp_seat = dir_rls[di].game.active_player as usize;
-                            let mut b_indices = Vec::with_capacity(top.len());
-                            for (act_id, _) in top {
-                                let mut child = dir_rls[di].clone();
-                                if child.apply_single_canonical_action(registry, act_id).is_ok() {
-                                    b_indices.push(opp_branch_rls.len());
-                                    opp_branch_rls.push(child);
-                                    opp_branch_ws.push(dir_ws[di]);
+                                for (bi, &di) in chunk.iter().enumerate() {
+                                    let mut logits = [0.0f32; NUM_ACTIONS];
+                                    logits.copy_from_slice(
+                                        &out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS],
+                                    );
+                                    let probs = legal_softmax(&logits, &batch_masks[bi]);
+                                    let top = select_top_k_with_pass(&probs, &batch_masks[bi], opp_b);
+                                    let opp_seat = dir_rls[di].game.active_player as usize;
+                                    let mut b_indices = Vec::with_capacity(top.len());
+                                    for (act_id, _) in top {
+                                        let mut child = dir_rls[di].clone();
+                                        if child.apply_single_canonical_action(registry, act_id).is_ok()
+                                        {
+                                            b_indices.push(opp_branch_rls.len());
+                                            opp_branch_rls.push(child);
+                                            opp_branch_ws.push(dir_ws[di]);
+                                        }
+                                    }
+                                    opp_slot_entries.push((direct_slots[di], opp_seat, b_indices));
                                 }
                             }
-                            opp_slot_entries.push((direct_slots[di], opp_seat, b_indices));
+                            SearchNet::V4(net4) => {
+                                let bufs = self.v4_bufs.get_or_insert_with(V4ScratchBufs::new);
+                                for (bi, &di) in chunk.iter().enumerate() {
+                                    let rl = &dir_rls[di];
+                                    encode_observation_v4_with_raccoon_into(
+                                        &rl.game,
+                                        rl.game.active_player as usize,
+                                        rl.raccoon_selected_pile,
+                                        registry,
+                                        false,
+                                        &mut bufs.obs_batch[bi],
+                                    );
+                                    fill_legal_action_mask_v4(
+                                        &rl.game,
+                                        rl.raccoon_selected_pile,
+                                        registry,
+                                        &mut bufs.masks_batch[bi],
+                                    );
+                                }
+                                net4.forward_batch(
+                                    &bufs.obs_batch[..b],
+                                    &mut bufs.scratch,
+                                    &mut bufs.logits_batch[..b],
+                                    &mut bufs.v_batch[..b],
+                                );
+                                self.nn_evals += b as u32;
+
+                                for (bi, &di) in chunk.iter().enumerate() {
+                                    let probs = legal_softmax_v4(
+                                        &bufs.logits_batch[bi],
+                                        &bufs.masks_batch[bi],
+                                    );
+                                    let top = select_top_k_with_pass_v4(
+                                        &probs,
+                                        &bufs.masks_batch[bi],
+                                        opp_b,
+                                    );
+                                    let opp_seat = dir_rls[di].game.active_player as usize;
+                                    let mut b_indices = Vec::with_capacity(top.len());
+                                    for (act_id, _) in top {
+                                        let mut child = dir_rls[di].clone();
+                                        if apply_single_canonical_action_v4(
+                                            &mut child, registry, act_id,
+                                        )
+                                        .is_ok()
+                                        {
+                                            b_indices.push(opp_branch_rls.len());
+                                            opp_branch_rls.push(child);
+                                            opp_branch_ws.push(dir_ws[di]);
+                                        }
+                                    }
+                                    opp_slot_entries.push((direct_slots[di], opp_seat, b_indices));
+                                }
+                            }
                         }
                     }
 
-                    rollout_to_afterstate_batched(
+                    rollout_to_afterstate_batched_net(
                         &mut opp_branch_rls,
                         &opp_branch_ws,
                         registry,
                         net,
+                        &mut self.v4_bufs,
                         0.0,
                         &mut self.nn_evals,
                     );
                     let ob_games: Vec<GameState> = opp_branch_rls.iter().map(|r| r.game).collect();
-                    let ob_vals = eval_afterstates_batched_all_seats(
+                    let ob_vals = eval_afterstates_batched_all_seats_net(
                         &ob_games,
                         &opp_branch_ws,
                         registry,
                         net,
+                        &mut self.v4_bufs,
                         FAST_FINAL_MC_FLIPS,
                         &mut self.nn_evals,
                     );
@@ -2758,20 +4395,22 @@ impl SearchSessionV3 {
                     }
                 }
             } else {
-                rollout_to_afterstate_batched(
+                rollout_to_afterstate_batched_net(
                     &mut dir_rls,
                     &dir_ws,
                     registry,
                     net,
+                    &mut self.v4_bufs,
                     0.0,
                     &mut self.nn_evals,
                 );
                 let dir_games: Vec<GameState> = dir_rls.iter().map(|r| r.game).collect();
-                let dir_vals = eval_afterstates_batched(
+                let dir_vals = eval_afterstates_batched_net(
                     &dir_games,
                     &dir_ws,
                     registry,
                     net,
+                    &mut self.v4_bufs,
                     hero,
                     FAST_FINAL_MC_FLIPS,
                     &mut self.nn_evals,
@@ -2802,54 +4441,102 @@ impl SearchSessionV3 {
             let mut slot_tops: Vec<Option<Vec<(usize, f32)>>> = vec![None; count];
             for chunk in need_eval_slots.chunks(MAX_NN_BATCH) {
                 let b = chunk.len();
-                let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
-                let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
-                let mut batch_sm = vec![false; b * MAX_PLAYERS];
-                let mut batch_subs = Vec::with_capacity(b);
-                let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
+                match net {
+                    SearchNet::V23(net23) => {
+                        let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+                        let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
+                        let mut batch_sm = vec![false; b * MAX_PLAYERS];
+                        let mut batch_subs = Vec::with_capacity(b);
+                        let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
 
-                for (bi, &idx) in chunk.iter().enumerate() {
-                    let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-                    let mut xg = [0.0f32; F_GLOBAL];
-                    let mut sm = [false; MAX_PLAYERS];
-                    rls[idx].encode_observation(registry, &mut xs, &mut xg, &mut sm);
-                    let flat_s =
-                        &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
-                    for s in 0..MAX_PLAYERS {
-                        flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                        for (bi, &idx) in chunk.iter().enumerate() {
+                            let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                            let mut xg = [0.0f32; F_GLOBAL];
+                            let mut sm = [false; MAX_PLAYERS];
+                            rls[idx].encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                            let flat_s = &mut batch_xs
+                                [bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                            for s in 0..MAX_PLAYERS {
+                                flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                            }
+                            batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
+                            batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
+                            batch_subs.push(rls[idx].rl_subphase());
+                            rls[idx].fill_action_mask(registry, &mut batch_masks[bi]);
+                        }
+
+                        let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+                        let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
+                        net23.forward_batch(
+                            &batch_xs,
+                            &batch_xg,
+                            &batch_sm,
+                            &batch_subs,
+                            b,
+                            &mut out_logits,
+                            &mut out_v,
+                        );
+                        self.nn_evals += b as u32;
+
+                        for (bi, &idx) in chunk.iter().enumerate() {
+                            let mut logits = [0.0f32; NUM_ACTIONS];
+                            logits.copy_from_slice(
+                                &out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS],
+                            );
+                            let probs = legal_softmax(&logits, &batch_masks[bi]);
+                            let top = select_top_k_with_pass(&probs, &batch_masks[bi], 3);
+                            let ci = cand_indices[idx];
+                            if self.candidates[ci].root_world_invariant {
+                                let top_len = top.len();
+                                self.candidates[ci].cached_second_top = Some(top);
+                                self.candidates[ci].second_action_v_sum = vec![0.0; top_len];
+                                self.candidates[ci].second_action_counts = vec![0; top_len];
+                            } else {
+                                slot_tops[idx] = Some(top);
+                            }
+                        }
                     }
-                    batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
-                    batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
-                    batch_subs.push(rls[idx].rl_subphase());
-                    rls[idx].fill_action_mask(registry, &mut batch_masks[bi]);
-                }
+                    SearchNet::V4(net4) => {
+                        let bufs = self.v4_bufs.get_or_insert_with(V4ScratchBufs::new);
+                        for (bi, &idx) in chunk.iter().enumerate() {
+                            let rl = &rls[idx];
+                            encode_observation_v4_with_raccoon_into(
+                                &rl.game,
+                                rl.game.active_player as usize,
+                                rl.raccoon_selected_pile,
+                                registry,
+                                false,
+                                &mut bufs.obs_batch[bi],
+                            );
+                            fill_legal_action_mask_v4(
+                                &rl.game,
+                                rl.raccoon_selected_pile,
+                                registry,
+                                &mut bufs.masks_batch[bi],
+                            );
+                        }
+                        net4.forward_batch(
+                            &bufs.obs_batch[..b],
+                            &mut bufs.scratch,
+                            &mut bufs.logits_batch[..b],
+                            &mut bufs.v_batch[..b],
+                        );
+                        self.nn_evals += b as u32;
 
-                let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
-                let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
-                net.forward_batch(
-                    &batch_xs,
-                    &batch_xg,
-                    &batch_sm,
-                    &batch_subs,
-                    b,
-                    &mut out_logits,
-                    &mut out_v,
-                );
-                self.nn_evals += b as u32;
-
-                for (bi, &idx) in chunk.iter().enumerate() {
-                    let mut logits = [0.0f32; NUM_ACTIONS];
-                    logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
-                    let probs = legal_softmax(&logits, &batch_masks[bi]);
-                    let top = select_top_k_with_pass(&probs, &batch_masks[bi], 3);
-                    let ci = cand_indices[idx];
-                    if self.candidates[ci].root_world_invariant {
-                        let top_len = top.len();
-                        self.candidates[ci].cached_second_top = Some(top);
-                        self.candidates[ci].second_action_v_sum = vec![0.0; top_len];
-                        self.candidates[ci].second_action_counts = vec![0; top_len];
-                    } else {
-                        slot_tops[idx] = Some(top);
+                        for (bi, &idx) in chunk.iter().enumerate() {
+                            let probs =
+                                legal_softmax_v4(&bufs.logits_batch[bi], &bufs.masks_batch[bi]);
+                            let top = select_top_k_with_pass_v4(&probs, &bufs.masks_batch[bi], 3);
+                            let ci = cand_indices[idx];
+                            if self.candidates[ci].root_world_invariant {
+                                let top_len = top.len();
+                                self.candidates[ci].cached_second_top = Some(top);
+                                self.candidates[ci].second_action_v_sum = vec![0.0; top_len];
+                                self.candidates[ci].second_action_counts = vec![0; top_len];
+                            } else {
+                                slot_tops[idx] = Some(top);
+                            }
+                        }
                     }
                 }
             }
@@ -2872,7 +4559,8 @@ impl SearchSessionV3 {
                 let mut entries = Vec::with_capacity(top_slice.len());
                 for (k_idx, &(a2_id, pr)) in top_slice.iter().enumerate() {
                     let mut child = rls[idx].clone();
-                    if child.apply_single_canonical_action(registry, a2_id).is_ok() {
+                    if apply_single_canonical_action_for(&mut child, registry, a2_id, is_v4).is_ok()
+                    {
                         let b_idx = branch_rls.len();
                         branch_rls.push(child);
                         branch_ws.push(world_seeds[idx]);
@@ -2882,20 +4570,22 @@ impl SearchSessionV3 {
                 slot_branches.push((idx, entries));
             }
 
-            rollout_to_afterstate_batched(
+            rollout_to_afterstate_batched_net(
                 &mut branch_rls,
                 &branch_ws,
                 registry,
                 net,
+                &mut self.v4_bufs,
                 0.0,
                 &mut self.nn_evals,
             );
             let branch_games: Vec<GameState> = branch_rls.iter().map(|r| r.game).collect();
-            let branch_vals = eval_afterstates_batched(
+            let branch_vals = eval_afterstates_batched_net(
                 &branch_games,
                 &branch_ws,
                 registry,
                 net,
+                &mut self.v4_bufs,
                 hero,
                 FAST_FINAL_MC_FLIPS,
                 &mut self.nn_evals,
@@ -2961,24 +4651,25 @@ impl SearchSessionV3 {
                     best_k.map(|k| top[k].0)
                 });
                 let decoded_a2 = best_a2_id.and_then(|a2_id| {
-                    decode_canonical_action(
+                    decode_action_for(
                         &rls[rep_idx].game,
                         registry,
                         rls[rep_idx].raccoon_selected_pile,
                         a2_id,
+                        is_v4,
                     )
-                    .ok()
                 });
                 if let Some(a2) = decoded_a2 {
                     if let Some((pv, trunc)) =
-                        build_searched_pv(&self.sanitized_root, root_act, a2, registry)
+                        build_searched_pv(&self.sanitized_root, root_act, a2, registry, is_v4)
                     {
                         self.candidates[ci].pv_actions = pv;
                         self.candidates[ci].truncated_at_reveal = trunc;
                         continue;
                     }
                 }
-                let (pv, trunc) = build_forced_only_pv(&self.sanitized_root, root_act, registry);
+                let (pv, trunc) =
+                    build_forced_only_pv(&self.sanitized_root, root_act, registry, is_v4);
                 self.candidates[ci].pv_actions = pv;
                 self.candidates[ci].truncated_at_reveal = trunc;
             }
@@ -2987,7 +4678,17 @@ impl SearchSessionV3 {
         (after_games, vals)
     }
 
+    #[cfg(test)]
     fn run_fast_worlds_chunk(&mut self, registry: &CardRegistry, net: &PolicyValueNet, n_worlds: u32) {
+        self.run_fast_worlds_chunk_net(registry, SearchNet::V23(net), n_worlds);
+    }
+
+    fn run_fast_worlds_chunk_net(
+        &mut self,
+        registry: &CardRegistry,
+        net: SearchNet<'_>,
+        n_worlds: u32,
+    ) {
         let k_len = self.candidates.len();
         if k_len == 0 || n_worlds == 0 {
             return;
@@ -3023,7 +4724,7 @@ impl SearchSessionV3 {
         }
 
         let (_after_games, vals) =
-            self.evaluate_round_r_full_turn(&mut rls, &world_seeds, &cand_map, registry, net);
+            self.evaluate_round_r_full_turn_net(&mut rls, &world_seeds, &cand_map, registry, net);
 
         for (idx, &ci) in cand_map.iter().enumerate() {
             self.candidates[ci].fast_v_sum += vals[idx];
@@ -3079,7 +4780,13 @@ impl SearchSessionV3 {
         self.phase = SearchV3Phase::Deep;
     }
 
-    fn run_deep_worlds_chunk(&mut self, registry: &CardRegistry, net: &PolicyValueNet, n_worlds: u32) {
+    fn run_deep_worlds_chunk_net(
+        &mut self,
+        registry: &CardRegistry,
+        net: SearchNet<'_>,
+        n_worlds: u32,
+    ) {
+        let is_v4 = net.is_v4();
         let active_cands: Vec<usize> = self
             .candidates
             .iter()
@@ -3132,22 +4839,30 @@ impl SearchSessionV3 {
 
         let (after_games_a, v_after_a) = if self.config.deep_full_turn {
             let cand_indices_a: Vec<usize> = pair_meta.iter().map(|&(ci, _)| ci).collect();
-            self.evaluate_round_r_full_turn(&mut rls_a, &w_seeds_a, &cand_indices_a, registry, net)
+            self.evaluate_round_r_full_turn_net(
+                &mut rls_a,
+                &w_seeds_a,
+                &cand_indices_a,
+                registry,
+                net,
+            )
         } else {
-            rollout_to_afterstate_batched(
+            rollout_to_afterstate_batched_net(
                 &mut rls_a,
                 &w_seeds_a,
                 registry,
                 net,
+                &mut self.v4_bufs,
                 0.0,
                 &mut self.nn_evals,
             );
             let games: Vec<GameState> = rls_a.iter().map(|r| r.game).collect();
-            let vals = eval_afterstates_batched(
+            let vals = eval_afterstates_batched_net(
                 &games,
                 &w_seeds_a,
                 registry,
                 net,
+                &mut self.v4_bufs,
                 hero,
                 FAST_FINAL_MC_FLIPS,
                 &mut self.nn_evals,
@@ -3179,8 +4894,8 @@ impl SearchSessionV3 {
             st.resolve_check_fame(registry);
 
             let mut rl_prime = RlState::new(st);
-            let meta = rl_prime.advance_to_decision_or_terminal(registry);
-            if meta.done || matches!(rl_prime.game.phase, Phase::FinalFlip | Phase::GameOver) {
+            let done_rl = advance_to_decision_or_terminal_for(&mut rl_prime, registry, is_v4);
+            if done_rl || matches!(rl_prime.game.phase, Phase::FinalFlip | Phase::GameOver) {
                 let term_v = evaluate_final_state_win_prob(
                     &rl_prime.game,
                     registry,
@@ -3201,19 +4916,26 @@ impl SearchSessionV3 {
 
         if !s_prime_rls.is_empty() {
             // 2. Evaluate V_dec(s') at the first post-Flip decision state.
-            let v_dec_batch =
-                eval_v_dec_batched(&s_prime_rls, registry, net, hero, &mut self.nn_evals);
+            let v_dec_batch = eval_v_dec_batched_net(
+                &s_prime_rls,
+                registry,
+                net,
+                &mut self.v4_bufs,
+                hero,
+                &mut self.nn_evals,
+            );
             for (si, &pi) in s_prime_indices.iter().enumerate() {
                 v_dec_vals[pi] = v_dec_batch[si];
             }
 
             let phase_b_tau = if self.config.deep_full_turn { 0.0f32 } else { 1.0f32 };
             // 3. Roll out pre-hero Round r+1 seats (greedy when deep_full_turn, else tau = 1.0).
-            rollout_to_hero_r1_batched(
+            rollout_to_hero_r1_batched_net(
                 &mut s_prime_rls,
                 &s_prime_wseeds,
                 registry,
                 net,
+                &mut self.v4_bufs,
                 self.hero,
                 phase_b_tau,
                 &mut self.nn_evals,
@@ -3238,20 +4960,22 @@ impl SearchSessionV3 {
                 let mut rem_rls: Vec<RlState> =
                     non_hero_slots.iter().map(|&si| s_prime_rls[si].clone()).collect();
                 let rem_ws: Vec<u64> = non_hero_slots.iter().map(|&si| s_prime_wseeds[si]).collect();
-                rollout_to_afterstate_batched(
+                rollout_to_afterstate_batched_net(
                     &mut rem_rls,
                     &rem_ws,
                     registry,
                     net,
+                    &mut self.v4_bufs,
                     phase_b_tau,
                     &mut self.nn_evals,
                 );
                 let rem_games: Vec<GameState> = rem_rls.iter().map(|r| r.game).collect();
-                let rem_vals = eval_afterstates_batched(
+                let rem_vals = eval_afterstates_batched_net(
                     &rem_games,
                     &rem_ws,
                     registry,
                     net,
+                    &mut self.v4_bufs,
                     hero,
                     FAST_FINAL_MC_FLIPS,
                     &mut self.nn_evals,
@@ -3272,84 +4996,149 @@ impl SearchSessionV3 {
 
                 for chunk in hero_dec_slots.chunks(MAX_NN_BATCH) {
                     let b = chunk.len();
-                    let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
-                    let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
-                    let mut batch_sm = vec![false; b * MAX_PLAYERS];
-                    let mut batch_subs = Vec::with_capacity(b);
-                    let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
+                    match net {
+                        SearchNet::V23(net23) => {
+                            let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+                            let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
+                            let mut batch_sm = vec![false; b * MAX_PLAYERS];
+                            let mut batch_subs = Vec::with_capacity(b);
+                            let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
 
-                    for (bi, &si) in chunk.iter().enumerate() {
-                        let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-                        let mut xg = [0.0f32; F_GLOBAL];
-                        let mut sm = [false; MAX_PLAYERS];
-                        s_prime_rls[si].encode_observation(registry, &mut xs, &mut xg, &mut sm);
-                        let flat_s =
-                            &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
-                        for s in 0..MAX_PLAYERS {
-                            flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
-                        }
-                        batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
-                        batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
-                        batch_subs.push(s_prime_rls[si].rl_subphase());
-                        s_prime_rls[si].fill_action_mask(registry, &mut batch_masks[bi]);
-                    }
+                            for (bi, &si) in chunk.iter().enumerate() {
+                                let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                                let mut xg = [0.0f32; F_GLOBAL];
+                                let mut sm = [false; MAX_PLAYERS];
+                                s_prime_rls[si].encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                                let flat_s = &mut batch_xs
+                                    [bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                                for s in 0..MAX_PLAYERS {
+                                    flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                                }
+                                batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
+                                batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS]
+                                    .copy_from_slice(&sm);
+                                batch_subs.push(s_prime_rls[si].rl_subphase());
+                                s_prime_rls[si].fill_action_mask(registry, &mut batch_masks[bi]);
+                            }
 
-                    let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
-                    let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
-                    net.forward_batch(
-                        &batch_xs,
-                        &batch_xg,
-                        &batch_sm,
-                        &batch_subs,
-                        b,
-                        &mut out_logits,
-                        &mut out_v,
-                    );
-                    self.nn_evals += b as u32;
+                            let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+                            let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
+                            net23.forward_batch(
+                                &batch_xs,
+                                &batch_xg,
+                                &batch_sm,
+                                &batch_subs,
+                                b,
+                                &mut out_logits,
+                                &mut out_v,
+                            );
+                            self.nn_evals += b as u32;
 
-                    for (bi, &si) in chunk.iter().enumerate() {
-                        let mut logits = [0.0f32; NUM_ACTIONS];
-                        logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
-                        let probs = legal_softmax(&logits, &batch_masks[bi]);
+                            for (bi, &si) in chunk.iter().enumerate() {
+                                let mut logits = [0.0f32; NUM_ACTIONS];
+                                logits.copy_from_slice(
+                                    &out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS],
+                                );
+                                let probs = legal_softmax(&logits, &batch_masks[bi]);
 
-                        let mut top: Vec<(usize, f32)> = (0..NUM_ACTIONS)
-                            .filter(|&a| batch_masks[bi][a])
-                            .map(|a| (a, probs[a]))
-                            .collect();
-                        top.sort_by(|a, b| b.1.total_cmp(&a.1));
-                        top.truncate(3);
+                                let mut top: Vec<(usize, f32)> = (0..NUM_ACTIONS)
+                                    .filter(|&a| batch_masks[bi][a])
+                                    .map(|a| (a, probs[a]))
+                                    .collect();
+                                top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                                top.truncate(3);
 
-                        let pi = s_prime_indices[si];
-                        let is_final_r1 = is_final_market_turn(&s_prime_rls[si].game);
-                        let mut b_entries = Vec::with_capacity(top.len());
-                        for (act_id, pr) in top {
-                            let mut child = s_prime_rls[si].clone();
-                            if child.apply_single_canonical_action(registry, act_id).is_ok() {
-                                let b_idx = branch_rls.len();
-                                branch_rls.push(child);
-                                branch_ws.push(s_prime_wseeds[si]);
-                                b_entries.push((b_idx, (pr as f64).max(1e-7)));
+                                let pi = s_prime_indices[si];
+                                let is_final_r1 = is_final_market_turn(&s_prime_rls[si].game);
+                                let mut b_entries = Vec::with_capacity(top.len());
+                                for (act_id, pr) in top {
+                                    let mut child = s_prime_rls[si].clone();
+                                    if child.apply_single_canonical_action(registry, act_id).is_ok()
+                                    {
+                                        let b_idx = branch_rls.len();
+                                        branch_rls.push(child);
+                                        branch_ws.push(s_prime_wseeds[si]);
+                                        b_entries.push((b_idx, (pr as f64).max(1e-7)));
+                                    }
+                                }
+                                slot_branches.push((pi, is_final_r1, b_entries));
                             }
                         }
-                        slot_branches.push((pi, is_final_r1, b_entries));
+                        SearchNet::V4(net4) => {
+                            let bufs = self.v4_bufs.get_or_insert_with(V4ScratchBufs::new);
+                            for (bi, &si) in chunk.iter().enumerate() {
+                                let rl = &s_prime_rls[si];
+                                encode_observation_v4_with_raccoon_into(
+                                    &rl.game,
+                                    rl.game.active_player as usize,
+                                    rl.raccoon_selected_pile,
+                                    registry,
+                                    false,
+                                    &mut bufs.obs_batch[bi],
+                                );
+                                fill_legal_action_mask_v4(
+                                    &rl.game,
+                                    rl.raccoon_selected_pile,
+                                    registry,
+                                    &mut bufs.masks_batch[bi],
+                                );
+                            }
+                            net4.forward_batch(
+                                &bufs.obs_batch[..b],
+                                &mut bufs.scratch,
+                                &mut bufs.logits_batch[..b],
+                                &mut bufs.v_batch[..b],
+                            );
+                            self.nn_evals += b as u32;
+
+                            for (bi, &si) in chunk.iter().enumerate() {
+                                let probs =
+                                    legal_softmax_v4(&bufs.logits_batch[bi], &bufs.masks_batch[bi]);
+
+                                let mut top: Vec<(usize, f32)> = (0..NUM_ACTIONS_V4)
+                                    .filter(|&a| bufs.masks_batch[bi][a])
+                                    .map(|a| (a, probs[a]))
+                                    .collect();
+                                top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                                top.truncate(3);
+
+                                let pi = s_prime_indices[si];
+                                let is_final_r1 = is_final_market_turn(&s_prime_rls[si].game);
+                                let mut b_entries = Vec::with_capacity(top.len());
+                                for (act_id, pr) in top {
+                                    let mut child = s_prime_rls[si].clone();
+                                    if apply_single_canonical_action_v4(&mut child, registry, act_id)
+                                        .is_ok()
+                                    {
+                                        let b_idx = branch_rls.len();
+                                        branch_rls.push(child);
+                                        branch_ws.push(s_prime_wseeds[si]);
+                                        b_entries.push((b_idx, (pr as f64).max(1e-7)));
+                                    }
+                                }
+                                slot_branches.push((pi, is_final_r1, b_entries));
+                            }
+                        }
                     }
                 }
 
                 // Roll out all hero Round r+1 branches to s_after^(r+1)(b).
-                rollout_to_afterstate_batched(
+                rollout_to_afterstate_batched_net(
                     &mut branch_rls,
                     &branch_ws,
                     registry,
                     net,
+                    &mut self.v4_bufs,
                     phase_b_tau,
                     &mut self.nn_evals,
                 );
                 let branch_games: Vec<GameState> = branch_rls.iter().map(|r| r.game).collect();
-                let branch_vals = eval_afterstates_batched(
+                let branch_vals = eval_afterstates_batched_net(
                     &branch_games,
                     &branch_ws,
                     registry,
                     net,
+                    &mut self.v4_bufs,
                     hero,
                     FAST_FINAL_MC_FLIPS,
                     &mut self.nn_evals,
@@ -3520,7 +5309,13 @@ impl SearchSessionV3 {
         (sims / 3).max(8).min(sims)
     }
 
-    fn run_puct_init_chunk(&mut self, registry: &CardRegistry, net: &PolicyValueNet, n_worlds: u32) {
+    fn run_puct_init_chunk_net(
+        &mut self,
+        registry: &CardRegistry,
+        net: SearchNet<'_>,
+        n_worlds: u32,
+    ) {
+        let is_v4 = net.is_v4();
         let active_cands: Vec<usize> = self
             .candidates
             .iter()
@@ -3532,7 +5327,20 @@ impl SearchSessionV3 {
             return;
         }
 
-        if self.puct_ensemble.is_none() {
+        if is_v4 {
+            if self.puct_ensemble_v4.is_none() {
+                let mut ens = PuctEnsembleV4::new(
+                    self.candidates.len(),
+                    splitmix64(self.seed ^ 0x90C7_0001),
+                    self.config.puct_c,
+                    self.config.puct_fpu_penalty,
+                );
+                for &ci in &active_cands {
+                    ens.set_cand_active(ci, true);
+                }
+                self.puct_ensemble_v4 = Some(ens);
+            }
+        } else if self.puct_ensemble.is_none() {
             let mut ens = PuctEnsemble::new(
                 self.candidates.len(),
                 splitmix64(self.seed ^ 0x90C7_0001),
@@ -3583,22 +5391,30 @@ impl SearchSessionV3 {
 
         let (after_games_a, v_after_a) = if self.config.deep_full_turn {
             let cand_indices_a: Vec<usize> = pair_meta.iter().map(|&(ci, _)| ci).collect();
-            self.evaluate_round_r_full_turn(&mut rls_a, &w_seeds_a, &cand_indices_a, registry, net)
+            self.evaluate_round_r_full_turn_net(
+                &mut rls_a,
+                &w_seeds_a,
+                &cand_indices_a,
+                registry,
+                net,
+            )
         } else {
-            rollout_to_afterstate_batched(
+            rollout_to_afterstate_batched_net(
                 &mut rls_a,
                 &w_seeds_a,
                 registry,
                 net,
+                &mut self.v4_bufs,
                 0.0,
                 &mut self.nn_evals,
             );
             let games: Vec<GameState> = rls_a.iter().map(|r| r.game).collect();
-            let vals = eval_afterstates_batched(
+            let vals = eval_afterstates_batched_net(
                 &games,
                 &w_seeds_a,
                 registry,
                 net,
+                &mut self.v4_bufs,
                 hero,
                 FAST_FINAL_MC_FLIPS,
                 &mut self.nn_evals,
@@ -3609,195 +5425,419 @@ impl SearchSessionV3 {
         let mut v_dec_hero_vals = vec![0.0f64; pair_meta.len()];
         let mut s_prime_indices: Vec<usize> = Vec::new();
         let mut s_prime_rls: Vec<RlState> = Vec::new();
-        let mut new_trees: Vec<Option<MctsTree>> = vec![None; pair_meta.len()];
 
-        for (pi, &(ci, w_idx)) in pair_meta.iter().enumerate() {
-            let s_after = after_games_a[pi];
-            if matches!(s_after.phase, Phase::FinalFlip | Phase::GameOver) {
-                let mut v_vec = [0.0f64; MAX_PLAYERS];
-                v_vec[hero] = v_after_a[pi];
-                v_dec_hero_vals[pi] = v_after_a[pi];
-                new_trees[pi] = Some(MctsTree::new_terminal(
-                    ci,
-                    w_idx,
-                    n,
-                    RlState::new(s_after),
-                    v_vec,
-                ));
-                continue;
-            }
-            let mut st = s_after;
-            run_flip_phase_priority_key(&mut st, registry, self.seed ^ 0xF119_B000, w_idx);
-            st.resolve_check_fame(registry);
+        match net {
+            SearchNet::V23(net23) => {
+                let mut new_trees: Vec<Option<MctsTree>> = vec![None; pair_meta.len()];
+                for (pi, &(ci, w_idx)) in pair_meta.iter().enumerate() {
+                    let s_after = after_games_a[pi];
+                    if matches!(s_after.phase, Phase::FinalFlip | Phase::GameOver) {
+                        let mut v_vec = [0.0f64; MAX_PLAYERS];
+                        v_vec[hero] = v_after_a[pi];
+                        v_dec_hero_vals[pi] = v_after_a[pi];
+                        new_trees[pi] = Some(MctsTree::new_terminal(
+                            ci,
+                            w_idx,
+                            n,
+                            RlState::new(s_after),
+                            v_vec,
+                        ));
+                        continue;
+                    }
+                    let mut st = s_after;
+                    run_flip_phase_priority_key(&mut st, registry, self.seed ^ 0xF119_B000, w_idx);
+                    st.resolve_check_fame(registry);
 
-            let mut rl_prime = RlState::new(st);
-            let stopped = advance_until_decision_or_flip(&mut rl_prime, registry);
-            if stopped || matches!(rl_prime.game.phase, Phase::Flip | Phase::FinalFlip | Phase::GameOver) {
-                let term_v = if matches!(rl_prime.game.phase, Phase::FinalFlip | Phase::GameOver) {
-                    evaluate_final_state_win_probs(
-                        &rl_prime.game,
-                        registry,
-                        FAST_FINAL_MC_FLIPS,
-                        splitmix64(self.seed ^ 0xDEE9_B001 ^ (w_idx as u64)),
-                    )
-                } else {
-                    let mut v_vec = [0.0f64; MAX_PLAYERS];
-                    v_vec[hero] = v_after_a[pi];
-                    v_vec
-                };
-                v_dec_hero_vals[pi] = term_v[hero];
-                new_trees[pi] = Some(MctsTree::new_terminal(ci, w_idx, n, rl_prime, term_v));
-            } else {
-                s_prime_indices.push(pi);
-                s_prime_rls.push(rl_prime);
-            }
-        }
-
-        // Batch-evaluate V_dec(s') AND root policy priors in one forward_batch pass.
-        for (chunk_start, chunk) in s_prime_rls.chunks(MAX_NN_BATCH).enumerate() {
-            let base = chunk_start * MAX_NN_BATCH;
-            let b = chunk.len();
-            let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
-            let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
-            let mut batch_sm = vec![false; b * MAX_PLAYERS];
-            let mut batch_subs = Vec::with_capacity(b);
-            let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
-
-            for (bi, rl) in chunk.iter().enumerate() {
-                let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
-                let mut xg = [0.0f32; F_GLOBAL];
-                let mut sm = [false; MAX_PLAYERS];
-                rl.encode_observation(registry, &mut xs, &mut xg, &mut sm);
-                let flat_s =
-                    &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
-                for s in 0..MAX_PLAYERS {
-                    flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                    let mut rl_prime = RlState::new(st);
+                    let stopped = advance_until_decision_or_flip(&mut rl_prime, registry);
+                    if stopped
+                        || matches!(
+                            rl_prime.game.phase,
+                            Phase::Flip | Phase::FinalFlip | Phase::GameOver
+                        )
+                    {
+                        let term_v =
+                            if matches!(rl_prime.game.phase, Phase::FinalFlip | Phase::GameOver) {
+                                evaluate_final_state_win_probs(
+                                    &rl_prime.game,
+                                    registry,
+                                    FAST_FINAL_MC_FLIPS,
+                                    splitmix64(self.seed ^ 0xDEE9_B001 ^ (w_idx as u64)),
+                                )
+                            } else {
+                                let mut v_vec = [0.0f64; MAX_PLAYERS];
+                                v_vec[hero] = v_after_a[pi];
+                                v_vec
+                            };
+                        v_dec_hero_vals[pi] = term_v[hero];
+                        new_trees[pi] =
+                            Some(MctsTree::new_terminal(ci, w_idx, n, rl_prime, term_v));
+                    } else {
+                        s_prime_indices.push(pi);
+                        s_prime_rls.push(rl_prime);
+                    }
                 }
-                batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
-                batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
-                batch_subs.push(rl.rl_subphase());
-                rl.fill_action_mask(registry, &mut batch_masks[bi]);
-            }
 
-            let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
-            let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
-            net.forward_batch(
-                &batch_xs,
-                &batch_xg,
-                &batch_sm,
-                &batch_subs,
-                b,
-                &mut out_logits,
-                &mut out_v,
-            );
-            self.nn_evals += b as u32;
+                // Batch-evaluate V_dec(s') AND root policy priors in one forward_batch pass.
+                for (chunk_start, chunk) in s_prime_rls.chunks(MAX_NN_BATCH).enumerate() {
+                    let base = chunk_start * MAX_NN_BATCH;
+                    let b = chunk.len();
+                    let mut batch_xs = vec![0.0f32; b * MAX_PLAYERS * F_SEAT];
+                    let mut batch_xg = vec![0.0f32; b * F_GLOBAL];
+                    let mut batch_sm = vec![false; b * MAX_PLAYERS];
+                    let mut batch_subs = Vec::with_capacity(b);
+                    let mut batch_masks = vec![[false; NUM_ACTIONS]; b];
 
-            for (bi, rl) in chunk.iter().enumerate() {
-                let pi = s_prime_indices[base + bi];
-                let (ci, w_idx) = pair_meta[pi];
-                let mut logits = [0.0f32; NUM_ACTIONS];
-                logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
-                let mut rel_v = [0.0f32; MAX_PLAYERS];
-                rel_v.copy_from_slice(&out_v[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS]);
-                let abs_v_f32 =
-                    rotate_v_vec_to_absolute(&rel_v, rl.game.active_player, rl.game.num_players);
-                let mut abs_v = [0.0f64; MAX_PLAYERS];
-                for s in 0..n {
-                    abs_v[s] = abs_v_f32[s] as f64;
+                    for (bi, rl) in chunk.iter().enumerate() {
+                        let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                        let mut xg = [0.0f32; F_GLOBAL];
+                        let mut sm = [false; MAX_PLAYERS];
+                        rl.encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                        let flat_s =
+                            &mut batch_xs[bi * MAX_PLAYERS * F_SEAT..(bi + 1) * MAX_PLAYERS * F_SEAT];
+                        for s in 0..MAX_PLAYERS {
+                            flat_s[s * F_SEAT..(s + 1) * F_SEAT].copy_from_slice(&xs[s]);
+                        }
+                        batch_xg[bi * F_GLOBAL..(bi + 1) * F_GLOBAL].copy_from_slice(&xg);
+                        batch_sm[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS].copy_from_slice(&sm);
+                        batch_subs.push(rl.rl_subphase());
+                        rl.fill_action_mask(registry, &mut batch_masks[bi]);
+                    }
+
+                    let mut out_logits = vec![0.0f32; b * NUM_ACTIONS];
+                    let mut out_v = vec![0.0f32; b * MAX_PLAYERS];
+                    net23.forward_batch(
+                        &batch_xs,
+                        &batch_xg,
+                        &batch_sm,
+                        &batch_subs,
+                        b,
+                        &mut out_logits,
+                        &mut out_v,
+                    );
+                    self.nn_evals += b as u32;
+
+                    for (bi, rl) in chunk.iter().enumerate() {
+                        let pi = s_prime_indices[base + bi];
+                        let (ci, w_idx) = pair_meta[pi];
+                        let mut logits = [0.0f32; NUM_ACTIONS];
+                        logits.copy_from_slice(&out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS]);
+                        let mut rel_v = [0.0f32; MAX_PLAYERS];
+                        rel_v.copy_from_slice(&out_v[bi * MAX_PLAYERS..(bi + 1) * MAX_PLAYERS]);
+                        let abs_v_f32 = rotate_v_vec_to_absolute(
+                            &rel_v,
+                            rl.game.active_player,
+                            rl.game.num_players,
+                        );
+                        let mut abs_v = [0.0f64; MAX_PLAYERS];
+                        for s in 0..n {
+                            abs_v[s] = abs_v_f32[s] as f64;
+                        }
+                        v_dec_hero_vals[pi] = abs_v[hero];
+                        let probs = legal_softmax(&logits, &batch_masks[bi]);
+                        let top = select_top_b_actions(rl, &probs, &batch_masks[bi]);
+                        new_trees[pi] = Some(MctsTree::new_decision_root(
+                            ci,
+                            w_idx,
+                            n,
+                            rl.clone(),
+                            abs_v,
+                            &top,
+                        ));
+                    }
                 }
-                v_dec_hero_vals[pi] = abs_v[hero];
-                let probs = legal_softmax(&logits, &batch_masks[bi]);
-                let top = select_top_b_actions(rl, &probs, &batch_masks[bi]);
-                new_trees[pi] = Some(MctsTree::new_decision_root(
-                    ci,
-                    w_idx,
-                    n,
-                    rl.clone(),
-                    abs_v,
-                    &top,
-                ));
-            }
-        }
 
-        let ens = self.puct_ensemble.as_mut().expect("puct_ensemble initialized");
-        for (pi, &(ci, _)) in pair_meta.iter().enumerate() {
-            if let Some(tree) = new_trees[pi].take() {
-                let q0 = tree.root_q_hero(hero);
-                ens.push_tree(tree);
-                self.candidates[ci].deep_v_after.push(v_after_a[pi]);
-                self.candidates[ci].deep_v_dec.push(v_dec_hero_vals[pi]);
-                self.candidates[ci].deep_search_r1.push(q0);
-            }
-        }
-        self.deep_worlds_done += n_worlds;
+                let ens = self.puct_ensemble.as_mut().expect("puct_ensemble initialized");
+                for (pi, &(ci, _)) in pair_meta.iter().enumerate() {
+                    if let Some(tree) = new_trees[pi].take() {
+                        let q0 = tree.root_q_hero(hero);
+                        ens.push_tree(tree);
+                        self.candidates[ci].deep_v_after.push(v_after_a[pi]);
+                        self.candidates[ci].deep_v_dec.push(v_dec_hero_vals[pi]);
+                        self.candidates[ci].deep_search_r1.push(q0);
+                    }
+                }
+                self.deep_worlds_done += n_worlds;
 
-        if self.deep_worlds_done >= self.effective_puct_worlds()
-            && self.puct_ensemble.as_ref().map(|e| e.active_tree_count()).unwrap_or(0) == 0
-        {
-            self.done = true;
+                if self.deep_worlds_done >= self.effective_puct_worlds()
+                    && self
+                        .puct_ensemble
+                        .as_ref()
+                        .map(|e| e.active_tree_count())
+                        .unwrap_or(0)
+                        == 0
+                {
+                    self.done = true;
+                }
+            }
+            SearchNet::V4(net4) => {
+                let mut new_trees: Vec<Option<MctsTreeV4>> = vec![None; pair_meta.len()];
+                for (pi, &(ci, w_idx)) in pair_meta.iter().enumerate() {
+                    let s_after = after_games_a[pi];
+                    if matches!(s_after.phase, Phase::FinalFlip | Phase::GameOver) {
+                        let mut v_vec = [0.0f64; MAX_PLAYERS];
+                        v_vec[hero] = v_after_a[pi];
+                        v_dec_hero_vals[pi] = v_after_a[pi];
+                        new_trees[pi] = Some(MctsTreeV4::new_terminal(
+                            ci,
+                            w_idx,
+                            n,
+                            RlState::new(s_after),
+                            v_vec,
+                        ));
+                        continue;
+                    }
+                    let mut st = s_after;
+                    run_flip_phase_priority_key(&mut st, registry, self.seed ^ 0xF119_B000, w_idx);
+                    st.resolve_check_fame(registry);
+
+                    let mut rl_prime = RlState::new(st);
+                    let stopped = advance_until_decision_or_flip_for(&mut rl_prime, registry, true);
+                    if stopped
+                        || matches!(
+                            rl_prime.game.phase,
+                            Phase::Flip | Phase::FinalFlip | Phase::GameOver
+                        )
+                    {
+                        let term_v =
+                            if matches!(rl_prime.game.phase, Phase::FinalFlip | Phase::GameOver) {
+                                evaluate_final_state_win_probs(
+                                    &rl_prime.game,
+                                    registry,
+                                    FAST_FINAL_MC_FLIPS,
+                                    splitmix64(self.seed ^ 0xDEE9_B001 ^ (w_idx as u64)),
+                                )
+                            } else {
+                                let mut v_vec = [0.0f64; MAX_PLAYERS];
+                                v_vec[hero] = v_after_a[pi];
+                                v_vec
+                            };
+                        v_dec_hero_vals[pi] = term_v[hero];
+                        new_trees[pi] =
+                            Some(MctsTreeV4::new_terminal(ci, w_idx, n, rl_prime, term_v));
+                    } else {
+                        s_prime_indices.push(pi);
+                        s_prime_rls.push(rl_prime);
+                    }
+                }
+
+                let bufs = self.v4_bufs.get_or_insert_with(V4ScratchBufs::new);
+                for (chunk_start, chunk) in s_prime_rls.chunks(MAX_NN_BATCH).enumerate() {
+                    let base = chunk_start * MAX_NN_BATCH;
+                    let b = chunk.len();
+                    for (bi, rl) in chunk.iter().enumerate() {
+                        encode_observation_v4_with_raccoon_into(
+                            &rl.game,
+                            rl.game.active_player as usize,
+                            rl.raccoon_selected_pile,
+                            registry,
+                            false,
+                            &mut bufs.obs_batch[bi],
+                        );
+                        fill_legal_action_mask_v4(
+                            &rl.game,
+                            rl.raccoon_selected_pile,
+                            registry,
+                            &mut bufs.masks_batch[bi],
+                        );
+                    }
+                    net4.forward_batch(
+                        &bufs.obs_batch[..b],
+                        &mut bufs.scratch,
+                        &mut bufs.logits_batch[..b],
+                        &mut bufs.v_batch[..b],
+                    );
+                    self.nn_evals += b as u32;
+
+                    for (bi, rl) in chunk.iter().enumerate() {
+                        let pi = s_prime_indices[base + bi];
+                        let (ci, w_idx) = pair_meta[pi];
+                        let abs_v_f32 = rotate_v_vec_to_absolute(
+                            &bufs.v_batch[bi],
+                            rl.game.active_player,
+                            rl.game.num_players,
+                        );
+                        let mut abs_v = [0.0f64; MAX_PLAYERS];
+                        for s in 0..n {
+                            abs_v[s] = abs_v_f32[s] as f64;
+                        }
+                        v_dec_hero_vals[pi] = abs_v[hero];
+                        let probs =
+                            legal_softmax_v4(&bufs.logits_batch[bi], &bufs.masks_batch[bi]);
+                        let top = select_top_b_actions_v4(rl, &probs, &bufs.masks_batch[bi]);
+                        new_trees[pi] = Some(MctsTreeV4::new_decision_root(
+                            ci,
+                            w_idx,
+                            n,
+                            rl.clone(),
+                            abs_v,
+                            &top,
+                        ));
+                    }
+                }
+
+                let ens = self
+                    .puct_ensemble_v4
+                    .as_mut()
+                    .expect("puct_ensemble_v4 initialized");
+                for (pi, &(ci, _)) in pair_meta.iter().enumerate() {
+                    if let Some(tree) = new_trees[pi].take() {
+                        let q0 = tree.root_q_hero(hero);
+                        ens.push_tree(tree);
+                        self.candidates[ci].deep_v_after.push(v_after_a[pi]);
+                        self.candidates[ci].deep_v_dec.push(v_dec_hero_vals[pi]);
+                        self.candidates[ci].deep_search_r1.push(q0);
+                    }
+                }
+                self.deep_worlds_done += n_worlds;
+
+                if self.deep_worlds_done >= self.effective_puct_worlds()
+                    && self
+                        .puct_ensemble_v4
+                        .as_ref()
+                        .map(|e| e.active_tree_count())
+                        .unwrap_or(0)
+                        == 0
+                {
+                    self.done = true;
+                }
+            }
         }
     }
 
-    fn run_puct_sims_chunk(&mut self, registry: &CardRegistry, net: &PolicyValueNet) {
+    fn run_puct_sims_chunk_net(&mut self, registry: &CardRegistry, net: SearchNet<'_>) {
         let hero = self.hero as usize;
         let stage1_sims = self.puct_stage1_sims();
         let target_sims = self.effective_puct_sims();
 
-        let (sims_done, active_trees) = match self.puct_ensemble.as_ref() {
-            Some(ens) => (ens.sims_done(), ens.active_tree_count()),
-            None => {
-                self.done = true;
-                return;
-            }
-        };
-        if active_trees == 0 || sims_done >= target_sims {
-            self.done = true;
-            return;
-        }
+        match net {
+            SearchNet::V23(net23) => {
+                let (sims_done, active_trees) = match self.puct_ensemble.as_ref() {
+                    Some(ens) => (ens.sims_done(), ens.active_tree_count()),
+                    None => {
+                        self.done = true;
+                        return;
+                    }
+                };
+                if active_trees == 0 || sims_done >= target_sims {
+                    self.done = true;
+                    return;
+                }
 
-        // Run 1 sim/unit when > 48 active trees, 2 sims/unit when <= 48 active trees
-        // so each step_unit stays <= ~64 NN evals (~50 ms WASM) for clean 40ms yielding.
-        let mut take_sims = if active_trees > 48 { 1u32 } else { 2u32 };
-        if self.config.deep_halving && !self.puct_halved && sims_done < stage1_sims {
-            take_sims = take_sims.min(stage1_sims - sims_done);
-        } else {
-            take_sims = take_sims.min(target_sims - sims_done);
-        }
+                // Run 1 sim/unit when > 48 active trees, 2 sims/unit when <= 48 active trees
+                // so each step_unit stays <= ~64 NN evals (~50 ms WASM) for clean 40ms yielding.
+                let mut take_sims = if active_trees > 48 { 1u32 } else { 2u32 };
+                if self.config.deep_halving && !self.puct_halved && sims_done < stage1_sims {
+                    take_sims = take_sims.min(stage1_sims - sims_done);
+                } else {
+                    take_sims = take_sims.min(target_sims - sims_done);
+                }
 
-        if let Some(ens) = self.puct_ensemble.as_mut() {
-            ens.run_lockstep_sims(take_sims, registry, net, &mut self.nn_evals);
-            for tree in ens.trees() {
-                let ci = tree.cand_idx;
-                let wi = tree.world_idx as usize;
-                if self.candidates[ci].deep_active && wi < self.candidates[ci].deep_search_r1.len() {
-                    self.candidates[ci].deep_search_r1[wi] = tree.root_q_hero(hero);
+                if let Some(ens) = self.puct_ensemble.as_mut() {
+                    ens.run_lockstep_sims(take_sims, registry, net23, &mut self.nn_evals);
+                    for tree in ens.trees() {
+                        let ci = tree.cand_idx;
+                        let wi = tree.world_idx as usize;
+                        if self.candidates[ci].deep_active
+                            && wi < self.candidates[ci].deep_search_r1.len()
+                        {
+                            self.candidates[ci].deep_search_r1[wi] = tree.root_q_hero(hero);
+                        }
+                    }
+                }
+
+                let new_sims_done = self
+                    .puct_ensemble
+                    .as_ref()
+                    .map(|e| e.sims_done())
+                    .unwrap_or(target_sims);
+
+                if self.config.deep_halving && !self.puct_halved && new_sims_done >= stage1_sims {
+                    self.prune_deep_to_top_k(2);
+                    self.puct_halved = true;
+                    if let Some(ens) = self.puct_ensemble.as_mut() {
+                        for (ci, c) in self.candidates.iter().enumerate() {
+                            ens.set_cand_active(ci, c.deep_active);
+                        }
+                    }
+                }
+
+                if new_sims_done >= target_sims {
+                    self.done = true;
                 }
             }
-        }
+            SearchNet::V4(net4) => {
+                let (sims_done, active_trees) = match self.puct_ensemble_v4.as_ref() {
+                    Some(ens) => (ens.sims_done(), ens.active_tree_count()),
+                    None => {
+                        self.done = true;
+                        return;
+                    }
+                };
+                if active_trees == 0 || sims_done >= target_sims {
+                    self.done = true;
+                    return;
+                }
 
-        let new_sims_done = self
-            .puct_ensemble
-            .as_ref()
-            .map(|e| e.sims_done())
-            .unwrap_or(target_sims);
+                let mut take_sims = if active_trees > 48 { 1u32 } else { 2u32 };
+                if self.config.deep_halving && !self.puct_halved && sims_done < stage1_sims {
+                    take_sims = take_sims.min(stage1_sims - sims_done);
+                } else {
+                    take_sims = take_sims.min(target_sims - sims_done);
+                }
 
-        if self.config.deep_halving && !self.puct_halved && new_sims_done >= stage1_sims {
-            self.prune_deep_to_top_k(2);
-            self.puct_halved = true;
-            if let Some(ens) = self.puct_ensemble.as_mut() {
-                for (ci, c) in self.candidates.iter().enumerate() {
-                    ens.set_cand_active(ci, c.deep_active);
+                let bufs = self.v4_bufs.get_or_insert_with(V4ScratchBufs::new);
+                if let Some(ens) = self.puct_ensemble_v4.as_mut() {
+                    ens.run_lockstep_sims(take_sims, registry, net4, bufs, &mut self.nn_evals);
+                    for tree in ens.trees() {
+                        let ci = tree.cand_idx;
+                        let wi = tree.world_idx as usize;
+                        if self.candidates[ci].deep_active
+                            && wi < self.candidates[ci].deep_search_r1.len()
+                        {
+                            self.candidates[ci].deep_search_r1[wi] = tree.root_q_hero(hero);
+                        }
+                    }
+                }
+
+                let new_sims_done = self
+                    .puct_ensemble_v4
+                    .as_ref()
+                    .map(|e| e.sims_done())
+                    .unwrap_or(target_sims);
+
+                if self.config.deep_halving && !self.puct_halved && new_sims_done >= stage1_sims {
+                    self.prune_deep_to_top_k(2);
+                    self.puct_halved = true;
+                    if let Some(ens) = self.puct_ensemble_v4.as_mut() {
+                        for (ci, c) in self.candidates.iter().enumerate() {
+                            ens.set_cand_active(ci, c.deep_active);
+                        }
+                    }
+                }
+
+                if new_sims_done >= target_sims {
+                    self.done = true;
                 }
             }
-        }
-
-        if new_sims_done >= target_sims {
-            self.done = true;
         }
     }
 
     /// Advances the search by one small deterministic unit of work.
     pub fn step_unit(&mut self, registry: &CardRegistry, net: &PolicyValueNet) -> StepOutcomeV3 {
+        self.step_unit_net(registry, SearchNet::V23(net))
+    }
+
+    /// Advances an `FTN4` (`PolicyValueNetV4`) search by one small deterministic unit of work.
+    pub fn step_unit_v4(
+        &mut self,
+        registry: &CardRegistry,
+        net: &PolicyValueNetV4,
+    ) -> StepOutcomeV3 {
+        self.step_unit_net(registry, SearchNet::V4(net))
+    }
+
+    fn step_unit_net(&mut self, registry: &CardRegistry, net: SearchNet<'_>) -> StepOutcomeV3 {
         if self.done {
             return StepOutcomeV3 {
                 phase: self.phase,
@@ -3814,7 +5854,7 @@ impl SearchSessionV3 {
             SearchV3Phase::Fast => {
                 let target_fast = self.effective_fast_worlds();
                 if self.use_final_pmf_branch {
-                    self.run_final_pmf_stage(registry, net, FAST_FINAL_MC_FLIPS);
+                    self.run_final_pmf_stage_net(registry, net, FAST_FINAL_MC_FLIPS);
                     self.fast_worlds_done = target_fast;
                     fast_just_finished = true;
                     if self.all_final_exact || !self.allows_deep_session() {
@@ -3825,7 +5865,7 @@ impl SearchSessionV3 {
                 } else {
                     let rem = target_fast.saturating_sub(self.fast_worlds_done);
                     let take = rem.min(FAST_WORLDS_PER_UNIT).max(1);
-                    self.run_fast_worlds_chunk(registry, net, take);
+                    self.run_fast_worlds_chunk_net(registry, net, take);
                     if self.fast_worlds_done >= target_fast {
                         fast_just_finished = true;
                         if self.allows_deep_session() {
@@ -3840,11 +5880,12 @@ impl SearchSessionV3 {
                 if self.use_final_pmf_branch {
                     if self.final_mc_stage_idx < DEEP_FINAL_MC_STAGES.len() {
                         let target = DEEP_FINAL_MC_STAGES[self.final_mc_stage_idx];
-                        self.run_final_pmf_stage(registry, net, target);
+                        self.run_final_pmf_stage_net(registry, net, target);
                         self.final_mc_stage_idx += 1;
                         self.deep_worlds_done = target;
                     }
-                    if self.final_mc_stage_idx >= DEEP_FINAL_MC_STAGES.len() || self.all_final_exact {
+                    if self.final_mc_stage_idx >= DEEP_FINAL_MC_STAGES.len() || self.all_final_exact
+                    {
                         self.done = true;
                     }
                 } else if self.use_puct_deep() {
@@ -3852,15 +5893,15 @@ impl SearchSessionV3 {
                     if self.deep_worlds_done < puct_w {
                         let rem = puct_w.saturating_sub(self.deep_worlds_done);
                         let take = rem.min(PUCT_INIT_WORLDS_PER_UNIT).max(1);
-                        self.run_puct_init_chunk(registry, net, take);
+                        self.run_puct_init_chunk_net(registry, net, take);
                     } else {
-                        self.run_puct_sims_chunk(registry, net);
+                        self.run_puct_sims_chunk_net(registry, net);
                     }
                 } else {
                     let target_worlds = self.effective_two_round_worlds();
                     let rem = target_worlds.saturating_sub(self.deep_worlds_done);
                     let take = rem.min(DEEP_WORLDS_PER_UNIT).max(1);
-                    self.run_deep_worlds_chunk(registry, net, take);
+                    self.run_deep_worlds_chunk_net(registry, net, take);
                 }
             }
         }
@@ -3889,16 +5930,52 @@ impl SearchSessionV3 {
         slice_ms: f64,
         session_start_ms: f64,
     ) -> StepOutcomeV3 {
+        self.step_with_budget_net(
+            registry,
+            SearchNet::V23(net),
+            now_ms,
+            slice_ms,
+            session_start_ms,
+        )
+    }
+
+    /// Advances an `FTN4` (`PolicyValueNetV4`) session cooperatively for up to `slice_ms`.
+    pub fn step_with_budget_v4(
+        &mut self,
+        registry: &CardRegistry,
+        net: &PolicyValueNetV4,
+        now_ms: impl Fn() -> f64,
+        slice_ms: f64,
+        session_start_ms: f64,
+    ) -> StepOutcomeV3 {
+        self.step_with_budget_net(
+            registry,
+            SearchNet::V4(net),
+            now_ms,
+            slice_ms,
+            session_start_ms,
+        )
+    }
+
+    fn step_with_budget_net(
+        &mut self,
+        registry: &CardRegistry,
+        net: SearchNet<'_>,
+        now_ms: impl Fn() -> f64,
+        slice_ms: f64,
+        session_start_ms: f64,
+    ) -> StepOutcomeV3 {
         let slice_start = now_ms();
         let slice_cap = if slice_ms.is_finite() && slice_ms > 0.0 {
             slice_ms
         } else {
             40.0
         };
-        let mut last = self.step_unit(registry, net);
+        let mut last = self.step_unit_net(registry, net);
         let after_first = now_ms();
         // If wall-clock timer is unavailable/stationary (native tests), return after 1 deterministic unit.
-        if (after_first - slice_start).abs() < 1e-9 && session_start_ms == 0.0 && slice_start == 0.0 {
+        if (after_first - slice_start).abs() < 1e-9 && session_start_ms == 0.0 && slice_start == 0.0
+        {
             return last;
         }
 
@@ -3915,7 +5992,9 @@ impl SearchSessionV3 {
                 && total_elapsed >= self.config.fast_budget_ms
             {
                 last.fast_just_finished = true;
-                if self.allows_deep_session() && !(self.use_final_pmf_branch && self.all_final_exact) {
+                if self.allows_deep_session()
+                    && !(self.use_final_pmf_branch && self.all_final_exact)
+                {
                     self.promote_to_deep();
                     last.phase = SearchV3Phase::Fast;
                     last.progress = self.progress();
@@ -3940,7 +6019,7 @@ impl SearchSessionV3 {
                 break;
             }
 
-            let step = self.step_unit(registry, net);
+            let step = self.step_unit_net(registry, net);
             last.phase = step.phase;
             last.progress = step.progress;
             last.done = step.done;
@@ -4042,6 +6121,22 @@ pub fn advise_search_v3(
     let mut sess = SearchSessionV3::new(state, registry, net, *config, seed);
     while !sess.is_done() {
         sess.step_unit(registry, net);
+    }
+    sess.snapshot()
+}
+
+/// Runs `SearchSessionV3` to completion with an `FTN4` (`PolicyValueNetV4`) network
+/// using deterministic world counts (no wall-clock jitter).
+pub fn advise_search_v3_v4(
+    state: &GameState,
+    registry: &CardRegistry,
+    net: &PolicyValueNetV4,
+    config: &SearchV3Config,
+    seed: u64,
+) -> SearchAdvice {
+    let mut sess = SearchSessionV3::new_v4(state, registry, net, *config, seed);
+    while !sess.is_done() {
+        sess.step_unit_v4(registry, net);
     }
     sess.snapshot()
 }
@@ -4169,6 +6264,54 @@ impl Bot for SearchV3Bot {
             rng.next_u64() ^ ((state.round as u64) << 16) ^ (state.active_player as u64),
         );
         let advice = advise_search_v3(state, registry, &self.net, &self.config, search_seed);
+        if let Some(best) = advice.candidates.first() {
+            if let Some(&first) = best.actions.first() {
+                if state.is_action_legal(registry, first).is_ok() {
+                    return first;
+                }
+            }
+        }
+        state.legal_actions(registry, false)[0]
+    }
+}
+
+/// `Bot` trait wrapper around `SearchSessionV3` using `PolicyValueNetV4` (`FTN4`).
+#[derive(Clone, Debug)]
+pub struct SearchV3BotV4 {
+    net: Arc<PolicyValueNetV4>,
+    config: SearchV3Config,
+    label: String,
+}
+
+impl SearchV3BotV4 {
+    pub fn new(
+        net: Arc<PolicyValueNetV4>,
+        config: SearchV3Config,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            net,
+            config,
+            label: label.into(),
+        }
+    }
+}
+
+impl Bot for SearchV3BotV4 {
+    fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn choose_action(
+        &mut self,
+        state: &GameState,
+        registry: &CardRegistry,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> Action {
+        let search_seed = splitmix64(
+            rng.next_u64() ^ ((state.round as u64) << 16) ^ (state.active_player as u64),
+        );
+        let advice = advise_search_v3_v4(state, registry, &self.net, &self.config, search_seed);
         if let Some(best) = advice.candidates.first() {
             if let Some(&first) = best.actions.first() {
                 if state.is_action_legal(registry, first).is_ok() {
@@ -5277,5 +7420,210 @@ mod tests {
         assert_eq!(sess_refill.regime(), SearchRegime::Regime1Early);
         assert!(!sess_refill.is_deterministic_no_reveals());
         assert_eq!(sess_refill.effective_fast_worlds(), 16);
+    }
+
+    fn make_dummy_net_v4(seed: u64, arch_variant: u32) -> PolicyValueNetV4 {
+        PolicyValueNetV4::new_deterministic(seed, arch_variant).expect("valid v4 dummy net")
+    }
+
+    fn advance_to_market_season(
+        reg: &CardRegistry,
+        season: Season,
+        num_players: u8,
+        seed: u64,
+    ) -> GameState {
+        let mut st = GameState::new(reg, season, num_players, seed, seed ^ 0x9E37_79B9_7F4A_7C15);
+        let mut rl = RlState::new(st);
+        let _ = advance_to_decision_or_terminal_for(&mut rl, reg, true);
+        st = rl.game;
+        if st.phase != Phase::Market {
+            // Advance any AfterFlip specials greedily to reach Market.
+            for _ in 0..16 {
+                if st.phase == Phase::Market {
+                    break;
+                }
+                let legal = st.legal_actions(reg, false);
+                if legal.is_empty() {
+                    break;
+                }
+                st.apply_action(reg, legal[0]).unwrap();
+                let mut rl2 = RlState::new(st);
+                let _ = advance_to_decision_or_terminal_for(&mut rl2, reg, true);
+                st = rl2.game;
+            }
+        }
+        st
+    }
+
+    #[test]
+    fn ftn4_search_legal_and_finite_across_seasons_and_player_counts() {
+        let reg = CardRegistry::new();
+        let net_std = make_dummy_net_v4(40401, 0);
+        let net_mix = make_dummy_net_v4(40402, 1);
+
+        let cfg_fast = SearchV3Config::fast_only(4);
+
+        for (s_idx, season) in [Season::Season1, Season::Season2, Season::Combined]
+            .into_iter()
+            .enumerate()
+        {
+            for &np in &[2u8, 3u8, 4u8] {
+                let st = advance_to_market_season(&reg, season, np, 8100 + (s_idx as u64) * 10 + np as u64);
+                if season == Season::Combined {
+                    assert_eq!(st.market_slot_count(), 7);
+                } else {
+                    assert_eq!(st.market_slot_count(), 5);
+                }
+
+                // Test both Standard (arch_variant=0) and F7 K=3 Mixture (arch_variant=1).
+                let net = if (s_idx + np as usize) % 2 == 0 {
+                    &net_std
+                } else {
+                    &net_mix
+                };
+                let advice = advise_search_v3_v4(&st, &reg, net, &cfg_fast, 9001 + np as u64);
+                assert!(
+                    !advice.candidates.is_empty(),
+                    "season={season:?} np={np}: expected non-empty candidates"
+                );
+                assert!(advice.nn_evals > 0);
+                for s in 0..(np as usize) {
+                    assert!(
+                        advice.v_vec[s].is_finite(),
+                        "season={season:?} np={np}: non-finite v_vec[{s}]={}",
+                        advice.v_vec[s]
+                    );
+                }
+                for cand in &advice.candidates {
+                    assert!(
+                        cand.win_prob.is_finite() && (0.0..=1.0).contains(&cand.win_prob),
+                        "season={season:?} np={np}: invalid win_prob={}",
+                        cand.win_prob
+                    );
+                    assert!(
+                        cand.score.is_finite(),
+                        "season={season:?} np={np}: invalid score={}",
+                        cand.score
+                    );
+                    let a0 = cand.actions[0];
+                    assert!(
+                        st.is_action_legal(&reg, a0).is_ok(),
+                        "season={season:?} np={np}: illegal root action {a0:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ftn4_search_regime_split_2p_two_round_3p_puct_and_final_market() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v4(40403, 0);
+
+        // Keep world/sim counts small for fast unit test execution while exercising every branch.
+        let mut cfg = SearchV3Config::regime_split_r4_w48();
+        cfg.fast_worlds = 4;
+        cfg.regime1_worlds = 4;
+        cfg.regime2_2p_worlds = 4;
+        cfg.regime2_mp_puct_worlds = 2;
+        cfg.regime2_mp_puct_sims = 4;
+        cfg.final_opp_worlds = 4;
+
+        // 1. 2P Combined Round 4 -> Regime 2 Two-Round deep search.
+        let mut st_2p = advance_to_market_season(&reg, Season::Combined, 2, 8201);
+        st_2p.round = 4;
+        let mut sess_2p = SearchSessionV3::new_v4(&st_2p, &reg, &net, cfg, 9101);
+        assert_eq!(sess_2p.regime(), SearchRegime::Regime2MidLate);
+        assert!(!sess_2p.use_puct_deep());
+        while !sess_2p.is_done() {
+            sess_2p.step_unit_v4(&reg, &net);
+        }
+        assert!(sess_2p.deep_worlds_done() > 0);
+        let adv_2p = sess_2p.snapshot();
+        assert!(!adv_2p.candidates.is_empty());
+        assert!(adv_2p.candidates[0].win_prob.is_finite());
+        assert!(st_2p.is_action_legal(&reg, adv_2p.candidates[0].actions[0]).is_ok());
+
+        // Determinism check for V4.
+        let adv_2p_repeat = advise_search_v3_v4(&st_2p, &reg, &net, &cfg, 9101);
+        assert_eq!(adv_2p.nn_evals, adv_2p_repeat.nn_evals);
+        assert_eq!(adv_2p.candidates[0].actions, adv_2p_repeat.candidates[0].actions);
+        assert_eq!(
+            adv_2p.candidates[0].win_prob.to_bits(),
+            adv_2p_repeat.candidates[0].win_prob.to_bits()
+        );
+
+        // 2. 3P Combined Round 4 -> Regime 2 PUCT deep search (PuctEnsembleV4).
+        let mut st_3p = advance_to_market_season(&reg, Season::Combined, 3, 8202);
+        st_3p.round = 4;
+        let mut sess_3p = SearchSessionV3::new_v4(&st_3p, &reg, &net, cfg, 9102);
+        assert_eq!(sess_3p.regime(), SearchRegime::Regime2MidLate);
+        assert!(sess_3p.use_puct_deep());
+        while !sess_3p.is_done() {
+            sess_3p.step_unit_v4(&reg, &net);
+        }
+        assert!(sess_3p.puct_ensemble_v4.is_some());
+        assert!(sess_3p.puct_ensemble.is_none());
+        let adv_3p = sess_3p.snapshot();
+        assert!(!adv_3p.candidates.is_empty());
+        assert!(adv_3p.candidates[0].win_prob.is_finite());
+        assert!(st_3p.is_action_legal(&reg, adv_3p.candidates[0].actions[0]).is_ok());
+
+        // 3. 4P Combined Final Market (0 opps yet to act -> FinalMarketExactPmf).
+        let mut st_4p_final = advance_to_market_season(&reg, Season::Combined, 4, 8203);
+        st_4p_final.final_flip_triggered = true;
+        let hero = st_4p_final.active_player as usize;
+        for s in 0..4 {
+            st_4p_final.players[s].acted_this_market = s != hero;
+        }
+        let adv_final = advise_search_v3_v4(&st_4p_final, &reg, &net, &cfg, 9103);
+        assert_eq!(adv_final.mode, SearchMode::FinalMarketExactPmf);
+        assert!(!adv_final.candidates.is_empty());
+        assert!(adv_final.candidates[0].win_prob.is_finite());
+        assert!(st_4p_final.is_action_legal(&reg, adv_final.candidates[0].actions[0]).is_ok());
+
+        // 4. SearchV3BotV4 trait wrapper returns a valid legal action.
+        let mut bot = SearchV3BotV4::new(Arc::new(net), cfg, "v3-v4-test");
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(77);
+        let chosen = bot.choose_action(&st_2p, &reg, &mut rng);
+        assert!(st_2p.is_action_legal(&reg, chosen).is_ok());
+    }
+
+    #[test]
+    fn ftn4_search_combined_slot6_and_raccoon_two_step() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v4(40404, 1);
+        let cfg = SearchV3Config::fast_only(4);
+
+        // 1. Combined 7-slot market where slot 6 is populated and affordable.
+        let mut st = advance_to_market_season(&reg, Season::Combined, 2, 8301);
+        assert_eq!(st.market_slot_count(), 7);
+        let hero = st.active_player as usize;
+        st.players[hero].spendable_fame = 25;
+        assert!(st.market[6].is_some());
+        assert!(st.is_action_legal(&reg, Action::HireMarketSlot(6)).is_ok());
+        let adv_slot6 = advise_search_v3_v4(&st, &reg, &net, &cfg, 9201);
+        assert!(!adv_slot6.candidates.is_empty());
+        for cand in &adv_slot6.candidates {
+            assert!(cand.win_prob.is_finite());
+            assert!(st.is_action_legal(&reg, cand.actions[0]).is_ok());
+        }
+
+        // 2. Raccoon 2-step subphase with multiple dismissed piles.
+        let mut st_rac = advance_to_market_season(&reg, Season::Combined, 3, 8302);
+        let h = st_rac.active_player;
+        for s in 0..3 {
+            st_rac.players[s]
+                .dismissed
+                .push(crate::deck::CardInstance::new(CardId::CAT, 900 + s as u16));
+        }
+        st_rac.phase = Phase::Market;
+        st_rac.subphase = SubPhase::RaccoonHire { seat: h };
+        let adv_rac = advise_search_v3_v4(&st_rac, &reg, &net, &cfg, 9202);
+        assert!(!adv_rac.candidates.is_empty());
+        for cand in &adv_rac.candidates {
+            assert!(cand.win_prob.is_finite());
+            assert!(st_rac.is_action_legal(&reg, cand.actions[0]).is_ok());
+        }
     }
 }
