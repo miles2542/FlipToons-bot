@@ -293,6 +293,8 @@ pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Confi
         "regime-r4-2r-w64" => Ok(("regime-r4-2r-w64", SearchV3Config::regime_split_r4_2r_w64())),
         "regime-r4-2r-w96" => Ok(("regime-r4-2r-w96", SearchV3Config::regime_split_r4_2r_w96())),
         "regime-r4-puct-w64-s48" => Ok(("regime-r4-puct-w64-s48", SearchV3Config::regime_split_r4_puct_w64_s48())),
+        "regime-r4-hybrid" => Ok(("regime-r4-hybrid", SearchV3Config::regime_split_r4_hybrid())),
+        "regime-r4-hybrid-max" => Ok(("regime-r4-hybrid-max", SearchV3Config::regime_split_r4_hybrid_max())),
         "fast" => Ok((
             "fast",
             SearchV3Config {

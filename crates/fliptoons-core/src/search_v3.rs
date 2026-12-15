@@ -81,7 +81,8 @@ pub struct SearchV3Config {
     pub regime1_worlds: u32,
     pub regime1_opp_branch: usize,
     pub regime2_2p_worlds: u32,
-    pub regime2_mp_use_puct: bool,
+    pub regime2_3p_use_puct: bool,
+    pub regime2_4p_use_puct: bool,
     pub regime2_mp_puct_worlds: u32,
     pub regime2_mp_puct_sims: u32,
     pub final_opp_worlds: u32,
@@ -115,7 +116,8 @@ impl Default for SearchV3Config {
             regime1_worlds: 16,
             regime1_opp_branch: 3,
             regime2_2p_worlds: 48,
-            regime2_mp_use_puct: true,
+            regime2_3p_use_puct: true,
+            regime2_4p_use_puct: true,
             regime2_mp_puct_worlds: 32,
             regime2_mp_puct_sims: 16,
             final_opp_worlds: 0,
@@ -191,7 +193,8 @@ impl SearchV3Config {
             max_deep_worlds: 64,
             regime1_worlds: 24,
             regime2_2p_worlds: 64,
-            regime2_mp_use_puct: false,
+            regime2_3p_use_puct: false,
+            regime2_4p_use_puct: false,
             final_opp_worlds: 48,
             ..Self::regime_split_r4_w48()
         }
@@ -206,7 +209,8 @@ impl SearchV3Config {
             max_deep_worlds: 96,
             regime1_worlds: 32,
             regime2_2p_worlds: 96,
-            regime2_mp_use_puct: false,
+            regime2_3p_use_puct: false,
+            regime2_4p_use_puct: false,
             final_opp_worlds: 64,
             ..Self::regime_split_r4_w48()
         }
@@ -222,10 +226,53 @@ impl SearchV3Config {
             puct_sims: 48,
             regime1_worlds: 24,
             regime2_2p_worlds: 64,
-            regime2_mp_use_puct: true,
+            regime2_3p_use_puct: true,
+            regime2_4p_use_puct: true,
             regime2_mp_puct_worlds: 64,
             regime2_mp_puct_sims: 48,
             final_opp_worlds: 48,
+            ..Self::regime_split_r4_w48()
+        }
+    }
+
+    /// Optimal Hybrid Regime-Split preset (balanced teacher / fast-to-deep default):
+    /// R1-R3 W=24; R4+ 2P Flat TwoRound W=64, 3P Deep PUCT W=48 s=48, 4P Flat TwoRound W=64;
+    /// Final opp W=48.
+    pub fn regime_split_r4_hybrid() -> Self {
+        Self {
+            max_budget_ms: 15_000.0,
+            fast_worlds: 24,
+            max_deep_worlds: 64,
+            puct_worlds: 48,
+            puct_sims: 48,
+            regime1_worlds: 24,
+            regime2_2p_worlds: 64,
+            regime2_3p_use_puct: true,
+            regime2_4p_use_puct: false,
+            regime2_mp_puct_worlds: 48,
+            regime2_mp_puct_sims: 48,
+            final_opp_worlds: 48,
+            ..Self::regime_split_r4_w48()
+        }
+    }
+
+    /// Max-Potential Hybrid Regime-Split preset (13-15s WASM anytime target):
+    /// R1-R3 W=32; R4+ 2P Flat TwoRound W=96, 3P Deep PUCT W=64 s=48, 4P Flat TwoRound W=96;
+    /// Final opp W=64.
+    pub fn regime_split_r4_hybrid_max() -> Self {
+        Self {
+            max_budget_ms: 15_000.0,
+            fast_worlds: 32,
+            max_deep_worlds: 96,
+            puct_worlds: 64,
+            puct_sims: 48,
+            regime1_worlds: 32,
+            regime2_2p_worlds: 96,
+            regime2_3p_use_puct: true,
+            regime2_4p_use_puct: false,
+            regime2_mp_puct_worlds: 64,
+            regime2_mp_puct_sims: 48,
+            final_opp_worlds: 64,
             ..Self::regime_split_r4_w48()
         }
     }
@@ -3665,12 +3712,21 @@ impl SearchSessionV3 {
     }
 
     #[inline]
+    fn regime2_uses_puct(&self) -> bool {
+        match self.num_players {
+            3 => self.config.regime2_3p_use_puct,
+            4.. => self.config.regime2_4p_use_puct,
+            _ => false,
+        }
+    }
+
+    #[inline]
     fn allows_deep_session(&self) -> bool {
         match self.regime {
             SearchRegime::Regime1Early => false,
             SearchRegime::Regime2MidLate => {
                 self.config.max_budget_ms > self.config.fast_budget_ms
-                    && if self.num_players >= 3 && self.config.regime2_mp_use_puct {
+                    && if self.regime2_uses_puct() {
                         self.config.regime2_mp_puct_worlds > 0
                             && self.config.regime2_mp_puct_sims > 0
                     } else {
@@ -3689,7 +3745,7 @@ impl SearchSessionV3 {
     fn use_puct_deep(&self) -> bool {
         match self.regime {
             SearchRegime::Regime1Early | SearchRegime::Regime3FinalMarket => false,
-            SearchRegime::Regime2MidLate => self.num_players >= 3 && self.config.regime2_mp_use_puct,
+            SearchRegime::Regime2MidLate => self.regime2_uses_puct(),
             SearchRegime::Legacy => {
                 self.config.deep_algo == DeepAlgo::Puct
                     && !(self.is_final_market && self.opps_yet_to_act > 0)
@@ -7656,6 +7712,51 @@ mod tests {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(77);
         let chosen = bot.choose_action(&st_2p, &reg, &mut rng);
         assert!(st_2p.is_action_legal(&reg, chosen).is_ok());
+    }
+
+    #[test]
+    fn ftn4_search_hybrid_preset_routes_2p_4p_two_round_and_3p_puct() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v4(40409, 0);
+
+        for base_cfg in [
+            SearchV3Config::regime_split_r4_hybrid(),
+            SearchV3Config::regime_split_r4_hybrid_max(),
+        ] {
+            let mut cfg = base_cfg;
+            cfg.fast_worlds = 2;
+            cfg.regime1_worlds = 2;
+            cfg.regime2_2p_worlds = 4;
+            cfg.max_deep_worlds = 4;
+            cfg.regime2_mp_puct_worlds = 2;
+            cfg.regime2_mp_puct_sims = 4;
+            cfg.final_opp_worlds = 4;
+
+            let mut st_2p = advance_to_market_season(&reg, Season::Combined, 2, 8301);
+            st_2p.round = 4;
+            let s2 = SearchSessionV3::new_v4(&st_2p, &reg, &net, cfg, 9201);
+            assert_eq!(s2.regime(), SearchRegime::Regime2MidLate);
+            assert!(!s2.use_puct_deep());
+
+            let mut st_3p = advance_to_market_season(&reg, Season::Combined, 3, 8302);
+            st_3p.round = 4;
+            let s3 = SearchSessionV3::new_v4(&st_3p, &reg, &net, cfg, 9202);
+            assert_eq!(s3.regime(), SearchRegime::Regime2MidLate);
+            assert!(s3.use_puct_deep());
+
+            let mut st_4p = advance_to_market_season(&reg, Season::Combined, 4, 8303);
+            st_4p.round = 4;
+            let mut s4 = SearchSessionV3::new_v4(&st_4p, &reg, &net, cfg, 9203);
+            assert_eq!(s4.regime(), SearchRegime::Regime2MidLate);
+            assert!(!s4.use_puct_deep());
+            while !s4.is_done() {
+                s4.step_unit_v4(&reg, &net);
+            }
+            assert!(s4.puct_ensemble_v4.is_none());
+            assert!(s4.deep_worlds_done() > 0);
+            let adv_4p = s4.snapshot();
+            assert!(st_4p.is_action_legal(&reg, adv_4p.candidates[0].actions[0]).is_ok());
+        }
     }
 
     #[test]

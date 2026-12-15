@@ -11,7 +11,18 @@ import numpy as np
 import fliptoons_py
 
 
-VALID_PRESETS = ("regime-r4-w48", "regime-r4-w64", "regime-r3-w48", "mid", "fast")
+VALID_PRESETS = (
+    "regime-r4-hybrid",
+    "regime-r4-hybrid-max",
+    "regime-r4-2r-w64",
+    "regime-r4-2r-w96",
+    "regime-r4-puct-w64-s48",
+    "regime-r4-w48",
+    "regime-r4-w64",
+    "regime-r3-w48",
+    "mid",
+    "fast",
+)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -26,7 +37,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--preset",
         type=str,
-        default="regime-r4-w48",
+        default="regime-r4-hybrid",
         choices=VALID_PRESETS,
         help="SearchV3 preset",
     )

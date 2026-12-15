@@ -1987,6 +1987,11 @@ fn parse_reanalyze_v4_preset(preset: &str) -> Result<SearchV3Config, String> {
         "regime-r4-w48" => Ok(SearchV3Config::regime_split_r4_w48()),
         "regime-r4-w64" => Ok(SearchV3Config::regime_split_r4_w64()),
         "regime-r3-w48" => Ok(SearchV3Config::regime_split_r3_w48()),
+        "regime-r4-2r-w64" => Ok(SearchV3Config::regime_split_r4_2r_w64()),
+        "regime-r4-2r-w96" => Ok(SearchV3Config::regime_split_r4_2r_w96()),
+        "regime-r4-puct-w64-s48" => Ok(SearchV3Config::regime_split_r4_puct_w64_s48()),
+        "regime-r4-hybrid" => Ok(SearchV3Config::regime_split_r4_hybrid()),
+        "regime-r4-hybrid-max" => Ok(SearchV3Config::regime_split_r4_hybrid_max()),
         "mid" => Ok(SearchV3Config {
             fast_budget_ms: 400.0,
             max_budget_ms: 2_500.0,
@@ -2006,7 +2011,7 @@ fn parse_reanalyze_v4_preset(preset: &str) -> Result<SearchV3Config, String> {
             ..SearchV3Config::default()
         }),
         other => Err(format!(
-            "unknown preset '{other}' (expected regime-r4-w48, regime-r4-w64, regime-r3-w48, mid, or fast)"
+            "unknown preset '{other}' (expected regime-r4-hybrid, regime-r4-hybrid-max, regime-r4-2r-w64, regime-r4-2r-w96, regime-r4-puct-w64-s48, regime-r4-w48, regime-r4-w64, regime-r3-w48, mid, or fast)"
         )),
     }
 }

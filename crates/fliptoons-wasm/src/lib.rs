@@ -937,7 +937,7 @@ fn advise_search_inner(state_json: &str, budget_ms: f64) -> Result<String, Strin
                     SearchV3Config {
                         fast_budget_ms: 400.0,
                         max_budget_ms: budget,
-                        ..SearchV3Config::regime_split_r4_w48()
+                        ..SearchV3Config::regime_split_r4_hybrid_max()
                     }
                 };
                 #[cfg(target_arch = "wasm32")]
@@ -1070,6 +1070,11 @@ fn build_search_response(
 
 fn preset_v3_config(name: &str) -> Option<SearchV3Config> {
     match name.to_ascii_lowercase().as_str() {
+        "regime-r4-hybrid" => Some(SearchV3Config::regime_split_r4_hybrid()),
+        "regime-r4-hybrid-max" => Some(SearchV3Config::regime_split_r4_hybrid_max()),
+        "regime-r4-2r-w64" => Some(SearchV3Config::regime_split_r4_2r_w64()),
+        "regime-r4-2r-w96" => Some(SearchV3Config::regime_split_r4_2r_w96()),
+        "regime-r4-puct-w64-s48" => Some(SearchV3Config::regime_split_r4_puct_w64_s48()),
         "regime-r4-w48" => Some(SearchV3Config::regime_split_r4_w48()),
         "regime-r4-w64" => Some(SearchV3Config::regime_split_r4_w64()),
         "regime-r3-w48" => Some(SearchV3Config::regime_split_r3_w48()),
@@ -1104,7 +1109,7 @@ fn preset_v3_config(name: &str) -> Option<SearchV3Config> {
     }
 }
 
-fn parse_v3_config(config_json: &str) -> Result<SearchV3Config, String> {
+fn parse_v3_config(config_json: &str, is_v4: bool) -> Result<SearchV3Config, String> {
     let trimmed = config_json.trim();
     let inp: SearchStartConfigInput = if trimmed.is_empty() {
         SearchStartConfigInput::default()
@@ -1112,12 +1117,16 @@ fn parse_v3_config(config_json: &str) -> Result<SearchV3Config, String> {
         serde_json::from_str(trimmed).map_err(|e| format!("invalid config JSON: {e}"))?
     };
 
-    let mut cfg = inp
-        .preset
-        .as_deref()
-        .or(inp.mode.as_deref())
-        .and_then(preset_v3_config)
-        .unwrap_or_default();
+    let mut cfg = if let Some(preset_name) = inp.preset.as_deref() {
+        preset_v3_config(preset_name).unwrap_or_default()
+    } else if is_v4 && inp.mode.as_deref().map_or(true, |m| m.eq_ignore_ascii_case("deep")) {
+        SearchV3Config::regime_split_r4_hybrid_max()
+    } else {
+        inp.mode
+            .as_deref()
+            .and_then(preset_v3_config)
+            .unwrap_or_default()
+    };
 
     if let Some(fb) = inp.fast_budget_ms {
         if fb.is_finite() && fb > 0.0 {
@@ -1184,9 +1193,9 @@ fn parse_v3_config(config_json: &str) -> Result<SearchV3Config, String> {
 fn search_start_inner(state_json: &str, config_json: &str) -> Result<u32, String> {
     let input: AdvisorStateInput =
         serde_json::from_str(state_json).map_err(|e| format!("invalid state JSON: {e}"))?;
-    let cfg = parse_v3_config(config_json)?;
-
     let (state, session) = with_runtime(|rt| {
+        let is_v4 = matches!(&rt.net, WasmNet::V4 { .. });
+        let cfg = parse_v3_config(config_json, is_v4)?;
         let state = build_game_state(&input, &rt.registry)?;
         let session = match &rt.net {
             WasmNet::V23(net) => SearchSessionV3::new(&state, &rt.registry, net, cfg, input.seed),
@@ -1910,23 +1919,52 @@ mod tests {
 
         let _guard = ResetRuntimeGuard;
 
-        // Verify all 6 required presets parse with expected semantics.
-        let r4_48 = parse_v3_config(r#"{"preset":"regime-r4-w48"}"#).unwrap();
+        // Verify all required presets parse with expected semantics.
+        let r4_48 = parse_v3_config(r#"{"preset":"regime-r4-w48"}"#, true).unwrap();
         assert!(r4_48.regime_split && r4_48.deep_min_round == 4 && r4_48.regime2_2p_worlds == 48);
 
-        let r4_64 = parse_v3_config(r#"{"preset":"regime-r4-w64"}"#).unwrap();
+        let r4_64 = parse_v3_config(r#"{"preset":"regime-r4-w64"}"#, true).unwrap();
         assert!(r4_64.regime_split && r4_64.deep_min_round == 4 && r4_64.regime2_2p_worlds == 64);
 
-        let r3_48 = parse_v3_config(r#"{"preset":"regime-r3-w48"}"#).unwrap();
+        let r3_48 = parse_v3_config(r#"{"preset":"regime-r3-w48"}"#, true).unwrap();
         assert!(r3_48.regime_split && r3_48.deep_min_round == 3 && r3_48.regime2_2p_worlds == 48);
 
-        let mid = parse_v3_config(r#"{"mode":"mid"}"#).unwrap();
+        let hybrid = parse_v3_config(r#"{"preset":"regime-r4-hybrid"}"#, true).unwrap();
+        assert!(
+            hybrid.regime_split
+                && hybrid.regime2_2p_worlds == 64
+                && hybrid.regime2_3p_use_puct
+                && !hybrid.regime2_4p_use_puct
+                && hybrid.regime2_mp_puct_worlds == 48
+                && hybrid.regime2_mp_puct_sims == 48
+        );
+
+        let hybrid_max = parse_v3_config(r#"{"preset":"regime-r4-hybrid-max"}"#, true).unwrap();
+        assert!(
+            hybrid_max.regime_split
+                && hybrid_max.regime2_2p_worlds == 96
+                && hybrid_max.regime2_3p_use_puct
+                && !hybrid_max.regime2_4p_use_puct
+                && hybrid_max.regime2_mp_puct_worlds == 64
+                && hybrid_max.regime2_mp_puct_sims == 48
+        );
+
+        let mid = parse_v3_config(r#"{"mode":"mid"}"#, false).unwrap();
         assert!(!mid.regime_split && mid.max_deep_worlds == 64 && mid.max_budget_ms == 2_500.0);
 
-        let deep = parse_v3_config(r#"{"mode":"deep"}"#).unwrap();
-        assert!(!deep.regime_split && deep.max_deep_worlds == 256 && deep.max_budget_ms == 15_000.0);
+        let deep_v23 = parse_v3_config(r#"{"mode":"deep"}"#, false).unwrap();
+        assert!(!deep_v23.regime_split && deep_v23.max_deep_worlds == 256 && deep_v23.max_budget_ms == 15_000.0);
 
-        let fast = parse_v3_config(r#"{"mode":"fast"}"#).unwrap();
+        let deep_v4 = parse_v3_config(r#"{"mode":"deep","fast_budget_ms":350,"max_budget_ms":14000}"#, true).unwrap();
+        assert!(
+            deep_v4.regime_split
+                && deep_v4.regime2_3p_use_puct
+                && !deep_v4.regime2_4p_use_puct
+                && deep_v4.fast_budget_ms == 350.0
+                && deep_v4.max_budget_ms == 14_000.0
+        );
+
+        let fast = parse_v3_config(r#"{"mode":"fast"}"#, true).unwrap();
         assert!(!fast.regime_split && fast.max_deep_worlds == 0 && fast.max_budget_ms == fast.fast_budget_ms);
 
         // Verify FTN4 large model runs advise_instant and advise_search on Combined 7-slot market.
