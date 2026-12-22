@@ -1,9 +1,14 @@
 (function () {
   "use strict";
 
+  if (window.__ftAdvisorPageHookLoaded) return;
+  window.__ftAdvisorPageHookLoaded = true;
+
   // Read-only BGA page-world observer. Never calls BGA action endpoints or synthetic clicks.
   const MSG_SOURCE = "fliptoons-advisor-page";
+  const BRIDGE_SOURCE = "fliptoons-advisor-bridge";
   let tracker = null;
+  let attachedGame = null;
   let finalFlipActive = false;
   let pendingEmit = null;
   let emitScheduled = false;
@@ -210,6 +215,15 @@
   function attach(g) {
     if (g.__ftAdvisorAttached || !window.FlipToonsStateTracker) return;
     g.__ftAdvisorAttached = true;
+    attachedGame = g;
+    try {
+      console.info("[FlipToons Advisor] page_hook attached", {
+        game_name: g.game_name,
+        hasMarket: Boolean(g.market),
+        hasPlayerArea: Boolean(g.playerArea),
+        url: window.location.href,
+      });
+    } catch (_) {}
 
     tracker = new window.FlipToonsStateTracker();
     finalFlipActive = Boolean(
@@ -277,19 +291,50 @@
     }
   }
 
+  function emitCurrentSnapshot(g) {
+    if (!g || !tracker) return;
+    emitReady(g);
+    const curState = g.gamedatas?.gamestate?.name;
+    if (curState) {
+      if (tracker.isDecisionState(curState, g.gamedatas.gamestate)) {
+        emitDecisionState(g, curState);
+      } else {
+        emitNonDecisionState(g, curState);
+      }
+    }
+  }
+
+  window.addEventListener("message", (ev) => {
+    if (ev.origin !== window.location.origin) return;
+    const msg = ev.data;
+    if (!msg || msg.source !== BRIDGE_SOURCE || msg.type !== "fliptoons_ping") return;
+    if (attachedGame && tracker) {
+      emitCurrentSnapshot(attachedGame);
+    }
+  });
+
   function boot() {
     const start = Date.now();
-    const timer = setInterval(() => {
+    let timer = null;
+    function poll() {
       const g = window.gameui;
-      if (g && g.game_name === "fliptoons" && g.gamedatas && g.market && g.playerArea) {
-        clearInterval(timer);
+      const gname = g && typeof g.game_name === "string" ? g.game_name.toLowerCase() : "";
+      if (g && gname && !gname.startsWith("fliptoons")) {
+        // Different BGA game on /table — stop immediately with zero overhead.
+        return;
+      }
+      if (g && gname.startsWith("fliptoons") && g.gamedatas) {
         attach(g);
         return;
       }
-      if (Date.now() - start > 30000) {
-        clearInterval(timer);
-      }
-    }, 300);
+      const elapsed = Date.now() - start;
+      const nextDelay = elapsed < 30000 ? 300 : 1500;
+      timer = setTimeout(poll, nextDelay);
+    }
+    poll();
+    window.addEventListener("pagehide", () => {
+      if (timer !== null) clearTimeout(timer);
+    });
   }
 
   boot();

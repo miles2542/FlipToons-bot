@@ -193,9 +193,26 @@
     }
 
     .ft-settled-check {
-      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      font-size: 9px;
       font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 1px 5px;
+      border-radius: 3px;
+      line-height: 1.3;
       color: var(--ft-teal);
+      background: rgba(30, 140, 147, 0.12);
+    }
+
+    .ft-settled-check.ft-searching {
+      color: #9A6400;
+      background: rgba(217, 155, 38, 0.22);
+    }
+
+    .ft-opp-line-hdr {
+      margin-bottom: 4px;
     }
 
     .ft-ev-row {
@@ -515,15 +532,19 @@
       100% { transform: translateX(260%); }
     }
 
-    /* 2px bottom progress hairline */
+    /* 3px bottom progress bar */
     .ft-progress-hairline {
       position: absolute;
       left: 0;
       right: 0;
       bottom: 0;
-      height: 2px;
+      height: 3px;
       background: transparent;
       overflow: hidden;
+    }
+
+    .ft-progress-hairline.ft-active {
+      background: rgba(30, 140, 147, 0.16);
     }
 
     .ft-progress-fill {
@@ -840,6 +861,76 @@
       font-size: 11px;
       font-weight: 600;
     }
+
+    .ft-diag-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .ft-diag-btn,
+    .ft-diag-link {
+      flex: 1 1 0;
+      padding: 4px 6px;
+      border: 1px solid rgba(31, 36, 43, 0.28);
+      border-radius: 4px;
+      background: var(--ft-tint);
+      color: var(--ft-ink);
+      font-size: 10.5px;
+      font-weight: 600;
+      text-align: center;
+      text-decoration: none;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .ft-diag-btn:hover,
+    .ft-diag-link:hover {
+      background: rgba(31, 36, 43, 0.08);
+    }
+
+    .ft-ev-delta {
+      font-size: 11px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      margin-left: 2px;
+    }
+
+    .ft-ev-delta-pos {
+      color: var(--ft-teal);
+    }
+
+    .ft-ev-delta-neg {
+      color: var(--ft-terracotta);
+    }
+
+    .ft-alt-ev {
+      flex-shrink: 0;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--ft-muted);
+      font-variant-numeric: tabular-nums;
+      margin-right: 4px;
+    }
+
+    .ft-telemetry {
+      padding: 3px 10px 4px;
+      border-top: 1px solid var(--ft-line);
+      background: var(--ft-tint);
+      border-radius: 0 0 4.5px 4.5px;
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: var(--ft-muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ft-telemetry[hidden] {
+      display: none;
+    }
   `;
 
   function loadPositionState() {
@@ -887,7 +978,7 @@
   }
 
   function isDismissKind(kind) {
-    return kind === "dismiss" || kind === "target_dismiss";
+    return kind === "dismiss" || kind === "target_dismiss" || kind === "horse_discard";
   }
 
   function isActionBarKind(kind) {
@@ -955,7 +1046,9 @@
     let band4El = null;
     let previewStripEl = null;
     let altDrawerEl = null;
+    let telemetryEl = null;
     let settingsPopoverEl = null;
+    let lastSettingsKey = null;
 
     let posState = loadPositionState();
     let fallbackFoldedStrip = false;
@@ -1084,6 +1177,10 @@
       }
       if (gearBtn) {
         gearBtn.setAttribute("aria-expanded", String(settingsOpen));
+      }
+      if (settingsOpen && lastViewModel) {
+        lastSettingsKey = null;
+        renderSettingsPopover(lastViewModel);
       }
     }
 
@@ -1326,6 +1423,12 @@
       altDrawerEl.hidden = true;
       cardEl.appendChild(altDrawerEl);
 
+      // Compact live state + solver telemetry strip
+      telemetryEl = document.createElement("div");
+      telemetryEl.className = "ft-telemetry";
+      telemetryEl.hidden = true;
+      cardEl.appendChild(telemetryEl);
+
       // Settings popover (overlaid anchored to Gear)
       settingsPopoverEl = document.createElement("div");
       settingsPopoverEl.className = "ft-settings-popover";
@@ -1351,7 +1454,18 @@
       const settings = vm.settings || {};
       const oppMode = settings.opponentTurns || "outlook";
       const boardOn = settings.boardHighlights !== false;
-      const deepMs = typeof settings.deepSearchMs === "number" ? settings.deepSearchMs : 2500;
+      const deepOn =
+        typeof settings.deepSearch === "boolean"
+          ? settings.deepSearch
+          : typeof settings.deepSearchMs === "number"
+          ? settings.deepSearchMs > 0
+          : true;
+      const seatsKey = Array.isArray(vm.seats) ? vm.seats.map((s) => s.seatIndex).join(",") : "";
+      const nextKey = `${oppMode}|${boardOn}|${deepOn}|${Boolean(vm.isSpectating)}|${vm.followedSeat}|${seatsKey}`;
+      if (settingsOpen && lastSettingsKey === nextKey && settingsPopoverEl.childElementCount > 0) {
+        return;
+      }
+      lastSettingsKey = nextKey;
 
       settingsPopoverEl.innerHTML = "";
 
@@ -1416,15 +1530,13 @@
         makeSegGroup(
           "Deep search",
           [
-            { label: "Off", value: 0 },
-            { label: "2.5s", value: 2500 },
-            { label: "4s", value: 4000 },
-            { label: "6s", value: 6000 },
+            { label: "On", value: true },
+            { label: "Off", value: false },
           ],
-          deepMs,
+          deepOn,
           (val) => {
             if (typeof cbs.onSettingChange === "function") {
-              cbs.onSettingChange("deepSearchMs", val);
+              cbs.onSettingChange("deepSearch", val);
             }
           }
         )
@@ -1457,6 +1569,98 @@
         grp.appendChild(lbl);
         grp.appendChild(sel);
         settingsPopoverEl.appendChild(grp);
+      }
+
+      // Diagnostics: manual zero-overhead Copy / Save Debug JSON (no auto-logging, no synthetic click)
+      if (typeof cbs.getDebugJson === "function") {
+        const diagGrp = document.createElement("div");
+        diagGrp.className = "ft-setting-group";
+        const diagLbl = document.createElement("div");
+        diagLbl.className = "ft-setting-label";
+        diagLbl.textContent = "Diagnostics";
+        const diagRow = document.createElement("div");
+        diagRow.className = "ft-diag-row";
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "ft-diag-btn";
+        copyBtn.textContent = "Copy Debug JSON";
+        copyBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const payload = cbs.getDebugJson();
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            navigator.clipboard
+              .writeText(payload)
+              .then(() => {
+                copyBtn.textContent = "Copied ✓";
+                setTimeout(() => {
+                  copyBtn.textContent = "Copy Debug JSON";
+                }, 1400);
+              })
+              .catch(() => {
+                copyBtn.textContent = "Copy failed";
+                setTimeout(() => {
+                  copyBtn.textContent = "Copy Debug JSON";
+                }, 1400);
+              });
+          }
+        });
+
+        if (typeof cbs.onSaveDebugJson === "function") {
+          const saveBtn = document.createElement("button");
+          saveBtn.type = "button";
+          saveBtn.className = "ft-diag-btn";
+          saveBtn.textContent = "Save .json";
+          saveBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            saveBtn.textContent = "Saving…";
+            Promise.resolve(cbs.onSaveDebugJson())
+              .then((res) => {
+                saveBtn.textContent = res && res.ok ? "Saved ✓" : "Save failed";
+                setTimeout(() => {
+                  saveBtn.textContent = "Save .json";
+                }, 1500);
+              })
+              .catch(() => {
+                saveBtn.textContent = "Save failed";
+                setTimeout(() => {
+                  saveBtn.textContent = "Save .json";
+                }, 1500);
+              });
+          });
+          diagRow.appendChild(copyBtn);
+          diagRow.appendChild(saveBtn);
+        } else {
+          const saveLink = document.createElement("a");
+          saveLink.className = "ft-diag-link";
+          saveLink.textContent = "Save .json";
+          saveLink.download = "fliptoons-debug.json";
+          saveLink.href = "#";
+          const refreshDownloadHref = () => {
+            try {
+              const payload = cbs.getDebugJson();
+              saveLink.href =
+                "data:application/json;charset=utf-8," + encodeURIComponent(payload);
+              const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+              saveLink.download = `fliptoons-debug-${stamp}.json`;
+            } catch (_) {}
+          };
+          refreshDownloadHref();
+          saveLink.addEventListener("pointerdown", (ev) => {
+            ev.stopPropagation();
+            refreshDownloadHref();
+          });
+          saveLink.addEventListener("focus", refreshDownloadHref);
+          saveLink.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            refreshDownloadHref();
+          });
+          diagRow.appendChild(copyBtn);
+          diagRow.appendChild(saveLink);
+        }
+        diagGrp.appendChild(diagLbl);
+        diagGrp.appendChild(diagRow);
+        settingsPopoverEl.appendChild(diagGrp);
       }
     }
 
@@ -1519,7 +1723,7 @@
         badge.textContent = String(num);
       } else if (isDismissKind(kind)) {
         badge.className += isPrimary ? "ft-sb-dismiss-1" : "ft-sb-dismiss-n";
-        badge.textContent = `${num}×`;
+        badge.textContent = String(num);
       } else {
         badge.className += isPrimary ? "ft-sb-hire-1" : "ft-sb-hire-n";
         badge.textContent = String(num);
@@ -1568,7 +1772,7 @@
         const body = document.createElement("div");
         body.textContent =
           vm.unsupportedReason ||
-          "Season 2 multiplayer (2P–4P+) only. Season 1, Combined, and Solo are not supported yet.";
+          "Multiplayer (2P–4P+) only — Solo mode is not supported.";
         box.appendChild(title);
         box.appendChild(body);
         band3ContentEl.appendChild(box);
@@ -1604,6 +1808,12 @@
         empty.textContent = vm.emptyMessage || "Waiting for market turn…";
         band3ContentEl.appendChild(empty);
       } else {
+        if (vm.isOpponentTurn) {
+          const oppHdr = document.createElement("div");
+          oppHdr.className = "ft-micro-label ft-opp-line-hdr";
+          oppHdr.textContent = "LIKELY OPPONENT LINE";
+          band3ContentEl.appendChild(oppHdr);
+        }
         const list = document.createElement("div");
         list.className = "ft-step-list";
 
@@ -1690,8 +1900,13 @@
       const progress =
         typeof vm.searchProgress === "number" && vm.searchProgress > 0 && vm.searchProgress < 1
           ? Math.round(vm.searchProgress * 100)
+          : vm.deepState === "searching"
+          ? 12
           : 0;
       progressFillEl.style.width = `${progress}%`;
+      if (progressFillEl.parentElement) {
+        progressFillEl.parentElement.classList.toggle("ft-active", progress > 0);
+      }
     }
 
     function renderAltDrawer(alts, pinnedAltIndex) {
@@ -1724,6 +1939,12 @@
           alt.deltaText != null ? alt.deltaText : formatDelta(alt.delta);
 
         btn.appendChild(sum);
+        if (typeof alt.flipEv === "number" && Number.isFinite(alt.flipEv)) {
+          const evSpan = document.createElement("span");
+          evSpan.className = "ft-alt-ev";
+          evSpan.textContent = `~${alt.flipEv.toFixed(1)}`;
+          btn.appendChild(evSpan);
+        }
         btn.appendChild(delta);
 
         btn.addEventListener("mouseenter", () => {
@@ -1818,7 +2039,7 @@
           (typeof vm.planB.delta === "number" ? formatDelta(vm.planB.delta) : "");
         stamp.textContent =
           vm.planB.badgeText ||
-          `${isDismiss ? "OR 1×" : "OR 1"}${deltaStr ? " (" + deltaStr + ")" : ""}`;
+          `OR 1${deltaStr ? " (" + deltaStr + ")" : ""}`;
 
         const controls = document.createElement("div");
         controls.className = "ft-planb-controls";
@@ -1969,14 +2190,58 @@
       band2aEl.hidden = !showScoreboard;
       if (showScoreboard) {
         winValEl.textContent = winStr;
-        settledEl.hidden = !vm.settled;
+        if (vm.deepState === "searching" && lifecycle !== "waiting" && lifecycle !== "game_end") {
+          settledEl.hidden = false;
+          settledEl.className = "ft-settled-check ft-searching";
+          const sec =
+            typeof vm.searchElapsedMs === "number" && vm.searchElapsedMs >= 1000
+              ? ` ${Math.floor(vm.searchElapsedMs / 1000)}s`
+              : "";
+          settledEl.textContent = `DEEPENING${sec}…`;
+        } else if (vm.settled) {
+          settledEl.hidden = false;
+          settledEl.className = "ft-settled-check";
+          const deepOnSetting =
+            vm.settings && typeof vm.settings.deepSearch === "boolean"
+              ? vm.settings.deepSearch
+              : true;
+          settledEl.textContent =
+            vm.searchMode === "final_market_exact_pmf"
+              ? "✓ EXACT"
+              : vm.clockGuardActive
+              ? "CLOCK <10s"
+              : !deepOnSetting
+              ? "NN"
+              : "✓ DONE";
+        } else {
+          settledEl.hidden = true;
+        }
 
         const isEndgame = Boolean(vm.isEndgame || vm.isFinalFlip);
-        flipLabelEl.textContent = isEndgame ? "FINAL FLIP" : "NEXT FLIP";
-        evValEl.textContent =
-          typeof vm.flipEv === "number" && Number.isFinite(vm.flipEv)
-            ? `~${vm.flipEv.toFixed(1)}`
-            : "--";
+        flipLabelEl.textContent = vm.isOpponentTurn
+          ? isEndgame
+            ? "OPP FINAL FLIP"
+            : "OPP NEXT FLIP"
+          : isEndgame
+          ? "FINAL FLIP"
+          : "NEXT FLIP";
+        evValEl.textContent = "";
+        if (typeof vm.flipEv === "number" && Number.isFinite(vm.flipEv)) {
+          evValEl.appendChild(document.createTextNode(`~${vm.flipEv.toFixed(1)}`));
+          if (
+            typeof vm.flipEvDelta === "number" &&
+            Number.isFinite(vm.flipEvDelta) &&
+            Math.abs(vm.flipEvDelta) >= 0.2
+          ) {
+            const dSpan = document.createElement("span");
+            dSpan.className =
+              "ft-ev-delta " + (vm.flipEvDelta > 0 ? "ft-ev-delta-pos" : "ft-ev-delta-neg");
+            dSpan.textContent = ` (${vm.flipEvDelta > 0 ? "+" : ""}${vm.flipEvDelta.toFixed(1)})`;
+            evValEl.appendChild(dSpan);
+          }
+        } else {
+          evValEl.textContent = "--";
+        }
 
         evSubEl.classList.remove("ft-bold");
         if (isEndgame && vm.heroHasCriticsChoice) {
@@ -2009,6 +2274,16 @@
       // Band 4 Alternatives Footer / Plan B Swap
       renderBand4(vm);
 
+      // Compact live state + solver telemetry strip
+      if (telemetryEl) {
+        const showTelemetry = showScoreboard && Boolean(vm.telemetryText);
+        telemetryEl.hidden = !showTelemetry;
+        if (showTelemetry) {
+          telemetryEl.textContent = vm.telemetryText;
+          telemetryEl.title = vm.telemetryText;
+        }
+      }
+
       // Settings Popover
       renderSettingsPopover(vm);
     }
@@ -2033,7 +2308,9 @@
     };
   }
 
-  window.FlipToonsAdvisorPanel = {
+  const panelApi = {
     createAdvisorPanel,
   };
+  if (typeof globalThis !== "undefined") globalThis.FlipToonsAdvisorPanel = panelApi;
+  if (typeof window !== "undefined") window.FlipToonsAdvisorPanel = panelApi;
 })();

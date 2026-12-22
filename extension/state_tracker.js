@@ -55,6 +55,16 @@
     return Number.isFinite(n) ? n : null;
   }
 
+  function starterSeasonOfTypeArg(ta) {
+    if (ta >= 1 && ta <= 5) return "s1";
+    if (ta >= 101 && ta <= 105) return "s2";
+    return null;
+  }
+
+  function starterListForSeason(season) {
+    return season === "s1" ? S1_STARTERS : S2_STARTERS;
+  }
+
   // Parses "display-<playerId>-<slot>" where negative extra rows produce "--<abs>".
   function parseDisplaySlot(location) {
     if (typeof location !== "string" || !location.startsWith("display-")) return null;
@@ -131,6 +141,14 @@
       this.reset();
     }
 
+    marketSlotCount() {
+      return this.season === "combined" ? 7 : 5;
+    }
+
+    emptyMarket() {
+      return new Array(this.marketSlotCount()).fill(null);
+    }
+
     reset() {
       this.season = "s2";
       this.round = 1;
@@ -143,7 +161,7 @@
       this.finalFlipTriggered = false;
       this.phase = "market";
       this.subphase = "market_action";
-      this.market = [null, null, null, null, null];
+      this.market = this.emptyMarket();
       this.marketDiscard = [];
       this.players = [];
       // BGA cardStacked / cardReturned compress card payloads; cache full metadata by card instance id.
@@ -196,6 +214,7 @@
       } else {
         this.season = "s1";
       }
+      this.market = this.emptyMarket();
 
       const gdPlayers = gd.players && typeof gd.players === "object" ? gd.players : {};
       const playerEntries = Object.entries(gdPlayers);
@@ -215,7 +234,7 @@
       this.playerNames = [];
       this.players = [];
 
-      const starters = this.season === "s1" ? S1_STARTERS : S2_STARTERS;
+      const defaultCombinedStarter = gd.baseGame === "fliptoons" ? "s1" : "s2";
       for (let seat = 0; seat < order.length; seat++) {
         const pid = order[seat];
         this.pidToSeat.set(pid, seat);
@@ -224,6 +243,24 @@
         if (parseBool(pdata.firstPlayer)) this.firstPlayer = seat;
         if (parseBool(pdata.criticsChoice)) this.criticsChoice = seat;
 
+        // In Combined mode on BGA, each player independently receives either S1 or S2 starters.
+        let starterSeason = this.season === "s1" ? "s1" : this.season === "s2" ? "s2" : defaultCombinedStarter;
+        let starterConfirmed = this.season !== "combined";
+        if (this.season === "combined") {
+          const seenCards = []
+            .concat(Array.isArray(pdata.display) ? pdata.display : [])
+            .concat(Array.isArray(pdata.dismiss) ? pdata.dismiss : []);
+          for (const c of seenCards) {
+            const ref = this.rememberCard(c);
+            const det = ref ? starterSeasonOfTypeArg(ref.type_arg) : null;
+            if (det) {
+              starterSeason = det;
+              starterConfirmed = true;
+              break;
+            }
+          }
+        }
+        const starters = starterListForSeason(starterSeason);
         const ownedCounts = new Map();
         for (const ta of starters) {
           ownedCounts.set(ta, (ownedCounts.get(ta) || 0) + 1);
@@ -231,6 +268,8 @@
 
         const pObj = {
           pid,
+          starterSeason,
+          starterConfirmed,
           fame: numOrNull(pdata.scoreAux) || 0,
           spendable_fame: numOrNull(pdata.scoreAux) || 0,
           actions_remaining: 2,
@@ -276,11 +315,12 @@
         this.players.push(pObj);
       }
 
+      const mSlots = this.marketSlotCount();
       if (Array.isArray(gd.display)) {
         for (const c of gd.display) {
           const ref = this.rememberCard(c);
           const slot = numOrNull(c.locationArg);
-          if (ref && slot !== null && slot >= 0 && slot < 5) {
+          if (ref && slot !== null && slot >= 0 && slot < mSlots) {
             this.market[slot] = { type_arg: ref.type_arg, id: ref.id };
           }
         }
@@ -293,6 +333,27 @@
       }
       if (parseBool(gd.finalFlip)) {
         this.finalFlipTriggered = true;
+      }
+
+      const gdRound = numOrNull(gd.round) ?? numOrNull(gd.roundNumber);
+      if (gdRound !== null && gdRound >= 1) {
+        this.round = gdRound;
+      } else if (this.players.length > 0) {
+        // Estimate round on mid-game page refresh from minimum completed player activity
+        // (stays 1 on Round 1 even if an earlier seat already acted).
+        let minActivity = Infinity;
+        for (const p of this.players) {
+          const starterSet = new Set(starterListForSeason(p.starterSeason));
+          let nonStarterOwned = 0;
+          for (const [ta, cnt] of p.ownedCounts.entries()) {
+            if (!starterSet.has(ta)) nonStarterOwned += cnt;
+          }
+          const activity = nonStarterOwned + (p.dismissed ? p.dismissed.length : 0);
+          if (activity < minActivity) minActivity = activity;
+        }
+        if (Number.isFinite(minActivity) && minActivity > 0) {
+          this.round = Math.min(10, 1 + Math.ceil(minActivity / 2));
+        }
       }
 
       if (gd.gamestate) {
@@ -309,10 +370,29 @@
       }
     }
 
+    maybeConfirmStarterSeason(p, typeArg) {
+      if (!p || this.season !== "combined" || p.starterConfirmed) return;
+      const detected = starterSeasonOfTypeArg(typeArg);
+      if (!detected) return;
+      if (detected !== p.starterSeason) {
+        for (const ta of starterListForSeason(p.starterSeason)) {
+          const cur = p.ownedCounts.get(ta) || 0;
+          if (cur > 1) p.ownedCounts.set(ta, cur - 1);
+          else p.ownedCounts.delete(ta);
+        }
+        for (const ta of starterListForSeason(detected)) {
+          p.ownedCounts.set(ta, (p.ownedCounts.get(ta) || 0) + 1);
+        }
+        p.starterSeason = detected;
+      }
+      p.starterConfirmed = true;
+    }
+
     reconcileOwnedWithVisible(p) {
       // Ensure ownedCounts >= visible grid counts (e.g. mid-game join).
       const vis = new Map();
       for (const gc of p.grid) {
+        this.maybeConfirmStarterSeason(p, gc.type_arg);
         vis.set(gc.type_arg, (vis.get(gc.type_arg) || 0) + 1);
       }
       for (const [ta, cnt] of vis.entries()) {
@@ -472,12 +552,12 @@
               if (isUndo) {
                 this.incOwned(seat, ref.type_arg, -1);
                 const slot = numOrNull(card.locationArg);
-                if (card.location === "display" && slot !== null && slot >= 0 && slot < 5) {
+                if (card.location === "display" && slot !== null && slot >= 0 && slot < this.marketSlotCount()) {
                   this.market[slot] = { type_arg: ref.type_arg, id: ref.id };
                 }
               } else {
                 this.incOwned(seat, ref.type_arg, 1);
-                for (let s = 0; s < 5; s++) {
+                for (let s = 0; s < this.market.length; s++) {
                   if (this.market[s] && this.market[s].id === ref.id) {
                     this.market[s] = null;
                   }
@@ -537,6 +617,7 @@
                   });
                 }
               } else {
+                this.maybeConfirmStarterSeason(p, ref.type_arg);
                 p.grid = p.grid.filter((g) => g.id !== ref.id);
                 p.dismissed.push({ type_arg: ref.type_arg, id: ref.id });
                 this.incOwned(seat, ref.type_arg, -1);
@@ -561,7 +642,7 @@
             const ref = this.rememberCard(c);
             if (ref) {
               this.marketDiscard.push(ref.type_arg);
-              for (let s = 0; s < 5; s++) {
+              for (let s = 0; s < this.market.length; s++) {
                 if (this.market[s] && this.market[s].id === ref.id) {
                   this.market[s] = null;
                 }
@@ -577,13 +658,14 @@
             : args.toonCard
             ? [args.toonCard]
             : [];
+          const mSlots = this.marketSlotCount();
           if (name === "marketRearranged") {
-            this.market = [null, null, null, null, null];
+            this.market = this.emptyMarket();
           }
           for (const c of cards) {
             const ref = this.rememberCard(c);
             const slot = numOrNull(c.locationArg);
-            if (ref && slot !== null && slot >= 0 && slot < 5) {
+            if (ref && slot !== null && slot >= 0 && slot < mSlots) {
               this.market[slot] = { type_arg: ref.type_arg, id: ref.id };
             }
           }
@@ -629,11 +711,12 @@
         this.finalFlipTriggered = true;
       }
       if (board.market && Array.isArray(board.market.display)) {
-        const nextMarket = [null, null, null, null, null];
+        const mSlots = this.marketSlotCount();
+        const nextMarket = this.emptyMarket();
         for (const c of board.market.display) {
           const ref = this.rememberCard(c);
           const slot = numOrNull(c.locationArg);
-          if (ref && slot !== null && slot >= 0 && slot < 5) {
+          if (ref && slot !== null && slot >= 0 && slot < mSlots) {
             nextMarket[slot] = { type_arg: ref.type_arg, id: ref.id };
           }
         }

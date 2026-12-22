@@ -86,15 +86,36 @@ async function resolveWasmModuleSource(wasmUrl, wasmBytes) {
   throw new Error("Missing wasmUrl or wasmBytes for WASM initialization");
 }
 
+async function resolveWeightsBytes(weightsUrl, weightsBytes) {
+  if (weightsBytes !== undefined && weightsBytes !== null) {
+    return weightsBytes instanceof Uint8Array ? weightsBytes : new Uint8Array(weightsBytes);
+  }
+  if (weightsUrl) {
+    const resp = await fetch(weightsUrl);
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch weights (${resp.status})`);
+    }
+    return new Uint8Array(await resp.arrayBuffer());
+  }
+  return null;
+}
+
 async function ensureInit(opts) {
   if (wasmReady) return initInfo;
   if (initPromise) return initPromise;
-  const { glueUrl, wasmUrl, glueCode, wasmBytes } = opts || {};
+  const { glueUrl, wasmUrl, glueCode, wasmBytes, weightsUrl, weightsBytes } = opts || {};
   initPromise = (async () => {
     loadGlueScript(glueUrl, glueCode);
-    const moduleSource = await resolveWasmModuleSource(wasmUrl, wasmBytes);
+    const [moduleSource, extWeights] = await Promise.all([
+      resolveWasmModuleSource(wasmUrl, wasmBytes),
+      resolveWeightsBytes(weightsUrl, weightsBytes),
+    ]);
     wasm_bindgen.initSync({ module: moduleSource });
-    initInfo = JSON.parse(wasm_bindgen.init());
+    if (extWeights && typeof wasm_bindgen.init_with_weights === "function") {
+      initInfo = JSON.parse(wasm_bindgen.init_with_weights(extWeights));
+    } else {
+      initInfo = JSON.parse(wasm_bindgen.init());
+    }
     wasmReady = true;
     return initInfo;
   })().catch((err) => {
@@ -144,15 +165,20 @@ function parseStepResult(rawStep) {
   return rawStep || {};
 }
 
-function runChunkedSearch(reqId, stateJson, fastBudgetMs, deepBudgetMs) {
+function runChunkedSearch(reqId, stateJson, fastBudgetMs, deepBudgetMs, preset) {
   cancelActiveSession();
 
-  const maxBudgetMs = deepBudgetMs > 0 ? Math.max(fastBudgetMs, deepBudgetMs) : fastBudgetMs;
-  const configJson = JSON.stringify({
-    mode: deepBudgetMs > 0 ? "deep" : "instant",
+  const useDeep = deepBudgetMs > 0;
+  const maxBudgetMs = useDeep ? Math.max(fastBudgetMs, deepBudgetMs) : fastBudgetMs;
+  const cfgObj = {
+    mode: useDeep ? "deep" : "instant",
     fast_budget_ms: fastBudgetMs,
     max_budget_ms: maxBudgetMs,
-  });
+  };
+  if (useDeep && preset) {
+    cfgObj.preset = preset;
+  }
+  const configJson = JSON.stringify(cfgObj);
 
   let rawStart;
   if (wasm_bindgen.search_start.length >= 3) {
@@ -239,6 +265,7 @@ function runChunkedSearch(reqId, stateJson, fastBudgetMs, deepBudgetMs) {
           phase,
           progress,
           done,
+          elapsedMs: Math.round(elapsed),
           data,
         });
       } else if (
@@ -254,6 +281,7 @@ function runChunkedSearch(reqId, stateJson, fastBudgetMs, deepBudgetMs) {
           phase,
           progress,
           done,
+          elapsedMs: Math.round(elapsed),
           data: null,
         });
       }
@@ -307,6 +335,8 @@ self.onmessage = async function (ev) {
         wasmUrl: msg.wasmUrl,
         glueCode: msg.glueCode,
         wasmBytes: msg.wasmBytes,
+        weightsUrl: msg.weightsUrl,
+        weightsBytes: msg.weightsBytes,
       });
       self.postMessage({ type: "ready", info });
       return;
@@ -315,8 +345,8 @@ self.onmessage = async function (ev) {
     if (msg.type === "cancel") {
       const cancelReqId = msg.reqId !== undefined && msg.reqId !== null ? Number(msg.reqId) : null;
       if (cancelReqId === null || cancelReqId >= latestReqId) {
-        if (cancelReqId !== null && cancelReqId === latestReqId) {
-          latestReqId += 0.5; // Invalidate any in-flight await for this reqId.
+        if (cancelReqId === null || cancelReqId === latestReqId) {
+          latestReqId += 0.5; // Invalidate any in-flight await for this reqId (including cancel(null)).
         }
         cancelActiveSession();
       } else if (activeSession && activeSession.reqId === cancelReqId) {
@@ -335,15 +365,23 @@ self.onmessage = async function (ev) {
         wasmUrl: msg.wasmUrl,
         glueCode: msg.glueCode,
         wasmBytes: msg.wasmBytes,
+        weightsUrl: msg.weightsUrl,
+        weightsBytes: msg.weightsBytes,
       });
       if (reqId !== latestReqId) return;
 
       const stateJson = typeof msg.stateJson === "string" ? msg.stateJson : JSON.stringify(msg.state);
-      const deepBudgetMs = normalizeDeepBudgetMs(msg.deepBudgetMs);
+      const deepBudgetMs =
+        msg.deepSearch === false
+          ? 0
+          : normalizeDeepBudgetMs(
+              msg.deepBudgetMs !== undefined ? msg.deepBudgetMs : msg.deepSearch ? 120000 : 0
+            );
       const fastBudgetMs = normalizeFastBudgetMs(msg.fastBudgetMs);
+      const preset = typeof msg.preset === "string" && msg.preset ? msg.preset : undefined;
 
       if (hasChunkedApi()) {
-        runChunkedSearch(reqId, stateJson, fastBudgetMs, deepBudgetMs);
+        runChunkedSearch(reqId, stateJson, fastBudgetMs, deepBudgetMs, preset);
       } else {
         runFallbackSearch(reqId, stateJson);
       }

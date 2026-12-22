@@ -241,7 +241,7 @@
   `;
 
   function isDismissKind(kind) {
-    return kind === "dismiss" || kind === "target_dismiss";
+    return kind === "dismiss" || kind === "target_dismiss" || kind === "horse_discard";
   }
 
   function isActionBarKind(kind) {
@@ -673,9 +673,7 @@
     if (role === "planB") {
       const badgeText =
         item.badgeText ||
-        (dismiss
-          ? `OR 1×${item.deltaText ? " (" + item.deltaText + ")" : ""}`
-          : `OR 1${item.deltaText ? " (" + item.deltaText + ")" : ""}`);
+        `OR 1${item.deltaText ? " (" + item.deltaText + ")" : ""}`;
       return {
         frameClass: "ft-frame ft-frame-planb",
         badgeClass: "ft-badge ft-badge-planb",
@@ -707,7 +705,7 @@
       badgeClass += isPrimary
         ? "ft-badge-square ft-badge-dismiss-primary"
         : "ft-badge-square ft-badge-dismiss-upcoming";
-      badgeText = `${stepNum}×`;
+      badgeText = String(stepNum);
     } else {
       frameClass += isPrimary ? "ft-frame-hire-primary" : "ft-frame-hire-upcoming";
       badgeClass += isPrimary
@@ -1225,7 +1223,9 @@
     };
   }
 
-  window.FlipToonsBoardOverlay = {
+  const overlayApi = {
     createBoardOverlay,
   };
+  if (typeof globalThis !== "undefined") globalThis.FlipToonsBoardOverlay = overlayApi;
+  if (typeof window !== "undefined") window.FlipToonsBoardOverlay = overlayApi;
 })();

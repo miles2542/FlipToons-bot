@@ -7,7 +7,7 @@ import re
 import sys
 from pathlib import Path
 
-MAX_BUNDLE_BYTES = 2 * 1024 * 1024  # 2 MB
+MAX_BUNDLE_BYTES = 12 * 1024 * 1024  # 12 MB (accommodates FTN4 Large 5.30 MB weights + SIMD128 WASM)
 
 TEXT_EXTS = {".js", ".mjs", ".cjs", ".ts", ".json", ".html", ".css"}
 
@@ -136,7 +136,7 @@ def audit_extension(ext_dir: Path, check_manifest_and_budget: bool = True) -> in
 
         if total_bytes >= MAX_BUNDLE_BYTES:
             violations.append(
-                f"bundle size {total_bytes} bytes ({total_bytes / (1024 * 1024):.2f} MB) exceeds 2 MB budget"
+                f"bundle size {total_bytes} bytes ({total_bytes / (1024 * 1024):.2f} MB) exceeds {MAX_BUNDLE_BYTES / (1024 * 1024):.2f} MB budget"
             )
 
     if violations:
@@ -148,7 +148,7 @@ def audit_extension(ext_dir: Path, check_manifest_and_budget: bool = True) -> in
     breakdown = ", ".join(f"{k}={v:,}B" for k, v in sorted(size_by_ext.items()))
     print(
         f"FAIR PLAY SAFETY AUDIT PASS: scanned={scanned_files} files, "
-        f"total={total_bytes:,} bytes ({total_bytes / (1024 * 1024):.3f} MB < 2.000 MB), "
+        f"total={total_bytes:,} bytes ({total_bytes / (1024 * 1024):.3f} MB < {MAX_BUNDLE_BYTES / (1024 * 1024):.3f} MB), "
         f"breakdown=[{breakdown}]"
     )
     return 0

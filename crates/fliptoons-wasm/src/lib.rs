@@ -1072,6 +1072,8 @@ fn preset_v3_config(name: &str) -> Option<SearchV3Config> {
     match name.to_ascii_lowercase().as_str() {
         "regime-r4-hybrid" => Some(SearchV3Config::regime_split_r4_hybrid()),
         "regime-r4-hybrid-max" => Some(SearchV3Config::regime_split_r4_hybrid_max()),
+        "regime-r4-puct-all" => Some(SearchV3Config::regime_split_r4_puct_all()),
+        "regime-r4-teacher-max" => Some(SearchV3Config::regime_split_r4_teacher_max()),
         "regime-r4-2r-w64" => Some(SearchV3Config::regime_split_r4_2r_w64()),
         "regime-r4-2r-w96" => Some(SearchV3Config::regime_split_r4_2r_w96()),
         "regime-r4-puct-w64-s48" => Some(SearchV3Config::regime_split_r4_puct_w64_s48()),
@@ -1254,7 +1256,7 @@ fn search_step_inner(session_id: u32, slice_ms: f64) -> Result<String, String> {
 
             let should_emit = out.done
                 || (out.fast_just_finished && !active.emitted_fast)
-                || (out.deep_worlds >= active.last_emit_worlds + 8);
+                || (out.deep_worlds >= active.last_emit_worlds + 2);
 
             let response = if should_emit {
                 if out.fast_just_finished || active.session.fast_complete() {
@@ -1944,7 +1946,9 @@ mod tests {
             hybrid_max.regime_split
                 && hybrid_max.regime2_2p_worlds == 96
                 && hybrid_max.regime2_3p_use_puct
-                && !hybrid_max.regime2_4p_use_puct
+                && hybrid_max.regime2_4p_use_puct
+                && hybrid_max.regime2_4p_puct_worlds == 48
+                && hybrid_max.regime2_4p_puct_sims == 16
                 && hybrid_max.regime2_mp_puct_worlds == 64
                 && hybrid_max.regime2_mp_puct_sims == 48
         );
@@ -1959,7 +1963,7 @@ mod tests {
         assert!(
             deep_v4.regime_split
                 && deep_v4.regime2_3p_use_puct
-                && !deep_v4.regime2_4p_use_puct
+                && deep_v4.regime2_4p_use_puct
                 && deep_v4.fast_budget_ms == 350.0
                 && deep_v4.max_budget_ms == 14_000.0
         );

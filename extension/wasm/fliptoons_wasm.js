@@ -85,7 +85,7 @@ let wasm_bindgen = (function(exports) {
     exports.init = init;
 
     /**
-     * Optional entry point to load custom `FTN2` `f16` weight bytes dynamically.
+     * Optional entry point to load custom `FTN2`/`FTN3`/`FTN4` `f16` weight bytes dynamically.
      * @param {Uint8Array | number[]} bytes
      * @returns {string}
      */

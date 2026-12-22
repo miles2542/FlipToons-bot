@@ -45,6 +45,7 @@
     switch (kind) {
       case "hire":
       case "crow_hire":
+      case "horse_discard":
         return "market";
       case "dismiss":
       case "target_dismiss":
@@ -159,6 +160,12 @@
     const flipEvObj = outlook.projectedFlipEv || outlook.currentFlipEv || null;
     const flipEv =
       flipEvObj && Number.isFinite(flipEvObj.mean_fame) ? Number(flipEvObj.mean_fame) : null;
+    const currentFlipEvMean =
+      outlook.currentFlipEv && Number.isFinite(outlook.currentFlipEv.mean_fame)
+        ? Number(outlook.currentFlipEv.mean_fame)
+        : null;
+    const flipEvDelta =
+      flipEv !== null && currentFlipEvMean !== null ? flipEv - currentFlipEvMean : null;
     const hit30Prob =
       flipEvObj && Number.isFinite(flipEvObj.p_ge_30) ? Number(flipEvObj.p_ge_30) : null;
 
@@ -220,13 +227,20 @@
     }
 
     const rawAlts = Array.isArray(view.alternatives) ? view.alternatives : [];
-    const alternatives = rawAlts.map((alt, idx) => ({
-      rank: idx + 2,
-      summary: alt && alt.summary ? alt.summary : "",
-      delta: alt && typeof alt.deltaWinPp === "number" ? alt.deltaWinPp : null,
-      deltaText:
-        alt && typeof alt.deltaWinPp === "number" ? formatSignedPp(alt.deltaWinPp) : "",
-    }));
+    const alternatives = rawAlts.map((alt, idx) => {
+      const altEv =
+        alt && alt.flipEv && Number.isFinite(alt.flipEv.mean_fame)
+          ? Number(alt.flipEv.mean_fame)
+          : null;
+      return {
+        rank: idx + 2,
+        summary: alt && alt.summary ? alt.summary : "",
+        delta: alt && typeof alt.deltaWinPp === "number" ? alt.deltaWinPp : null,
+        deltaText:
+          alt && typeof alt.deltaWinPp === "number" ? formatSignedPp(alt.deltaWinPp) : "",
+        flipEv: altEv,
+      };
+    });
 
     let planB = null;
     if (view.stagedUpgrade) {
@@ -275,16 +289,55 @@
       view.playedMove ? view.playedMove.label : "",
     ].join(":");
 
+    const seasonTag =
+      view.season === "combined"
+        ? "S1+S2"
+        : view.season === "s1"
+        ? "S1"
+        : view.season === "s2"
+        ? "S2"
+        : null;
+    const meta = view.searchMeta || {};
+    const telemetryParts = [];
+    if (seasonTag) telemetryParts.push(seasonTag);
+    if (typeof view.round === "number") telemetryParts.push(`R${view.round}`);
+    if (typeof view.heroSpendableFame === "number") telemetryParts.push(`${view.heroSpendableFame}F`);
+    if (typeof view.heroDeckTotal === "number") telemetryParts.push(`${view.heroDeckTotal} cards`);
+    if (meta.totalRollouts > 0) {
+      const modeShort =
+        meta.mode === "final_market_exact_pmf"
+          ? `${meta.totalRollouts.toLocaleString()} exact`
+          : `${meta.totalRollouts} sims`;
+      const msStr =
+        meta.elapsedMs >= 1000
+          ? ` · ${(meta.elapsedMs / 1000).toFixed(1)}s`
+          : meta.elapsedMs > 0
+          ? ` · ${Math.round(meta.elapsedMs)}ms`
+          : "";
+      telemetryParts.push(`${modeShort}${msStr}`);
+    } else if (meta.mode) {
+      telemetryParts.push("NN");
+    }
+    const telemetryText = telemetryParts.join(" · ");
+
     return {
       lifecycle,
       statusText,
       statusKind,
       isEndgame,
       isFinalFlip: Boolean(view.finalFlipTriggered),
+      isOpponentTurn: rawStatus === "opponent_turn" || (!view.isHeroTurn && rawStatus === "active"),
       heroWinProb: typeof outlook.winProb === "number" ? outlook.winProb : null,
       settled: view.deepState === "settled",
+      deepState: view.deepState || "idle",
+      clockGuardActive: Boolean(view.clockGuardActive),
+      searchElapsedMs: Number(meta.elapsedMs || 0),
+      searchMode: meta.mode || null,
       flipEv,
+      currentFlipEvMean,
+      flipEvDelta,
       hit30Prob,
+      telemetryText,
       heroHasCriticsChoice:
         view.criticsChoiceSeat !== null && view.criticsChoiceSeat === heroSeat,
       opponents,
@@ -300,8 +353,9 @@
       settings: {
         opponentTurns: ctrlSettings.opponentTurns || "outlook",
         boardHighlights: ctrlSettings.boardHighlights !== false,
+        deepSearch: ctrlSettings.deepSearch !== false,
         deepSearchMs:
-          typeof ctrlSettings.deepBudgetMs === "number" ? ctrlSettings.deepBudgetMs : 2500,
+          typeof ctrlSettings.deepBudgetMs === "number" ? ctrlSettings.deepBudgetMs : 120000,
       },
       isSpectating: Boolean(view.isSpectator),
       seats,
@@ -338,11 +392,13 @@
         : [];
 
     const steps = [];
+    const maxBoardSteps = view.subphase === "horse_market_cycle" ? 6 : 3;
     let stepNum = 1;
     for (let i = 0; i < planAActions.length; i++) {
       const act = planAActions[i];
       if (!act) continue;
-      if (stepNum > 3) break;
+      if (act.isSubstep && act.kind === "horse_cycle") continue;
+      if (stepNum > maxBoardSteps) break;
       steps.push(toBoardTarget(act, activePid, ids, stepNum));
       stepNum += 1;
     }
@@ -434,10 +490,17 @@
       }, SLOW_SEARCH_MS);
     }
 
+    let lastBoardModelKey = null;
+
     function renderAll(vm) {
       if (!mounted || !panel || !boardOverlay) return;
       panel.render(toPanelViewModel(vm, offscreenState, { slowSearchElapsed }));
-      boardOverlay.update(toBoardModel(vm, currentPlayerIds));
+      const nextBoard = toBoardModel(vm, currentPlayerIds);
+      const nextBoardKey = JSON.stringify(nextBoard);
+      if (nextBoardKey !== lastBoardModelKey) {
+        lastBoardModelKey = nextBoardKey;
+        boardOverlay.update(nextBoard);
+      }
     }
 
     function postWorkerCancel(reqId) {
@@ -450,13 +513,30 @@
       const workerUrl = runtimeApi.getURL("worker.js");
       const glueUrl = runtimeApi.getURL("wasm/fliptoons_wasm.js");
       const wasmUrl = runtimeApi.getURL("wasm/fliptoons_wasm_bg.wasm");
-      const bootstrapSrc = `importScripts(${JSON.stringify(workerUrl)});`;
-      const blob = new Blob([bootstrapSrc], { type: "application/javascript" });
-      const blobUrl = URL.createObjectURL(blob);
-      const w = new Worker(blobUrl);
-      URL.revokeObjectURL(blobUrl);
+      let blobUrl = null;
+      let w = null;
+      try {
+        const bootstrapSrc = `importScripts(${JSON.stringify(workerUrl)});`;
+        const blob = new Blob([bootstrapSrc], { type: "application/javascript" });
+        blobUrl = URL.createObjectURL(blob);
+        w = new Worker(blobUrl);
+      } catch (_) {
+        if (blobUrl) {
+          try { URL.revokeObjectURL(blobUrl); } catch (_e) {}
+          blobUrl = null;
+        }
+        w = new Worker(workerUrl);
+      }
+      const releaseBlob = () => {
+        if (blobUrl) {
+          try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+          blobUrl = null;
+        }
+      };
+      setTimeout(releaseBlob, 10000);
 
       w.onmessage = (ev) => {
+        releaseBlob();
         const msg = ev.data || {};
         if (!controller) return;
         if (msg.type === "ready") {
@@ -475,6 +555,7 @@
       };
 
       w.onerror = (err) => {
+        releaseBlob();
         clearSlowSearchTimer();
         if (controller) {
           controller.onSearchError(0, err && err.message ? err.message : "Worker error");
@@ -487,16 +568,28 @@
 
     function ensureMounted() {
       if (mounted) return;
-      if (
-        !window.FlipToonsAdvisorController ||
-        !window.FlipToonsAdvisorPanel ||
-        !window.FlipToonsBoardOverlay
-      ) {
+      const ControllerApi =
+        (typeof globalThis !== "undefined" && globalThis.FlipToonsAdvisorController) ||
+        window.FlipToonsAdvisorController;
+      const PanelApi =
+        (typeof globalThis !== "undefined" && globalThis.FlipToonsAdvisorPanel) ||
+        window.FlipToonsAdvisorPanel;
+      const OverlayApi =
+        (typeof globalThis !== "undefined" && globalThis.FlipToonsBoardOverlay) ||
+        window.FlipToonsBoardOverlay;
+      if (!ControllerApi || !PanelApi || !OverlayApi) {
+        try {
+          console.warn("[FlipToons Advisor] missing module", {
+            controller: Boolean(ControllerApi),
+            panel: Boolean(PanelApi),
+            overlay: Boolean(OverlayApi),
+          });
+        } catch (_) {}
         return;
       }
       mounted = true;
 
-      boardOverlay = window.FlipToonsBoardOverlay.createBoardOverlay({
+      boardOverlay = OverlayApi.createBoardOverlay({
         onOffscreenChange(info) {
           const nextDir = info && info.direction ? info.direction : null;
           if (nextDir === offscreenState.direction) return;
@@ -511,7 +604,7 @@
         },
       });
 
-      panel = window.FlipToonsAdvisorPanel.createAdvisorPanel({
+      panel = PanelApi.createAdvisorPanel({
         onHoverAlt(rank) {
           if (!controller) return;
           controller.setHoveredAlt(typeof rank === "number" ? rank - 2 : null);
@@ -542,13 +635,64 @@
           if (!controller) return;
           controller.updateSettings({ followSeat: seatIndex });
         },
+        getDebugJson() {
+          if (!controller || typeof controller.getDebugSnapshot !== "function") return "{}";
+          return JSON.stringify(
+            controller.getDebugSnapshot({
+              tableUrl:
+                typeof window !== "undefined" && window.location ? window.location.href : null,
+            }),
+            null,
+            2
+          );
+        },
+        onSaveDebugJson() {
+          if (!controller || typeof controller.getDebugSnapshot !== "function") {
+            return Promise.resolve({ ok: false });
+          }
+          const payload = JSON.stringify(
+            controller.getDebugSnapshot({
+              tableUrl:
+                typeof window !== "undefined" && window.location ? window.location.href : null,
+            }),
+            null,
+            2
+          );
+          const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+          const filename = `fliptoons-debug-${stamp}.json`;
+          const isFirefox = typeof browser !== "undefined" && browser.runtime === runtimeApi;
+          try {
+            if (isFirefox) {
+              return runtimeApi.sendMessage({
+                type: "download_debug_json",
+                filename,
+                payload,
+              });
+            }
+            return new Promise((resolve) => {
+              runtimeApi.sendMessage(
+                { type: "download_debug_json", filename, payload },
+                (resp) => {
+                  const lastErr = runtimeApi.lastError;
+                  if (lastErr) resolve({ ok: false, error: lastErr.message });
+                  else resolve(resp || { ok: false });
+                }
+              );
+            });
+          } catch (err) {
+            return Promise.resolve({
+              ok: false,
+              error: err && err.message ? err.message : "Download failed",
+            });
+          }
+        },
       });
 
-      controller = window.FlipToonsAdvisorController.createController({
+      controller = ControllerApi.createController({
         onChange(vm) {
           renderAll(vm);
         },
-        onRequestSearch({ reqId, state, deepBudgetMs }) {
+        onRequestSearch({ reqId, state, deepBudgetMs, deepSearch, preset }) {
           if (!workerCtx) {
             workerCtx = createAdvisorWorker();
           }
@@ -560,6 +704,8 @@
             wasmUrl: workerCtx.wasmUrl,
             state,
             deepBudgetMs,
+            deepSearch,
+            preset,
           });
         },
         onCancelSearch({ reqId }) {
@@ -570,6 +716,9 @@
 
       workerCtx = createAdvisorWorker();
       renderAll(controller.getViewModel());
+      try {
+        console.info("[FlipToons Advisor] panel mounted", { url: window.location.href });
+      } catch (_) {}
     }
 
     function injectPageScript(relPath) {
@@ -609,8 +758,9 @@
       if (!controller) return;
 
       if (msg.type === "fliptoons_ready") {
+        const supportedSeasons = new Set(["s1", "s2", "combined"]);
         const isUnsupportedSeason =
-          (msg.season && msg.season !== "s2") ||
+          (msg.season && !supportedSeasons.has(msg.season)) ||
           (Array.isArray(msg.playerIds) && msg.playerIds.length > 0 && msg.playerIds.length < 2);
         if (isUnsupportedSeason) {
           controller.onNonDecisionState({
@@ -619,7 +769,7 @@
             playerNames: msg.playerNames,
             playerColors: msg.playerColors,
             state: {
-              season: msg.season || "s1",
+              season: msg.season || "unknown",
               players: (msg.playerIds || []).map(() => ({})),
             },
           });
@@ -669,10 +819,33 @@
       mounted = false;
     });
 
-    // Lazy mount: only inject page-world hooks on init; UI + Worker mount upon fliptoons_ready.
-    injectPageScript("state_tracker.js")
-      .then(() => injectPageScript("page_hook.js"))
-      .catch(() => {});
+    // Ping MAIN-world page_hook (registered via manifest world:"MAIN"); fall back to script tag if needed.
+    function pingPageHook() {
+      try {
+        window.postMessage(
+          { source: "fliptoons-advisor-bridge", type: "fliptoons_ping" },
+          window.location.origin
+        );
+      } catch (_) {}
+    }
+    try {
+      console.info("[FlipToons Advisor] bridge loaded", { url: window.location.href });
+    } catch (_) {}
+    pingPageHook();
+    setTimeout(() => {
+      if (!mounted) {
+        pingPageHook();
+        // Fallback injection only if MAIN-world content_script did not load (e.g. older browser).
+        injectPageScript("state_tracker.js")
+          .then(() => injectPageScript("page_hook.js"))
+          .then(() => pingPageHook())
+          .catch((err) => {
+            try {
+              console.warn("[FlipToons Advisor] fallback page script injection failed", err);
+            } catch (_) {}
+          });
+      }
+    }, 600);
   }
 
   return {

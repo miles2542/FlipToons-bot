@@ -6,13 +6,20 @@
   if (root && typeof root === "object") {
     root.FlipToonsAdvisorController = api;
   }
+  if (typeof window !== "undefined" && window && typeof window === "object") {
+    window.FlipToonsAdvisorController = api;
+  }
 })(typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : this, function () {
   "use strict";
 
   const SETTINGS_STORAGE_KEY = "ft_advisor_settings_v1";
-  const MARKET_PRICES = Object.freeze([3, 6, 9, 12, 15]);
+  const MARKET_PRICES_5 = Object.freeze([3, 4, 7, 10, 15]);
+  const MARKET_PRICES_7 = Object.freeze([3, 3, 4, 7, 10, 15, 15]);
+  const MARKET_PRICES = MARKET_PRICES_5;
+  const SUPPORTED_SEASONS = new Set(["s1", "s2", "combined"]);
+  const MAX_DEBUG_ENTRIES = 80;
   const VALID_OPPONENT_MODES = new Set(["outlook", "best", "autofold"]);
-  const VALID_DEEP_BUDGETS = new Set([0, 2500, 4000, 6000]);
+  const DEEP_SEARCH_ANYTIME_BUDGET_MS = 120000;
   const TRIGGERED_SUBSTEP_KINDS = new Set([
     "crow_hire",
     "target_dismiss",
@@ -28,12 +35,13 @@
   const DEFAULT_SETTINGS = Object.freeze({
     opponentTurns: "outlook",
     boardHighlights: true,
-    deepBudgetMs: 2500,
+    deepSearch: true,
+    deepBudgetMs: DEEP_SEARCH_ANYTIME_BUDGET_MS,
     followSeat: null,
   });
 
   const UNSUPPORTED_MESSAGE =
-    "Season 2 multiplayer (2P–4P+) only — Season 1, Combined, and Solo are not yet supported";
+    "Multiplayer (2P–4P+) only — Solo mode is not supported";
 
   const TYPE_ARG_TO_NAME = Object.freeze({
     1: "Caterpillar", 2: "Skunk", 3: "Dragonfly", 4: "Bee", 5: "Snail",
@@ -141,10 +149,15 @@
     if (typeof raw.boardHighlights === "boolean") {
       out.boardHighlights = raw.boardHighlights;
     }
-    const budget = Number(raw.deepBudgetMs);
-    if (VALID_DEEP_BUDGETS.has(budget)) {
-      out.deepBudgetMs = budget;
+    if (typeof raw.deepSearch === "boolean") {
+      out.deepSearch = raw.deepSearch;
+    } else if (raw.deepBudgetMs !== undefined && raw.deepBudgetMs !== null) {
+      const budget = Number(raw.deepBudgetMs);
+      if (Number.isFinite(budget)) {
+        out.deepSearch = budget > 0;
+      }
     }
+    out.deepBudgetMs = out.deepSearch ? DEEP_SEARCH_ANYTIME_BUDGET_MS : 0;
     if (raw.followSeat === null || raw.followSeat === undefined) {
       out.followSeat = null;
     } else if (Number.isInteger(Number(raw.followSeat)) && Number(raw.followSeat) >= 0) {
@@ -153,9 +166,13 @@
     return out;
   }
 
+  function marketPricesForState(state) {
+    return state && state.season === "combined" ? MARKET_PRICES_7 : MARKET_PRICES_5;
+  }
+
   function isUnsupportedState(state) {
     if (!state || typeof state !== "object") return false;
-    if (state.season !== "s2") return true;
+    if (state.season && !SUPPORTED_SEASONS.has(state.season)) return true;
     if (!Array.isArray(state.players) || state.players.length < 2) return true;
     return false;
   }
@@ -343,9 +360,10 @@
         base.costLabel = "Free";
         base.verb = "Crow Hire";
       } else {
+        const prices = marketPricesForState(state);
         const standardPrice =
-          slot !== null && slot !== undefined && slot >= 0 && slot < MARKET_PRICES.length
-            ? MARKET_PRICES[slot]
+          slot !== null && slot !== undefined && slot >= 0 && slot < prices.length
+            ? prices[slot]
             : null;
         const cost =
           action.cost !== undefined && action.cost !== null
@@ -524,22 +542,130 @@
   function formatCandidateActions(candidate, state, playerNames) {
     if (!candidate || !Array.isArray(candidate.actions)) return [];
     const usedMarketSlots = new Set();
+    const out = [];
     let parentStep = 0;
-    return candidate.actions.map((act, index) => {
+    const acts = candidate.actions;
+    const inHorseSubphase = Boolean(state && state.subphase === "horse_market_cycle");
+
+    for (let index = 0; index < acts.length; index++) {
+      const act = acts[index];
+      if (!act) continue;
+
+      if (act.kind === "horse_cycle") {
+        // Group contiguous per-slot Horse binary decisions into BGA's multi-select workflow:
+        // individual market cards to discard + one final Confirm action on the top bar.
+        let end = index;
+        while (end < acts.length && acts[end] && acts[end].kind === "horse_cycle") {
+          end += 1;
+        }
+        const run = acts.slice(index, end);
+        const startSlot =
+          inHorseSubphase && state && Number.isInteger(state.horse_slot) ? state.horse_slot : 0;
+        const market = state && Array.isArray(state.market) ? state.market : [];
+
+        if (inHorseSubphase) {
+          let discardCount = 0;
+          for (let k = 0; k < run.length; k++) {
+            const hAct = run[k];
+            const slotIdx = startSlot + k;
+            const mCard = !usedMarketSlots.has(slotIdx) ? market[slotIdx] || null : null;
+            if (mCard && hAct.discard === true) {
+              discardCount += 1;
+              parentStep += 1;
+              const name = cardNameFor(mCard.type_arg);
+              out.push({
+                kind: "horse_discard",
+                verb: "Discard",
+                cardName: name,
+                cardId: mCard.id !== undefined ? mCard.id : null,
+                typeArg: mCard.type_arg !== undefined ? mCard.type_arg : null,
+                slot: slotIdx,
+                bgaSlot: null,
+                depth: null,
+                cost: null,
+                targetSeat: null,
+                targetLabel: null,
+                isSubstep: false,
+                label: `Discard ${name}`,
+                raw: hAct,
+                stepIndex: out.length + 1,
+                stepNumber: parentStep,
+              });
+            }
+          }
+          parentStep += 1;
+          const lastAct = run[run.length - 1];
+          out.push({
+            kind: "horse_cycle",
+            verb: "Horse",
+            cardName: null,
+            cardId: null,
+            typeArg: null,
+            slot: null,
+            bgaSlot: null,
+            depth: null,
+            cost: null,
+            targetSeat: null,
+            targetLabel: discardCount > 0 ? "Confirm Discard" : "Keep All",
+            isSubstep: false,
+            label: discardCount > 0 ? "Confirm Discard" : "Keep All (Confirm)",
+            raw: lastAct,
+            stepIndex: out.length + 1,
+            stepNumber: parentStep,
+          });
+        } else {
+          const previewDiscards = [];
+          for (let k = 0; k < run.length; k++) {
+            const hAct = run[k];
+            const slotIdx = startSlot + k;
+            const mCard = !usedMarketSlots.has(slotIdx) ? market[slotIdx] || null : null;
+            if (mCard && hAct.discard === true) {
+              previewDiscards.push(cardNameFor(mCard.type_arg));
+            }
+          }
+          const lastAct = run[run.length - 1];
+          out.push({
+            kind: "horse_cycle",
+            verb: "Horse",
+            cardName: null,
+            cardId: null,
+            typeArg: null,
+            slot: null,
+            bgaSlot: null,
+            depth: null,
+            cost: null,
+            targetSeat: null,
+            targetLabel: previewDiscards.length > 0 ? previewDiscards.join(", ") : "Keep market",
+            isSubstep: out.length > 0,
+            label:
+              previewDiscards.length > 0
+                ? `Horse: Discard ${previewDiscards.join(", ")}`
+                : "Horse: Keep market",
+            raw: lastAct,
+            stepIndex: out.length + 1,
+            stepNumber: out.length > 0 ? parentStep : (parentStep += 1),
+          });
+        }
+
+        index = end - 1;
+        continue;
+      }
+
       const formatted = formatAction(act, state, playerNames, {
-        index,
+        index: out.length,
         usedMarketSlots,
       });
       if (!formatted.isSubstep) {
         parentStep += 1;
       }
-      formatted.stepIndex = index + 1;
+      formatted.stepIndex = out.length + 1;
       formatted.stepNumber = parentStep;
       if ((act.kind === "hire" || act.kind === "crow_hire") && act.slot !== null && act.slot !== undefined) {
         usedMarketSlots.add(act.slot);
       }
-      return formatted;
-    });
+      out.push(formatted);
+    }
+    return out;
   }
 
   function formatCandidate(candidate, state, playerNames, baseWinProb) {
@@ -703,12 +829,49 @@
     return "Custom move";
   }
 
+  const TRIGGER_HIRE_TYPE_ARGS = new Set([15, 23, 113, 114, 118]);
+
+  function commutativeKeyForActions(actions) {
+    if (!Array.isArray(actions) || actions.length < 2) return null;
+    const keys = [];
+    let sawPass = false;
+    for (let i = 0; i < actions.length; i++) {
+      const a = actions[i];
+      if (!a) return null;
+      if (a.kind === "pass") {
+        if (i !== actions.length - 1) return null;
+        sawPass = true;
+        continue;
+      }
+      if (a.kind === "hire") {
+        if (TRIGGER_HIRE_TYPE_ARGS.has(a.type_arg)) return null;
+        keys.push(`h:${a.slot}:${a.type_arg ?? ""}`);
+      } else if (a.kind === "dismiss") {
+        keys.push(`d:${a.bga_slot}:${a.depth ?? ""}`);
+      } else {
+        return null;
+      }
+    }
+    if (keys.length < 2) return null;
+    keys.sort();
+    return keys.join("|") + (sawPass ? "|pass" : "");
+  }
+
+  function candidatesEquivalent(candA, candB) {
+    if (!candA || !candB) return false;
+    if (sequencesEqual(candA.actions, candB.actions)) return true;
+    const kA = commutativeKeyForActions(candA.actions);
+    if (!kA) return false;
+    const kB = commutativeKeyForActions(candB.actions);
+    return kB !== null && kA === kB;
+  }
+
   function dedupeCandidates(candidates, excludeCandidate) {
     const out = [];
     for (const c of candidates) {
       if (!c) continue;
-      if (excludeCandidate && sequencesEqual(c.actions, excludeCandidate.actions)) continue;
-      if (out.some((existing) => sequencesEqual(existing.actions, c.actions))) continue;
+      if (excludeCandidate && candidatesEquivalent(c, excludeCandidate)) continue;
+      if (out.some((existing) => candidatesEquivalent(existing, c))) continue;
       out.push(c);
       if (out.length >= 4) break;
     }
@@ -757,6 +920,55 @@
     let deepState = "idle"; // "idle" | "searching" | "settled" | "upgrade_ready"
     let deepProgress = 0;
     let deepDone = true;
+    const debugRing = [];
+
+    function pushDebugEntry(entry) {
+      if (debugRing.length >= MAX_DEBUG_ENTRIES) {
+        debugRing.shift();
+      }
+      debugRing.push(entry);
+    }
+
+    function compactStateForDebug(st) {
+      if (!st || typeof st !== "object") return null;
+      return {
+        season: st.season,
+        round: st.round,
+        phase: st.phase,
+        subphase: st.subphase,
+        active_player: st.active_player,
+        first_player: st.first_player,
+        critics_choice: st.critics_choice,
+        final_flip_triggered: Boolean(st.final_flip_triggered),
+        market: Array.isArray(st.market)
+          ? st.market.map((m) => (m ? m.type_arg : null))
+          : [],
+        toon_deck_len: Array.isArray(st.toon_deck) ? st.toon_deck.length : 0,
+        players: Array.isArray(st.players)
+          ? st.players.map((pl) => ({
+              fame: pl.fame,
+              spendable_fame: pl.spendable_fame,
+              actions_remaining: pl.actions_remaining,
+              deck_len: Array.isArray(pl.deck) ? pl.deck.length : 0,
+              grid_len: Array.isArray(pl.grid) ? pl.grid.length : 0,
+              dismissed_len: Array.isArray(pl.dismissed) ? pl.dismissed.length : 0,
+            }))
+          : [],
+      };
+    }
+
+    function compactCandidatesForDebug(cands) {
+      if (!Array.isArray(cands)) return [];
+      return cands.slice(0, 3).map((c) => ({
+        summary: c && c.summary ? c.summary : "",
+        win_prob: c && Number.isFinite(c.win_prob) ? Number(c.win_prob.toFixed(4)) : null,
+        score: c && Number.isFinite(c.score) ? Number(c.score.toFixed(4)) : null,
+        rollouts: c && c.rollouts ? c.rollouts : 0,
+        actions: Array.isArray(c && c.actions)
+          ? c.actions.map((a) => ({ kind: a.kind, slot: a.slot, bga_slot: a.bga_slot, type_arg: a.type_arg, cost: a.cost, discard: a.discard }))
+          : [],
+      }));
+    }
 
     let completedSteps = []; // FormattedAction[]
     let playedMove = null; // { label, deltaWinPp, pendingDelta } | null
@@ -816,7 +1028,7 @@
     function computeEffectiveDeepBudgetMs(isHeroTurn) {
       if (!isHeroTurn) return 0;
       if (isClockGuardActive()) return 0;
-      return settings.deepBudgetMs;
+      return settings.deepSearch ? DEEP_SEARCH_ANYTIME_BUDGET_MS : 0;
     }
 
     function buildStagedUpgrade(planB, mat) {
@@ -902,7 +1114,7 @@
           : null;
       const activeWinProb = winProbDimmed
         ? priorWinProb
-        : displayedPlan
+        : isHeroTurn && displayedPlan
         ? displayedPlan.winProb
         : heroWinFromV;
 
@@ -921,6 +1133,11 @@
         pinnedAltIndex === null &&
         stagedUpgrade.formattedActions.length > 0;
 
+      const heroP =
+        currentState && Array.isArray(currentState.players) && heroSeat !== null
+          ? currentState.players[heroSeat] || null
+          : null;
+
       return {
         status,
         unsupportedReason,
@@ -928,9 +1145,18 @@
         engineInfo,
         reqId: activeReqId,
         stateName,
+        season: currentState ? currentState.season || null : null,
         round: currentState ? currentState.round : null,
         phase: currentState ? currentState.phase : null,
         subphase: currentState ? currentState.subphase : null,
+        heroSpendableFame:
+          heroP && Number.isFinite(heroP.spendable_fame) ? heroP.spendable_fame : null,
+        heroDeckTotal: heroP
+          ? (Array.isArray(heroP.deck) ? heroP.deck.length : 0) +
+            (Array.isArray(heroP.grid) ? heroP.grid.length : 0)
+          : null,
+        heroActionsRemaining:
+          heroP && Number.isFinite(heroP.actions_remaining) ? heroP.actions_remaining : null,
         isFinalMarketTurn: Boolean(searchMeta.isFinalMarketTurn),
         finalFlipTriggered: Boolean(currentState && currentState.final_flip_triggered),
         criticsChoiceSeat:
@@ -1035,6 +1261,15 @@
       unsupportedReason = null;
       errorMessage = null;
 
+      pushDebugEntry({
+        ts: Date.now(),
+        event: "decision",
+        stateName,
+        heroSeat: getEffectiveHeroSeat(nextState),
+        clockSec,
+        state: compactStateForDebug(nextState),
+      });
+
       const prevState = currentState;
       const prevPlanA = planA;
       const prevStaged = stagedUpgrade;
@@ -1135,34 +1370,68 @@
           }
           alternatives = [];
         } else {
-          // Path B: Played Own Move.
-          const heroSeat = getEffectiveHeroSeat(prevState);
-          const prevWin =
-            prevPlanA && Number.isFinite(prevPlanA.win_prob)
-              ? prevPlanA.win_prob
-              : searchMeta.vVec && Number.isFinite(searchMeta.vVec[heroSeat])
-              ? searchMeta.vVec[heroSeat]
-              : null;
+          // Verify an action actually occurred before entering Path B; page reload/resync
+          // replays identical state with zero actions taken and must not show "Played: Custom move".
+          const marketChanged = (() => {
+            const pm = (prevState && prevState.market) || [];
+            const nm = (nextState && nextState.market) || [];
+            if (pm.length !== nm.length) return true;
+            for (let i = 0; i < pm.length; i++) {
+              const a = pm[i];
+              const b = nm[i];
+              if (Boolean(a) !== Boolean(b)) return true;
+              if (a && b && (a.type_arg !== b.type_arg || a.id !== b.id)) return true;
+            }
+            return false;
+          })();
+          const stateAdvanced =
+            Boolean(p.executedAction) ||
+            prevState.subphase !== nextState.subphase ||
+            (prevHeroP &&
+              nextHeroP &&
+              (nextHeroP.actions_remaining !== prevHeroP.actions_remaining ||
+                (nextHeroP.dismissed || []).length !== (prevHeroP.dismissed || []).length ||
+                (nextHeroP.grid || []).length !== (prevHeroP.grid || []).length ||
+                (nextHeroP.deck || []).length !== (prevHeroP.deck || []).length)) ||
+            marketChanged;
 
-          const label = inferPlayedMoveLabel(
-            prevState,
-            nextState,
-            playerNames,
-            p.executedAction
-          );
-          completedSteps = [];
-          playedMove = {
-            label,
-            deltaWinPp: null,
-            pendingDelta: prevWin !== null,
-          };
-          priorWinProb = prevWin;
-          winProbDimmed = prevWin !== null;
-          planA = null;
-          alternatives = [];
-          stagedUpgrade = null;
-          optimisticFromCache = false;
-          lastTransition = "path_b";
+          if (!stateAdvanced) {
+            playedMove = null;
+            winProbDimmed = false;
+            priorWinProb = null;
+            stagedUpgrade = null;
+            optimisticFromCache = false;
+            lastTransition = "resync";
+          } else {
+            // Path B: Played Own Move.
+            const heroSeat = getEffectiveHeroSeat(prevState);
+            const prevWin =
+              prevPlanA && Number.isFinite(prevPlanA.win_prob)
+                ? prevPlanA.win_prob
+                : searchMeta.vVec && Number.isFinite(searchMeta.vVec[heroSeat])
+                ? searchMeta.vVec[heroSeat]
+                : null;
+
+            const label = inferPlayedMoveLabel(
+              prevState,
+              nextState,
+              playerNames,
+              p.executedAction
+            );
+            completedSteps = [];
+            playedMove = {
+              label,
+              deltaWinPp: null,
+              pendingDelta: prevWin !== null,
+            };
+            priorWinProb = prevWin;
+            winProbDimmed = prevWin !== null;
+            planA = null;
+            alternatives = [];
+            stagedUpgrade = null;
+            optimisticFromCache = false;
+            lastTransition = "path_b";
+          }
         }
       }
 
@@ -1194,6 +1463,8 @@
           reqId: activeReqId,
           state: nextState,
           deepBudgetMs: effectiveDeepBudgetMs,
+          deepSearch: effectiveDeepBudgetMs > 0,
+          preset: effectiveDeepBudgetMs > 0 ? "regime-r4-hybrid-max" : undefined,
         });
       }
       emitChange();
@@ -1271,6 +1542,11 @@
         // Progress-only deep tick (no new candidates): advance progress without wiping planA.
         deepProgress = progress;
         deepDone = done;
+        if (Number.isFinite(msg.elapsedMs) && msg.elapsedMs > 0) {
+          searchMeta = Object.assign({}, searchMeta, {
+            elapsedMs: Number(msg.elapsedMs),
+          });
+        }
         if (done && deepState === "searching") {
           deepState = "settled";
         }
@@ -1339,6 +1615,20 @@
 
         status = isHeroTurn ? "active" : "opponent_turn";
         deepState = done || effectiveDeepBudgetMs === 0 ? "settled" : "searching";
+        if (done || effectiveDeepBudgetMs === 0) {
+          pushDebugEntry({
+            ts: Date.now(),
+            event: "search_settled",
+            reqId,
+            phase,
+            mode: searchMeta.mode,
+            elapsedMs: Math.round(searchMeta.elapsedMs),
+            totalRollouts: searchMeta.totalRollouts,
+            nnEvals: searchMeta.nnEvals,
+            vVec: searchMeta.vVec,
+            candidates: compactCandidatesForDebug(candidates),
+          });
+        }
         emitChange();
         return getViewModel();
       }
@@ -1402,15 +1692,35 @@
           else alternatives = nextAlts;
           deepState = done ? "settled" : "searching";
         } else {
-          // Rows 4, 5, 6: Different Step 1, >= 2.0 pp (or saturated EV >= 2.0) -> stage Plan B.
-          stagedUpgrade = buildStagedUpgrade(planB, mat);
-          const nextAlts = dedupeCandidates(candidates.slice(1), planA);
+          // Deep search found a materially better line (>= 2.0 pp or saturated EV >= 2.0):
+          // auto-promote Plan B cleanly in place and keep previous Plan A in alternatives.
+          const prevLockedPlanA = planA;
+          planA = planB;
+          stagedUpgrade = null;
+          const nextAlts = dedupeCandidates(
+            [prevLockedPlanA].concat(candidates.slice(1)),
+            planA
+          );
           if (alternativesOpen) pendingAlternatives = nextAlts;
           else alternatives = nextAlts;
-          deepState = "upgrade_ready";
+          deepState = done ? "settled" : "searching";
         }
       }
 
+      if (done) {
+        pushDebugEntry({
+          ts: Date.now(),
+          event: "search_settled",
+          reqId,
+          phase,
+          mode: searchMeta.mode,
+          elapsedMs: Math.round(searchMeta.elapsedMs),
+          totalRollouts: searchMeta.totalRollouts,
+          nnEvals: searchMeta.nnEvals,
+          vVec: searchMeta.vVec,
+          candidates: compactCandidatesForDebug(candidates),
+        });
+      }
       emitChange();
       return getViewModel();
     }
@@ -1420,6 +1730,12 @@
         return getViewModel();
       }
       const msg = error && error.message ? error.message : String(error || "Unknown search error");
+      pushDebugEntry({
+        ts: Date.now(),
+        event: "search_error",
+        reqId,
+        message: msg,
+      });
       if (/unknown card|unsupported|season/i.test(msg)) {
         cancelActiveSearchInternal();
         status = "unsupported";
@@ -1452,7 +1768,7 @@
         : pendingAlternatives || alternatives;
       alternatives = dedupeCandidates(pool, planA);
       pendingAlternatives = null;
-      deepState = "settled";
+      deepState = deepDone ? "settled" : "searching";
       emitChange();
       return getViewModel();
     }
@@ -1465,7 +1781,7 @@
       const pool = [dismissedCand].concat(pendingAlternatives || alternatives);
       alternatives = dedupeCandidates(pool, planA);
       pendingAlternatives = null;
-      deepState = "settled";
+      deepState = deepDone ? "settled" : "searching";
       emitChange();
       return getViewModel();
     }
@@ -1526,7 +1842,12 @@
     }
 
     function updateSettings(partial) {
-      settings = sanitizeSettings(Object.assign({}, settings, partial || {}));
+      const prevDeepSearch = settings.deepSearch;
+      const merged = Object.assign({}, settings, partial || {});
+      if (partial && typeof partial.deepSearch !== "boolean" && partial.deepBudgetMs !== undefined) {
+        delete merged.deepSearch;
+      }
+      settings = sanitizeSettings(merged);
       persistSettings();
       if (stagedUpgrade) {
         stagedUpgrade = Object.assign({}, stagedUpgrade, {
@@ -1537,12 +1858,61 @@
             !settings.boardHighlights,
         });
       }
+      if (
+        settings.deepSearch !== prevDeepSearch &&
+        currentState &&
+        computeIsHeroTurn(currentState) &&
+        (status === "active" || status === "calculating")
+      ) {
+        if (!settings.deepSearch) {
+          cancelActiveSearchInternal();
+          deepDone = true;
+          deepProgress = 1;
+          deepState = planA ? "settled" : "idle";
+        } else if (!isClockGuardActive()) {
+          cancelActiveSearchInternal();
+          reqCounter += 1;
+          activeReqId = reqCounter;
+          deepState = "searching";
+          deepProgress = 0;
+          deepDone = false;
+          if (onRequestSearch) {
+            onRequestSearch({
+              reqId: activeReqId,
+              state: currentState,
+              deepBudgetMs: DEEP_SEARCH_ANYTIME_BUDGET_MS,
+              deepSearch: true,
+              preset: "regime-r4-hybrid-max",
+            });
+          }
+        }
+      }
       emitChange();
       return Object.assign({}, settings);
     }
 
     function getSettings() {
       return Object.assign({}, settings);
+    }
+
+    function getDebugEntryCount() {
+      return debugRing.length;
+    }
+
+    function getDebugSnapshot(extra) {
+      return Object.assign(
+        {
+          version: "0.3.0",
+          exportedAt: new Date().toISOString(),
+          engineInfo,
+          settings: Object.assign({}, settings),
+          playerNames: playerNames.slice(),
+          mySeat,
+          currentState: currentState || null,
+          entries: debugRing.slice(),
+        },
+        extra && typeof extra === "object" ? extra : null
+      );
     }
 
     return {
@@ -1559,6 +1929,8 @@
       setAlternativesOpen,
       updateSettings,
       getSettings,
+      getDebugEntryCount,
+      getDebugSnapshot,
       getViewModel,
     };
   }
