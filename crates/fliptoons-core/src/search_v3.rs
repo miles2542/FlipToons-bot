@@ -290,6 +290,21 @@ impl SearchV3Config {
         }
     }
 
+    /// Anytime Hybrid-Deep preset combining best-per-player-count regimes:
+    /// R1-R3 W=32; R4+ 2P Flat TwoRound W=96, 3P Deep PUCT W=96 s=64, 4P Mid-PUCT W=48 s=16;
+    /// Final opp W=96; 120s anytime budget cap.
+    pub fn regime_split_r4_hybrid_deep() -> Self {
+        Self {
+            max_budget_ms: 120_000.0,
+            puct_worlds: 96,
+            puct_sims: 64,
+            regime2_mp_puct_worlds: 96,
+            regime2_mp_puct_sims: 64,
+            final_opp_worlds: 96,
+            ..Self::regime_split_r4_hybrid_max()
+        }
+    }
+
     /// Uncapped Deep-PUCT preset across ALL player counts (2P/3P/4P):
     /// R1-R3 W=32; R4+ 2P PUCT W=64 s=48, 3P PUCT W=64 s=48, 4P PUCT W=64 s=24; Final opp W=64.
     pub fn regime_split_r4_puct_all() -> Self {

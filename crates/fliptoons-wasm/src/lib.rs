@@ -1072,6 +1072,7 @@ fn preset_v3_config(name: &str) -> Option<SearchV3Config> {
     match name.to_ascii_lowercase().as_str() {
         "regime-r4-hybrid" => Some(SearchV3Config::regime_split_r4_hybrid()),
         "regime-r4-hybrid-max" => Some(SearchV3Config::regime_split_r4_hybrid_max()),
+        "regime-r4-hybrid-deep" => Some(SearchV3Config::regime_split_r4_hybrid_deep()),
         "regime-r4-puct-all" => Some(SearchV3Config::regime_split_r4_puct_all()),
         "regime-r4-teacher-max" => Some(SearchV3Config::regime_split_r4_teacher_max()),
         "regime-r4-2r-w64" => Some(SearchV3Config::regime_split_r4_2r_w64()),
