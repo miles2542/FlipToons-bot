@@ -295,6 +295,8 @@ pub(crate) fn parse_v3_preset(name: &str) -> Result<(&'static str, SearchV3Confi
         "regime-r4-puct-w64-s48" => Ok(("regime-r4-puct-w64-s48", SearchV3Config::regime_split_r4_puct_w64_s48())),
         "regime-r4-hybrid" => Ok(("regime-r4-hybrid", SearchV3Config::regime_split_r4_hybrid())),
         "regime-r4-hybrid-max" => Ok(("regime-r4-hybrid-max", SearchV3Config::regime_split_r4_hybrid_max())),
+        "regime-r4-puct-all" => Ok(("regime-r4-puct-all", SearchV3Config::regime_split_r4_puct_all())),
+        "regime-r4-teacher-max" => Ok(("regime-r4-teacher-max", SearchV3Config::regime_split_r4_teacher_max())),
         "fast" => Ok((
             "fast",
             SearchV3Config {

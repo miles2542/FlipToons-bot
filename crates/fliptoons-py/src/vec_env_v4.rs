@@ -1992,6 +1992,8 @@ fn parse_reanalyze_v4_preset(preset: &str) -> Result<SearchV3Config, String> {
         "regime-r4-puct-w64-s48" => Ok(SearchV3Config::regime_split_r4_puct_w64_s48()),
         "regime-r4-hybrid" => Ok(SearchV3Config::regime_split_r4_hybrid()),
         "regime-r4-hybrid-max" => Ok(SearchV3Config::regime_split_r4_hybrid_max()),
+        "regime-r4-puct-all" => Ok(SearchV3Config::regime_split_r4_puct_all()),
+        "regime-r4-teacher-max" => Ok(SearchV3Config::regime_split_r4_teacher_max()),
         "mid" => Ok(SearchV3Config {
             fast_budget_ms: 400.0,
             max_budget_ms: 2_500.0,

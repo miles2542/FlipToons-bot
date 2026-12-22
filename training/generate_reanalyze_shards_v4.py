@@ -14,6 +14,8 @@ import fliptoons_py
 VALID_PRESETS = (
     "regime-r4-hybrid",
     "regime-r4-hybrid-max",
+    "regime-r4-puct-all",
+    "regime-r4-teacher-max",
     "regime-r4-2r-w64",
     "regime-r4-2r-w96",
     "regime-r4-puct-w64-s48",

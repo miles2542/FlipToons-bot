@@ -17,8 +17,9 @@ use crate::rl::{
 use crate::rl_v4::{
     action_to_index_v4, encode_afterstate_observation_v4_into,
     encode_observation_v4_with_raccoon_into, fill_legal_action_mask_v4,
-    index_to_action_v4_with_raccoon, ObsV4, ACT_HORSE_KEEP_V4, ACT_MARKET_START_V4, ACT_PASS_V4,
-    ACT_RACCOON_CARD_START_V4, ACT_RACCOON_PILE_START_V4, NUM_ACTIONS_V4,
+    index_to_action_v4_with_raccoon, ObsV4, ACT_GRID_TARGET_START_V4, ACT_HORSE_KEEP_V4,
+    ACT_MARKET_START_V4, ACT_PASS_V4, ACT_RACCOON_CARD_START_V4, ACT_RACCOON_PILE_START_V4,
+    NUM_ACTIONS_V4,
 };
 use crate::rng::{splitmix64, SplitRng, Xoshiro256PlusPlus};
 use crate::search::{
@@ -81,10 +82,15 @@ pub struct SearchV3Config {
     pub regime1_worlds: u32,
     pub regime1_opp_branch: usize,
     pub regime2_2p_worlds: u32,
+    pub regime2_2p_use_puct: bool,
+    pub regime2_2p_puct_worlds: u32,
+    pub regime2_2p_puct_sims: u32,
     pub regime2_3p_use_puct: bool,
     pub regime2_4p_use_puct: bool,
     pub regime2_mp_puct_worlds: u32,
     pub regime2_mp_puct_sims: u32,
+    pub regime2_4p_puct_worlds: u32,
+    pub regime2_4p_puct_sims: u32,
     pub final_opp_worlds: u32,
 }
 
@@ -116,10 +122,15 @@ impl Default for SearchV3Config {
             regime1_worlds: 16,
             regime1_opp_branch: 3,
             regime2_2p_worlds: 48,
+            regime2_2p_use_puct: false,
+            regime2_2p_puct_worlds: 0,
+            regime2_2p_puct_sims: 0,
             regime2_3p_use_puct: true,
             regime2_4p_use_puct: true,
             regime2_mp_puct_worlds: 32,
             regime2_mp_puct_sims: 16,
+            regime2_4p_puct_worlds: 0,
+            regime2_4p_puct_sims: 0,
             final_opp_worlds: 0,
         }
     }
@@ -257,7 +268,7 @@ impl SearchV3Config {
     }
 
     /// Max-Potential Hybrid Regime-Split preset (13-15s WASM anytime target):
-    /// R1-R3 W=32; R4+ 2P Flat TwoRound W=96, 3P Deep PUCT W=64 s=48, 4P Flat TwoRound W=96;
+    /// R1-R3 W=32; R4+ 2P Flat TwoRound W=96, 3P Deep PUCT W=64 s=48, 4P Mid-PUCT W=48 s=16;
     /// Final opp W=64.
     pub fn regime_split_r4_hybrid_max() -> Self {
         Self {
@@ -269,10 +280,63 @@ impl SearchV3Config {
             regime1_worlds: 32,
             regime2_2p_worlds: 96,
             regime2_3p_use_puct: true,
-            regime2_4p_use_puct: false,
+            regime2_4p_use_puct: true,
             regime2_mp_puct_worlds: 64,
             regime2_mp_puct_sims: 48,
+            regime2_4p_puct_worlds: 48,
+            regime2_4p_puct_sims: 16,
             final_opp_worlds: 64,
+            ..Self::regime_split_r4_w48()
+        }
+    }
+
+    /// Uncapped Deep-PUCT preset across ALL player counts (2P/3P/4P):
+    /// R1-R3 W=32; R4+ 2P PUCT W=64 s=48, 3P PUCT W=64 s=48, 4P PUCT W=64 s=24; Final opp W=64.
+    pub fn regime_split_r4_puct_all() -> Self {
+        Self {
+            max_budget_ms: 120_000.0,
+            fast_worlds: 32,
+            max_deep_worlds: 96,
+            puct_worlds: 64,
+            puct_sims: 48,
+            regime1_worlds: 32,
+            regime2_2p_worlds: 96,
+            regime2_2p_use_puct: true,
+            regime2_2p_puct_worlds: 64,
+            regime2_2p_puct_sims: 48,
+            regime2_3p_use_puct: true,
+            regime2_4p_use_puct: true,
+            regime2_mp_puct_worlds: 64,
+            regime2_mp_puct_sims: 48,
+            regime2_4p_puct_worlds: 64,
+            regime2_4p_puct_sims: 24,
+            final_opp_worlds: 64,
+            ..Self::regime_split_r4_w48()
+        }
+    }
+
+    /// Uncapped Teacher-Max / Deep Search On preset across ALL player counts (2P/3P/4P):
+    /// R1-R2 W=48; R3+ 2P PUCT W=96 s=64, 3P PUCT W=96 s=64, 4P PUCT W=64 s=32; Final opp W=96.
+    pub fn regime_split_r4_teacher_max() -> Self {
+        Self {
+            max_budget_ms: 120_000.0,
+            deep_min_round: 3,
+            fast_worlds: 32,
+            max_deep_worlds: 128,
+            puct_worlds: 96,
+            puct_sims: 64,
+            regime1_worlds: 48,
+            regime2_2p_worlds: 128,
+            regime2_2p_use_puct: true,
+            regime2_2p_puct_worlds: 96,
+            regime2_2p_puct_sims: 64,
+            regime2_3p_use_puct: true,
+            regime2_4p_use_puct: true,
+            regime2_mp_puct_worlds: 96,
+            regime2_mp_puct_sims: 64,
+            regime2_4p_puct_worlds: 64,
+            regime2_4p_puct_sims: 32,
+            final_opp_worlds: 96,
             ..Self::regime_split_r4_w48()
         }
     }
@@ -281,6 +345,7 @@ impl SearchV3Config {
     pub fn allows_deep(&self) -> bool {
         let has_deep_work = if self.regime_split {
             self.regime2_2p_worlds > 0
+                || (self.regime2_2p_puct_worlds > 0 && self.regime2_2p_puct_sims > 0)
                 || (self.regime2_mp_puct_worlds > 0 && self.regime2_mp_puct_sims > 0)
                 || self.final_opp_worlds > 0
         } else {
@@ -532,6 +597,21 @@ fn select_top_b_actions_v4(
     }
 
     if !is_special_subphase(rl.game.subphase) {
+        let mut best_dismiss: Option<(usize, f32)> = None;
+        for aid in ACT_GRID_TARGET_START_V4..(ACT_GRID_TARGET_START_V4 + NUM_CARDS) {
+            if mask[aid] {
+                let p = probs[aid];
+                if best_dismiss.map_or(true, |(_, bp)| p > bp) {
+                    best_dismiss = Some((aid, p));
+                }
+            }
+        }
+        if let Some((aid, p)) = best_dismiss {
+            if !chosen.iter().any(|&(a, _)| a == aid) {
+                chosen.push((aid, p));
+            }
+        }
+
         for slot in 0..rl.game.market_slot_count() {
             let aid = ACT_MARKET_START_V4 + slot;
             if aid < NUM_ACTIONS_V4 && mask[aid] {
@@ -3714,6 +3794,7 @@ impl SearchSessionV3 {
     #[inline]
     fn regime2_uses_puct(&self) -> bool {
         match self.num_players {
+            2 => self.config.regime2_2p_use_puct,
             3 => self.config.regime2_3p_use_puct,
             4.. => self.config.regime2_4p_use_puct,
             _ => false,
@@ -3727,8 +3808,7 @@ impl SearchSessionV3 {
             SearchRegime::Regime2MidLate => {
                 self.config.max_budget_ms > self.config.fast_budget_ms
                     && if self.regime2_uses_puct() {
-                        self.config.regime2_mp_puct_worlds > 0
-                            && self.config.regime2_mp_puct_sims > 0
+                        self.effective_puct_worlds() > 0 && self.effective_puct_sims() > 0
                     } else {
                         self.config.regime2_2p_worlds > 0
                     }
@@ -3756,7 +3836,15 @@ impl SearchSessionV3 {
     #[inline]
     fn effective_puct_worlds(&self) -> u32 {
         match self.regime {
-            SearchRegime::Regime2MidLate => self.config.regime2_mp_puct_worlds,
+            SearchRegime::Regime2MidLate => {
+                if self.num_players == 2 && self.config.regime2_2p_puct_worlds > 0 {
+                    self.config.regime2_2p_puct_worlds
+                } else if self.num_players >= 4 && self.config.regime2_4p_puct_worlds > 0 {
+                    self.config.regime2_4p_puct_worlds
+                } else {
+                    self.config.regime2_mp_puct_worlds
+                }
+            }
             _ => self.config.puct_worlds,
         }
     }
@@ -3764,7 +3852,15 @@ impl SearchSessionV3 {
     #[inline]
     fn effective_puct_sims(&self) -> u32 {
         match self.regime {
-            SearchRegime::Regime2MidLate => self.config.regime2_mp_puct_sims,
+            SearchRegime::Regime2MidLate => {
+                if self.num_players == 2 && self.config.regime2_2p_puct_sims > 0 {
+                    self.config.regime2_2p_puct_sims
+                } else if self.num_players >= 4 && self.config.regime2_4p_puct_sims > 0 {
+                    self.config.regime2_4p_puct_sims
+                } else {
+                    self.config.regime2_mp_puct_sims
+                }
+            }
             _ => self.config.puct_sims,
         }
     }
@@ -7724,6 +7820,13 @@ mod tests {
             SearchV3Config::regime_split_r4_hybrid_max(),
         ] {
             let mut cfg = base_cfg;
+            let expect_4p_puct = base_cfg.regime2_4p_use_puct;
+            if expect_4p_puct {
+                assert_eq!(base_cfg.regime2_4p_puct_worlds, 48);
+                assert_eq!(base_cfg.regime2_4p_puct_sims, 16);
+                cfg.regime2_4p_puct_worlds = 2;
+                cfg.regime2_4p_puct_sims = 4;
+            }
             cfg.fast_worlds = 2;
             cfg.regime1_worlds = 2;
             cfg.regime2_2p_worlds = 4;
@@ -7748,15 +7851,83 @@ mod tests {
             st_4p.round = 4;
             let mut s4 = SearchSessionV3::new_v4(&st_4p, &reg, &net, cfg, 9203);
             assert_eq!(s4.regime(), SearchRegime::Regime2MidLate);
-            assert!(!s4.use_puct_deep());
+            assert_eq!(s4.use_puct_deep(), expect_4p_puct);
             while !s4.is_done() {
                 s4.step_unit_v4(&reg, &net);
             }
-            assert!(s4.puct_ensemble_v4.is_none());
+            assert_eq!(s4.puct_ensemble_v4.is_some(), expect_4p_puct);
             assert!(s4.deep_worlds_done() > 0);
             let adv_4p = s4.snapshot();
             assert!(st_4p.is_action_legal(&reg, adv_4p.candidates[0].actions[0]).is_ok());
         }
+    }
+
+    #[test]
+    fn ftn4_search_puct_all_and_dismiss_protection() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v4(40411, 1);
+
+        // 1. Verify regime_split_r4_puct_all and regime_split_r4_teacher_max route 2P/3P/4P to PUCT.
+        for base_cfg in [
+            SearchV3Config::regime_split_r4_puct_all(),
+            SearchV3Config::regime_split_r4_teacher_max(),
+        ] {
+            let mut cfg = base_cfg;
+            cfg.fast_worlds = 2;
+            cfg.regime1_worlds = 2;
+            cfg.regime2_2p_puct_worlds = 2;
+            cfg.regime2_2p_puct_sims = 4;
+            cfg.regime2_mp_puct_worlds = 2;
+            cfg.regime2_mp_puct_sims = 4;
+            cfg.regime2_4p_puct_worlds = 2;
+            cfg.regime2_4p_puct_sims = 4;
+            cfg.final_opp_worlds = 2;
+
+            for (np, seed) in [(2u8, 8401u64), (3u8, 8402u64), (4u8, 8403u64)] {
+                let mut st = advance_to_market_season(&reg, Season::Combined, np, seed);
+                st.round = 4;
+                let mut sess = SearchSessionV3::new_v4(&st, &reg, &net, cfg, seed + 100);
+                assert_eq!(sess.regime(), SearchRegime::Regime2MidLate);
+                assert!(sess.use_puct_deep());
+                while !sess.is_done() {
+                    sess.step_unit_v4(&reg, &net);
+                }
+                assert!(sess.puct_ensemble_v4.is_some());
+                let adv = sess.snapshot();
+                assert!(st.is_action_legal(&reg, adv.candidates[0].actions[0]).is_ok());
+            }
+        }
+
+        // 2. Verify top-1 legal Dismiss survives select_top_b_actions_v4 even when 5 hires dominate probs.
+        let mut st = advance_to_market_season(&reg, Season::Combined, 2, 8409);
+        let hero = st.active_player as usize;
+        st.players[hero].spendable_fame = 30;
+        let rl = RlState::new(st);
+        let mut mask = [false; NUM_ACTIONS_V4];
+        fill_legal_action_mask_v4(&rl.game, None, &reg, &mut mask);
+        let mut probs = [0.0f32; NUM_ACTIONS_V4];
+        for slot in 0..7 {
+            if mask[ACT_MARKET_START_V4 + slot] {
+                probs[ACT_MARKET_START_V4 + slot] = 0.19 - (slot as f32) * 0.01;
+            }
+        }
+        let mut best_dismiss_aid = None;
+        for aid in ACT_GRID_TARGET_START_V4..(ACT_GRID_TARGET_START_V4 + NUM_CARDS) {
+            if mask[aid] {
+                if best_dismiss_aid.is_none() {
+                    probs[aid] = 0.002;
+                    best_dismiss_aid = Some(aid);
+                } else {
+                    probs[aid] = 0.0005;
+                }
+            }
+        }
+        let best_dismiss_aid = best_dismiss_aid.expect("expected at least one legal dismiss");
+        let chosen = select_top_b_actions_v4(&rl, &probs, &mask);
+        assert!(
+            chosen.iter().any(|&(a, _)| a == best_dismiss_aid),
+            "top-1 legal Dismiss must be protected in select_top_b_actions_v4"
+        );
     }
 
     #[test]
