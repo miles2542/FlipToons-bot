@@ -1464,7 +1464,7 @@
           state: nextState,
           deepBudgetMs: effectiveDeepBudgetMs,
           deepSearch: effectiveDeepBudgetMs > 0,
-          preset: effectiveDeepBudgetMs > 0 ? "regime-r4-hybrid-max" : undefined,
+          preset: effectiveDeepBudgetMs > 0 ? "regime-r4-hybrid-deep" : undefined,
         });
       }
       emitChange();
@@ -1882,7 +1882,7 @@
               state: currentState,
               deepBudgetMs: DEEP_SEARCH_ANYTIME_BUDGET_MS,
               deepSearch: true,
-              preset: "regime-r4-hybrid-max",
+              preset: "regime-r4-hybrid-deep",
             });
           }
         }
