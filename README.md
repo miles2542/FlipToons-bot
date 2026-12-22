@@ -2,15 +2,15 @@
 
 Read-only, zero-GPU, local **SIMD128 WebAssembly** Expectimax + Neural Network advisor for **FlipToons** on Board Game Arena (BGA). Runs entirely inside a Manifest V3 browser extension Web Worker — no server, no Python runtime, no GPU, and no external network requests.
 
-- **Season 2 live now** (2P, 3P, 4P+); Season 1 and Combined support in progress.
-- **Pure-Rust rules engine** (`fliptoons-core`) with 100% parity verified against real BGA game captures (~3.4M Flips/sec).
-- **Neural Network + Search:** 326K-param `f16` attention + ResMLP policy/value network (`FTN2` format, ~652 KB embedded in WASM) paired with policy-guided Expectimax and an exact Final-Market-Turn solver.
+- **All modes supported:** Season 1, Season 2, and Combined (2P, 3P, 4P+).
+- **Pure-Rust rules engine** (`fliptoons-core`) verified against real BGA game captures (~3.4M Flips/sec).
+- **Neural Network + Anytime Search:** 887K-param `f16` attention + ResMLP policy/value network (`FTN4` format, ~1.77 MB embedded in WASM) paired with regime-split anytime search (`Deep search: On | Off`, progressive `+2`-world streaming) and an exact Final-Market-Turn solver.
 
 ## Fair Play Invariant
 
 This project is strictly a **passive, read-only observer**. It never clicks DOM elements, submits forms, dispatches synthetic events, or calls BGA action endpoints (`bgaPerformAction`, `ajaxcall`, `fetch`, `XMLHttpRequest`, `WebSocket`, `sendBeacon`).
 
-The invariant is mechanically enforced in CI and locally by `tools/extension_safety_check.py`, which lexes JS sources under `extension/` (stripping comments without masking strings), rejects all forbidden action/network/DOM-mutation APIs, validates MV3 + Firefox Gecko metadata, and enforces the `< 2 MB` bundle budget.
+The invariant is mechanically enforced in CI and locally by `tools/extension_safety_check.py`, which lexes JS sources under `extension/` (stripping comments without masking strings), rejects all forbidden action/network/DOM-mutation APIs, validates MV3 + Firefox Gecko metadata, and enforces the bundle size cap (`~3.1 MB` current unpacked size).
 
 ## Repository Layout
 
