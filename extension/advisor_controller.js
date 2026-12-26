@@ -13,12 +13,14 @@
   "use strict";
 
   const SETTINGS_STORAGE_KEY = "ft_advisor_settings_v1";
+  const RECENT_GAMES_STORAGE_KEY = "ft_advisor_recent_games_v1";
   const MARKET_PRICES_5 = Object.freeze([3, 4, 7, 10, 15]);
   const MARKET_PRICES_7 = Object.freeze([3, 3, 4, 7, 10, 15, 15]);
   const MARKET_PRICES = MARKET_PRICES_5;
   const SUPPORTED_SEASONS = new Set(["s1", "s2", "combined"]);
   const MAX_DEBUG_ENTRIES = 80;
   const VALID_OPPONENT_MODES = new Set(["outlook", "best", "autofold"]);
+  const VALID_RECENT_GAME_LIMITS = new Set([3, 5, 10]);
   const DEEP_SEARCH_ANYTIME_BUDGET_MS = 120000;
   const TRIGGERED_SUBSTEP_KINDS = new Set([
     "crow_hire",
@@ -28,7 +30,9 @@
   ]);
   const CLOCK_PRESSURE_THRESHOLD_SEC = 10;
   const MATERIALITY_WIN_PP = 2.0;
+  const MATERIALITY_SETTLED_WIN_PP = 0.5;
   const MATERIALITY_FLIP_EV = 2.0;
+  const MATERIALITY_SETTLED_FLIP_EV = 0.5;
   const SATURATED_WIN_LOW = 0.05;
   const SATURATED_WIN_HIGH = 0.95;
 
@@ -38,6 +42,7 @@
     deepSearch: true,
     deepBudgetMs: DEEP_SEARCH_ANYTIME_BUDGET_MS,
     followSeat: null,
+    recentGamesLimit: 3,
   });
 
   const UNSUPPORTED_MESSAGE =
@@ -163,6 +168,12 @@
     } else if (Number.isInteger(Number(raw.followSeat)) && Number(raw.followSeat) >= 0) {
       out.followSeat = Number(raw.followSeat);
     }
+    if (raw.recentGamesLimit !== undefined && raw.recentGamesLimit !== null) {
+      const lim = Number(raw.recentGamesLimit);
+      if (VALID_RECENT_GAME_LIMITS.has(lim)) {
+        out.recentGamesLimit = lim;
+      }
+    }
     return out;
   }
 
@@ -244,7 +255,15 @@
     return false;
   }
 
-  function evaluateMateriality(planA, planB, refPlanA) {
+  function evaluateMateriality(planA, planB, refPlanA, opts) {
+    const options = opts || {};
+    const winThresholdPp = Number.isFinite(options.winThresholdPp)
+      ? Number(options.winThresholdPp)
+      : MATERIALITY_WIN_PP;
+    const evThreshold = Number.isFinite(options.evThreshold)
+      ? Number(options.evThreshold)
+      : MATERIALITY_FLIP_EV;
+    const exactPmf = Boolean(options.exactPmf);
     const baseline = refPlanA || planA;
     if (!baseline || !planB) {
       return {
@@ -273,8 +292,8 @@
     const isSaturated =
       !hasValidWin || baseWin < SATURATED_WIN_LOW || baseWin > SATURATED_WIN_HIGH;
 
-    const winPass = hasValidWin && deltaWinPp >= MATERIALITY_WIN_PP;
-    const evPass = isSaturated && deltaFlipEv >= MATERIALITY_FLIP_EV;
+    const winPass = hasValidWin && (exactPmf ? deltaWinPp > 0 : deltaWinPp >= winThresholdPp);
+    const evPass = isSaturated && (exactPmf ? deltaFlipEv > 0 : deltaFlipEv >= evThreshold);
 
     return {
       isMaterial: winPass || evPass,
@@ -283,6 +302,178 @@
       isSaturated,
       metric: winPass ? "win_prob" : evPass ? "flip_ev" : "win_prob",
     };
+  }
+
+  function titleCaseSource(src) {
+    if (!src || typeof src !== "string") return "";
+    const lower = src.trim().toLowerCase();
+    return lower ? lower.charAt(0).toUpperCase() + lower.slice(1) : "";
+  }
+
+  function buildForcedPlan(forcedPrompt, state) {
+    if (!forcedPrompt || typeof forcedPrompt !== "object") return null;
+    const players = state && Array.isArray(state.players) ? state.players : [];
+    const seat = Number.isInteger(forcedPrompt.activeSeat)
+      ? forcedPrompt.activeSeat
+      : state && Number.isInteger(state.active_player)
+      ? state.active_player
+      : 0;
+    const grid = players[seat] && Array.isArray(players[seat].grid) ? players[seat].grid : [];
+
+    if (forcedPrompt.kind === "forced_dismiss" && Array.isArray(forcedPrompt.targets) && forcedPrompt.targets.length === 1) {
+      const t = forcedPrompt.targets[0];
+      const gridMatch =
+        (t.cardId !== null && t.cardId !== undefined
+          ? grid.find((g) => g && g.id === t.cardId)
+          : null) || (t.bgaSlot !== null && t.bgaSlot !== undefined ? findGridCard(grid, t.bgaSlot, null) : null);
+      const typeArg = t.typeArg ?? (gridMatch ? gridMatch.type_arg : null);
+      const cardName = cardNameFor(typeArg, null);
+      const srcLabel = titleCaseSource(forcedPrompt.source);
+      const action = {
+        kind: "target_dismiss",
+        verb: "Dismiss",
+        cardName,
+        cardId: t.cardId ?? (gridMatch ? gridMatch.id : null),
+        bgaSlot: t.bgaSlot ?? (gridMatch ? gridMatch.bga_slot : null),
+        depth: gridMatch ? gridMatch.depth : null,
+        cost: null,
+        costLabel: null,
+        isFree: true,
+        isSubstep: false,
+        isForced: true,
+        label: `Dismiss ${cardName}`,
+        subline: srcLabel ? `Forced · ${srcLabel}` : "Forced After-Market dismiss",
+        stepIndex: 1,
+        stepNumber: 1,
+      };
+      return {
+        raw: null,
+        actions: [action],
+        summary: action.label,
+        winProb: null,
+        deltaWinPp: null,
+        score: null,
+        logPrior: null,
+        rollouts: 0,
+        truncatedAtReveal: false,
+        flipEv: null,
+        canHighlight: action.cardId !== null || action.bgaSlot !== null,
+      };
+    }
+
+    if (forcedPrompt.kind === "forced_dismiss_choice" && Array.isArray(forcedPrompt.targets) && forcedPrompt.targets.length > 1) {
+      const srcLabel = titleCaseSource(forcedPrompt.source) || "After-Market";
+      const names = forcedPrompt.targets.map((t) => cardNameFor(t.typeArg, null));
+      const uniqueNames = Array.from(new Set(names));
+      const action = {
+        kind: "forced_prompt",
+        verb: "Dismiss",
+        cardName: null,
+        cardId: null,
+        bgaSlot: null,
+        depth: null,
+        cost: null,
+        costLabel: null,
+        isFree: true,
+        isSubstep: false,
+        isForced: true,
+        label: `${srcLabel} tie — pick 1 to dismiss`,
+        subline: uniqueNames.join(" or "),
+        stepIndex: 1,
+        stepNumber: 1,
+      };
+      return {
+        raw: null,
+        actions: [action],
+        summary: action.label,
+        winProb: null,
+        deltaWinPp: null,
+        score: null,
+        logPrior: null,
+        rollouts: 0,
+        truncatedAtReveal: false,
+        flipEv: null,
+        canHighlight: false,
+      };
+    }
+
+    if (forcedPrompt.kind === "choose_trigger") {
+      const opts = Array.isArray(forcedPrompt.options) && forcedPrompt.options.length > 0
+        ? forcedPrompt.options.map(titleCaseSource).filter(Boolean).join(" · ")
+        : "After-Market abilities";
+      const action = {
+        kind: "forced_prompt",
+        verb: "Choose",
+        cardName: null,
+        cardId: null,
+        bgaSlot: null,
+        depth: null,
+        cost: null,
+        costLabel: null,
+        isFree: true,
+        isSubstep: false,
+        isForced: true,
+        label: "Choose trigger order in top bar",
+        subline: opts,
+        stepIndex: 1,
+        stepNumber: 1,
+      };
+      return {
+        raw: null,
+        actions: [action],
+        summary: action.label,
+        winProb: null,
+        deltaWinPp: null,
+        score: null,
+        logPrior: null,
+        rollouts: 0,
+        truncatedAtReveal: false,
+        flipEv: null,
+        canHighlight: false,
+      };
+    }
+
+    return null;
+  }
+
+  function extractTableIdFromUrl(url) {
+    if (!url || typeof url !== "string") return null;
+    const m = url.match(/[?&]table=(\d+)/i);
+    return m ? m[1] : null;
+  }
+
+  function formatSeasonShort(season) {
+    if (season === "combined") return "S1+S2";
+    if (season === "s1") return "S1";
+    if (season === "s2") return "S2";
+    return season ? String(season).toUpperCase() : "?";
+  }
+
+  function formatLocalClock(isoStr) {
+    try {
+      const d = isoStr ? new Date(isoStr) : new Date();
+      if (Number.isNaN(d.getTime())) return "";
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      return `${hh}:${mm}`;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function formatRecentGameLabel(meta) {
+    if (!meta || typeof meta !== "object") return "Saved game";
+    const sTag = formatSeasonShort(meta.season);
+    const pCount = Number.isInteger(meta.playerCount) && meta.playerCount > 0 ? `${meta.playerCount}P` : "";
+    const opps = Array.isArray(meta.opponents) && meta.opponents.length > 0
+      ? `vs ${meta.opponents.join(", ")}`
+      : "";
+    const rTag = Number.isInteger(meta.round) && meta.round > 0 ? `R${meta.round}` : "";
+    const tTag = formatLocalClock(meta.savedAt);
+    const idTag = meta.tableId ? `#${meta.tableId.slice(-4)}` : "";
+    return [sTag, [pCount, opps].filter(Boolean).join(" "), rTag, tTag, idTag]
+      .filter((x) => x && x.length > 0)
+      .join(" · ");
   }
 
   function findGridCard(grid, bgaSlot, depth) {
@@ -928,6 +1119,7 @@
     let pinnedAltIndex = null; // number | null
 
     let stagedUpgrade = null; // { candidate, deltaWinPp, deltaFlipEv, metric, isMultiSelect, suppressBoardBadge, collidesWithPlanAStep2, expandedStrip, label }
+    let forcedPrompt = null; // { kind, source, activeSeat, targets?, options? } | null
     let deepState = "idle"; // "idle" | "searching" | "settled" | "upgrade_ready"
     let deepProgress = 0;
     let deepDone = true;
@@ -1097,21 +1289,24 @@
       const effectiveDeepBudgetMs = computeEffectiveDeepBudgetMs(isHeroTurn);
 
       const formattedPlanA = formatCandidate(planA, currentState, playerNames, null);
+      const forcedPlan = status === "forced_action" ? buildForcedPlan(forcedPrompt, currentState) : null;
       const baseWin = formattedPlanA ? formattedPlanA.winProb : null;
-      const formattedAlts = alternatives.map((c) =>
-        formatCandidate(c, currentState, playerNames, baseWin)
-      );
+      const formattedAlts = forcedPlan
+        ? []
+        : alternatives.map((c) => formatCandidate(c, currentState, playerNames, baseWin));
 
-      let displayedPlan = formattedPlanA;
-      if (hoveredAltIndex === "staged" && stagedUpgrade) {
+      let displayedPlan = forcedPlan || formattedPlanA;
+      if (!forcedPlan && hoveredAltIndex === "staged" && stagedUpgrade) {
         displayedPlan = formatCandidate(stagedUpgrade.candidate, currentState, playerNames, baseWin);
       } else if (
+        !forcedPlan &&
         typeof hoveredAltIndex === "number" &&
         hoveredAltIndex >= 0 &&
         hoveredAltIndex < formattedAlts.length
       ) {
         displayedPlan = formattedAlts[hoveredAltIndex];
       } else if (
+        !forcedPlan &&
         typeof pinnedAltIndex === "number" &&
         pinnedAltIndex >= 0 &&
         pinnedAltIndex < formattedAlts.length
@@ -1125,16 +1320,19 @@
           : null;
       const activeWinProb = winProbDimmed
         ? priorWinProb
+        : forcedPlan
+        ? heroWinFromV
         : isHeroTurn && displayedPlan
         ? displayedPlan.winProb
         : heroWinFromV;
 
-      const highlightsActive =
-        isHeroTurn &&
-        settings.boardHighlights &&
-        (status === "active" || status === "calculating") &&
-        displayedPlan !== null &&
-        displayedPlan.actions.length > 0;
+      const highlightsActive = forcedPlan
+        ? Boolean(settings.boardHighlights && forcedPlan.canHighlight && forcedPlan.actions.length > 0)
+        : isHeroTurn &&
+          settings.boardHighlights &&
+          (status === "active" || status === "calculating") &&
+          displayedPlan !== null &&
+          displayedPlan.actions.length > 0;
 
       const showOrStep =
         highlightsActive &&
@@ -1271,6 +1469,7 @@
 
       unsupportedReason = null;
       errorMessage = null;
+      forcedPrompt = null;
 
       pushDebugEntry({
         ts: Date.now(),
@@ -1522,6 +1721,7 @@
       deepDone = true;
 
       if (stateName === "gameEnd" || stateName === "beforeGameEnd") {
+        forcedPrompt = null;
         status = "game_end";
         planA = null;
         alternatives = [];
@@ -1529,7 +1729,25 @@
         playedMove = null;
         winProbDimmed = false;
       } else if (status !== "unsupported") {
-        status = "waiting";
+        const nextForced = p.forcedPrompt && typeof p.forcedPrompt === "object" ? p.forcedPrompt : null;
+        const heroSeat = getEffectiveHeroSeat(currentState);
+        const forcedIsHero =
+          nextForced !== null &&
+          (nextForced.activeSeat === null ||
+            nextForced.activeSeat === undefined ||
+            nextForced.activeSeat === heroSeat);
+        if (forcedIsHero) {
+          forcedPrompt = nextForced;
+          status = "forced_action";
+          planA = null;
+          alternatives = [];
+          completedSteps = [];
+          playedMove = null;
+          winProbDimmed = false;
+        } else {
+          forcedPrompt = null;
+          status = "waiting";
+        }
       }
 
       emitChange();
@@ -1684,7 +1902,12 @@
         else alternatives = nextAlts;
         deepState = done ? "settled" : "searching";
       } else {
-        const mat = evaluateMateriality(planA, planB, refPlanA);
+        const isExactPmf = searchMeta.mode === "final_market_exact_pmf";
+        const mat = evaluateMateriality(planA, planB, refPlanA, {
+          winThresholdPp: done ? MATERIALITY_SETTLED_WIN_PP : MATERIALITY_WIN_PP,
+          evThreshold: done ? MATERIALITY_SETTLED_FLIP_EV : MATERIALITY_FLIP_EV,
+          exactPmf: done && isExactPmf,
+        });
         if (refPlanA) {
           // Silently refresh locked Plan A's deep metrics without changing its sequence.
           planA = Object.assign({}, planA, {
@@ -1860,6 +2083,9 @@
       }
       settings = sanitizeSettings(merged);
       persistSettings();
+      if (partial && partial.recentGamesLimit !== undefined) {
+        trimRecentGames(settings.recentGamesLimit);
+      }
       if (stagedUpgrade) {
         stagedUpgrade = Object.assign({}, stagedUpgrade, {
           expandedStrip: !settings.boardHighlights,
@@ -1910,10 +2136,42 @@
       return debugRing.length;
     }
 
+    function loadRecentGames() {
+      try {
+        const raw = storage.getItem(RECENT_GAMES_STORAGE_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (_) {
+        return [];
+      }
+    }
+
+    function writeRecentGames(list) {
+      const items = Array.isArray(list) ? list.slice() : [];
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          storage.setItem(RECENT_GAMES_STORAGE_KEY, JSON.stringify(items));
+          return;
+        } catch (_) {
+          if (items.length <= 1) return;
+          items.pop();
+        }
+      }
+    }
+
+    function trimRecentGames(limit) {
+      const maxKeep = VALID_RECENT_GAME_LIMITS.has(limit) ? limit : 3;
+      const list = loadRecentGames();
+      if (list.length > maxKeep) {
+        writeRecentGames(list.slice(0, maxKeep));
+      }
+    }
+
     function getDebugSnapshot(extra) {
       return Object.assign(
         {
-          version: "0.3.3",
+          version: "0.3.4",
           exportedAt: new Date().toISOString(),
           engineInfo,
           settings: Object.assign({}, settings),
@@ -1924,6 +2182,50 @@
         },
         extra && typeof extra === "object" ? extra : null
       );
+    }
+
+    function saveRecentGame(extra) {
+      if (!currentState && debugRing.length === 0) return null;
+      const snapshot = getDebugSnapshot(extra);
+      const tableUrl = snapshot.tableUrl || null;
+      const tableId = extractTableIdFromUrl(tableUrl) || (tableUrl ? String(tableUrl) : "unknown");
+      const heroSeat = getEffectiveHeroSeat(currentState);
+      const names = Array.isArray(playerNames) ? playerNames : [];
+      const playerCount =
+        currentState && Array.isArray(currentState.players) && currentState.players.length > 0
+          ? currentState.players.length
+          : names.length;
+      const opponents = [];
+      for (let i = 0; i < names.length; i++) {
+        if (i === heroSeat) continue;
+        if (names[i]) opponents.push(names[i]);
+      }
+      const record = {
+        tableId,
+        tableUrl,
+        savedAt: snapshot.exportedAt,
+        season: currentState ? currentState.season || null : null,
+        playerCount,
+        opponents,
+        round: currentState && Number.isInteger(currentState.round) ? currentState.round : null,
+        label: "",
+        snapshot,
+      };
+      record.label = formatRecentGameLabel(record);
+      const list = loadRecentGames().filter((g) => g && g.tableId !== tableId);
+      list.unshift(record);
+      const maxKeep = VALID_RECENT_GAME_LIMITS.has(settings.recentGamesLimit)
+        ? settings.recentGamesLimit
+        : 3;
+      writeRecentGames(list.slice(0, maxKeep));
+      return record;
+    }
+
+    function getRecentGames() {
+      const maxKeep = VALID_RECENT_GAME_LIMITS.has(settings.recentGamesLimit)
+        ? settings.recentGamesLimit
+        : 3;
+      return loadRecentGames().slice(0, maxKeep);
     }
 
     return {
@@ -1942,6 +2244,8 @@
       getSettings,
       getDebugEntryCount,
       getDebugSnapshot,
+      saveRecentGame,
+      getRecentGames,
       getViewModel,
     };
   }

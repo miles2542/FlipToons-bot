@@ -344,7 +344,181 @@ function runTrackerUnitRegressions(wb) {
       `expected WASM never to recommend excluded card, got ${JSON.stringify(rec.action)}`
     );
   }
-  console.log("TRACKER_REGRESSIONS_PASS: 6/6 passed");
+  // 7) Forced VULTURE single-target dismiss -> forcedPrompt + controller forced_action + highlight.
+  const isVultureDec = t1.applyStateEvent("playerPerformAction", {
+    active_player: "300",
+    args: {
+      action: {
+        type: "DismissAction",
+        source: "VULTURE",
+        actionArgs: {
+          toonCards: [{ id: 905, typeArg: 103, location: "display-300-4", locationArg: 1 }],
+        },
+      },
+    },
+  });
+  assert(isVultureDec === false, "expected VULTURE DismissAction to be non-decision");
+  assert(
+    t1.lastForcedPrompt &&
+      t1.lastForcedPrompt.kind === "forced_dismiss" &&
+      t1.lastForcedPrompt.source === "VULTURE" &&
+      t1.lastForcedPrompt.targets.length === 1 &&
+      t1.lastForcedPrompt.targets[0].cardId === 905,
+    `expected forced_dismiss prompt for VULTURE, got ${JSON.stringify(t1.lastForcedPrompt)}`
+  );
+
+  // 8) Multi-trigger chooser ("You must choose an Action to resolve": VULTURE + ALLIGATOR).
+  const isChooserDec = t1.applyStateEvent("playerChooseAction", {
+    active_player: "300",
+    descriptionmyturn: "${you} must choose an Action to resolve",
+    args: {
+      actions: [
+        { type: "DismissAction", source: "VULTURE" },
+        { type: "DismissAction", source: "ALLIGATOR" },
+      ],
+    },
+  });
+  assert(isChooserDec === false, "expected playerChooseAction to be non-decision");
+  assert(
+    t1.lastForcedPrompt &&
+      t1.lastForcedPrompt.kind === "choose_trigger" &&
+      t1.lastForcedPrompt.options.join(",") === "VULTURE,ALLIGATOR",
+    `expected choose_trigger prompt, got ${JSON.stringify(t1.lastForcedPrompt)}`
+  );
+
+  // 9) Controller forced_action + two-stage materiality + recent games rolling store.
+  const ControllerApi = require(path.join(__dirname, "..", "extension", "advisor_controller.js"));
+  const memStore = (() => {
+    const m = new Map();
+    return {
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => m.set(k, String(v)),
+    };
+  })();
+  const ctrl = ControllerApi.createController({ storage: memStore });
+  const dummyState = {
+    season: "combined",
+    round: 6,
+    phase: "market",
+    subphase: "market_action",
+    active_player: 0,
+    first_player: 1,
+    critics_choice: 0,
+    final_flip_triggered: false,
+    market: [
+      { type_arg: 111, id: 10 },
+      { type_arg: 112, id: 11 },
+    ],
+    toon_deck: [6, 7],
+    players: [
+      {
+        fame: 20,
+        spendable_fame: 20,
+        actions_remaining: 2,
+        total_actions: 2,
+        acted_this_market: false,
+        deck: [],
+        dismissed: [],
+        grid: [{ bga_slot: 4, depth: 1, type_arg: 103, id: 905, face_down: false }],
+      },
+      {
+        fame: 18,
+        spendable_fame: 18,
+        actions_remaining: 2,
+        total_actions: 2,
+        acted_this_market: false,
+        deck: [],
+        dismissed: [],
+        grid: [],
+      },
+    ],
+  };
+  const dRes = ctrl.onDecisionState({
+    stateName: "playerPerformAction",
+    mySeat: 0,
+    playerNames: ["__bunny", "RubberToy"],
+    state: dummyState,
+  });
+  // Fast search locks Plan A at 55.0%.
+  ctrl.onSearchSnapshot(dRes.reqId, {
+    phase: "fast",
+    done: false,
+    progress: 0.2,
+    data: {
+      mode: "expectimax_1ply",
+      total_rollouts: 16,
+      v_vec: [0.55, 0.45],
+      candidates: [
+        { actions: [{ kind: "hire", slot: 0, type_arg: 111, cost: 3 }, { kind: "pass" }], win_prob: 0.55, score: 0.55, rollouts: 16 },
+        { actions: [{ kind: "hire", slot: 1, type_arg: 112, cost: 3 }, { kind: "pass" }], win_prob: 0.54, score: 0.54, rollouts: 16 },
+      ],
+    },
+  });
+  // Mid-search deep tick (+1.2% < 2.0%) must NOT promote yet.
+  ctrl.onSearchSnapshot(dRes.reqId, {
+    phase: "deep",
+    done: false,
+    progress: 0.6,
+    data: {
+      mode: "expectimax_1ply",
+      total_rollouts: 48,
+      v_vec: [0.55, 0.45],
+      candidates: [
+        { actions: [{ kind: "hire", slot: 1, type_arg: 112, cost: 3 }, { kind: "pass" }], win_prob: 0.562, score: 0.562, rollouts: 48 },
+        { actions: [{ kind: "hire", slot: 0, type_arg: 111, cost: 3 }, { kind: "pass" }], win_prob: 0.55, score: 0.55, rollouts: 48 },
+      ],
+    },
+  });
+  assert(ctrl.getViewModel().planA.actions[0].slot === 0, "mid-search +1.2% must stay locked on Plan A");
+  // Settled deep tick (+1.2% >= 0.5%) MUST auto-promote to slot 1!
+  ctrl.onSearchSnapshot(dRes.reqId, {
+    phase: "deep",
+    done: true,
+    progress: 1.0,
+    data: {
+      mode: "expectimax_1ply",
+      total_rollouts: 96,
+      v_vec: [0.55, 0.45],
+      candidates: [
+        { actions: [{ kind: "hire", slot: 1, type_arg: 112, cost: 3 }, { kind: "pass" }], win_prob: 0.562, score: 0.562, rollouts: 96 },
+        { actions: [{ kind: "hire", slot: 0, type_arg: 111, cost: 3 }, { kind: "pass" }], win_prob: 0.55, score: 0.55, rollouts: 96 },
+      ],
+    },
+  });
+  assert(ctrl.getViewModel().planA.actions[0].slot === 1, "settled +1.2% must auto-promote to Plan B");
+
+  // Forced VULTURE dismiss clears stale Plan A and highlights Grasshopper (id 905).
+  ctrl.onNonDecisionState({
+    stateName: "playerPerformAction",
+    mySeat: 0,
+    playerNames: ["__bunny", "RubberToy"],
+    forcedPrompt: {
+      kind: "forced_dismiss",
+      source: "VULTURE",
+      activeSeat: 0,
+      targets: [{ cardId: 905, typeArg: 103, bgaSlot: 4 }],
+    },
+  });
+  const forcedVm = ctrl.getViewModel();
+  assert(forcedVm.status === "forced_action", `expected forced_action, got ${forcedVm.status}`);
+  assert(forcedVm.displayedPlan.actions[0].label === "Dismiss Grasshopper", `unexpected forced label: ${forcedVm.displayedPlan.actions[0].label}`);
+  assert(forcedVm.displayedPlan.actions[0].subline === "Forced · Vulture", `unexpected forced subline: ${forcedVm.displayedPlan.actions[0].subline}`);
+  assert(forcedVm.board.highlightsActive === true && forcedVm.board.steps[0].cardId === 905, "expected board highlight on forced VULTURE card 905");
+
+  // Recent games rolling store: default 3 keeps newest 3 with rich labels, configurable to 5.
+  for (const tid of ["1001", "1002", "1003", "1004"]) {
+    ctrl.saveRecentGame({ version: "0.3.4", tableUrl: `https://boardgamearena.com/12/fliptoons?table=${tid}` });
+  }
+  const saved3 = ctrl.getRecentGames();
+  assert(saved3.length === 3 && saved3[0].tableId === "1004" && saved3[2].tableId === "1002", `expected 3 newest games, got ${saved3.map((g) => g.tableId)}`);
+  assert(saved3[0].label.includes("S1+S2") && saved3[0].label.includes("2P vs RubberToy") && saved3[0].label.includes("R6"), `unexpected recent label: ${saved3[0].label}`);
+  ctrl.updateSettings({ recentGamesLimit: 5 });
+  ctrl.saveRecentGame({ version: "0.3.4", tableUrl: "https://boardgamearena.com/12/fliptoons?table=1005" });
+  assert(ctrl.getRecentGames().length === 4, "expected 4 saved games after raising limit to 5");
+  ctrl.updateSettings({ recentGamesLimit: 3 });
+  assert(ctrl.getRecentGames().length === 3, "expected trim to 3 after lowering limit");
+
+  console.log("TRACKER_REGRESSIONS_PASS: 9/9 passed");
 }
 
 main();

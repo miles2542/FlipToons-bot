@@ -134,6 +134,12 @@
     } else if (rawStatus === "error") {
       statusText = "ADVISOR ERROR";
       statusKind = "opp";
+    } else if (rawStatus === "forced_action") {
+      const heroLabel = view.isSpectator
+        ? `${getSeatName(heroSeat, playerNames).toUpperCase()}'S TURN`
+        : "YOUR TURN";
+      statusText = isEndgame ? `FINAL · ${heroLabel}` : heroLabel;
+      statusKind = isEndgame ? "final" : "hero";
     } else if (view.isHeroTurn && (rawStatus === "active" || rawStatus === "calculating")) {
       const heroLabel = view.isSpectator
         ? `${getSeatName(heroSeat, playerNames).toUpperCase()}'S TURN`
@@ -605,6 +611,118 @@
         },
       });
 
+      let extVersion = "0.3.4";
+      try {
+        if (runtimeApi && typeof runtimeApi.getManifest === "function") {
+          const mf = runtimeApi.getManifest();
+          if (mf && mf.version) extVersion = String(mf.version);
+        }
+      } catch (_) {}
+
+      function buildDebugExtra() {
+        return {
+          version: extVersion,
+          tableUrl:
+            typeof window !== "undefined" && window.location ? window.location.href : null,
+        };
+      }
+
+      let blobReqSeq = 0;
+      const pendingBlobReqs = new Map();
+      window.addEventListener("message", (ev) => {
+        if (ev.origin !== window.location.origin) return;
+        const m = ev.data;
+        if (!m || m.source !== MSG_SOURCE || m.type !== "debug_blob_ready") return;
+        const resolver = pendingBlobReqs.get(m.reqId);
+        if (resolver) {
+          pendingBlobReqs.delete(m.reqId);
+          resolver(typeof m.blobUrl === "string" ? m.blobUrl : null);
+        }
+      });
+
+      function requestDebugBlobUrl(payload) {
+        return new Promise((resolve) => {
+          const reqId = ++blobReqSeq;
+          const timer = setTimeout(() => {
+            if (pendingBlobReqs.has(reqId)) {
+              pendingBlobReqs.delete(reqId);
+              resolve(null);
+            }
+          }, 300);
+          pendingBlobReqs.set(reqId, (url) => {
+            clearTimeout(timer);
+            resolve(url);
+          });
+          try {
+            window.postMessage(
+              {
+                source: "fliptoons-advisor-bridge",
+                type: "create_debug_blob",
+                reqId,
+                payload,
+              },
+              window.location.origin
+            );
+          } catch (_) {
+            clearTimeout(timer);
+            pendingBlobReqs.delete(reqId);
+            resolve(null);
+          }
+        });
+      }
+
+      function getSavedGamesList() {
+        if (!controller || typeof controller.getRecentGames !== "function") return [];
+        return controller.getRecentGames().map((g) => ({
+          tableId: g.tableId,
+          label: g.label || g.tableId,
+          season: g.season,
+          playerCount: g.playerCount,
+          round: g.round,
+          savedAt: g.savedAt,
+        }));
+      }
+
+      function getDebugPayloadFor(tableId) {
+        if (!controller) return "{}";
+        if (tableId && tableId !== "__current__" && typeof controller.getRecentGames === "function") {
+          const match = controller.getRecentGames().find((g) => g && g.tableId === tableId);
+          if (match && match.snapshot) {
+            return JSON.stringify(match.snapshot, null, 2);
+          }
+        }
+        if (typeof controller.getDebugSnapshot !== "function") return "{}";
+        return JSON.stringify(controller.getDebugSnapshot(buildDebugExtra()), null, 2);
+      }
+
+      function getDebugFilenameFor(tableId) {
+        let meta = null;
+        if (tableId && tableId !== "__current__" && controller && typeof controller.getRecentGames === "function") {
+          meta = controller.getRecentGames().find((g) => g && g.tableId === tableId) || null;
+        }
+        const stamp = (meta && meta.savedAt ? meta.savedAt : new Date().toISOString())
+          .replace(/[:.]/g, "-")
+          .slice(0, 19);
+        if (meta) {
+          const sTag =
+            meta.season === "combined" ? "S1S2" : meta.season ? String(meta.season).toUpperCase() : "FT";
+          const pTag = meta.playerCount ? `${meta.playerCount}P` : "";
+          const rTag = meta.round ? `R${meta.round}` : "";
+          const tTag = meta.tableId && /^\d+$/.test(meta.tableId) ? meta.tableId : "";
+          const parts = ["fliptoons-debug", sTag, pTag, rTag, tTag, stamp].filter(Boolean);
+          return `${parts.join("-")}.json`;
+        }
+        return `fliptoons-debug-${stamp}.json`;
+      }
+
+      function persistCurrentGame() {
+        if (controller && typeof controller.saveRecentGame === "function") {
+          try {
+            controller.saveRecentGame(buildDebugExtra());
+          } catch (_) {}
+        }
+      }
+
       panel = PanelApi.createAdvisorPanel({
         onHoverAlt(rank) {
           if (!controller) return;
@@ -636,30 +754,27 @@
           if (!controller) return;
           controller.updateSettings({ followSeat: seatIndex });
         },
-        getDebugJson() {
-          if (!controller || typeof controller.getDebugSnapshot !== "function") return "{}";
-          let extVersion = "0.3.3";
-          try {
-            if (runtimeApi && typeof runtimeApi.getManifest === "function") {
-              const mf = runtimeApi.getManifest();
-              if (mf && mf.version) extVersion = String(mf.version);
-            }
-          } catch (_) {}
-          return JSON.stringify(
-            controller.getDebugSnapshot({
-              version: extVersion,
-              tableUrl:
-                typeof window !== "undefined" && window.location ? window.location.href : null,
-            }),
-            null,
-            2
-          );
+        getRecentGames() {
+          persistCurrentGame();
+          return getSavedGamesList();
+        },
+        getDebugJson(tableId) {
+          return getDebugPayloadFor(tableId);
+        },
+        getDebugFilename(tableId) {
+          return getDebugFilenameFor(tableId);
+        },
+        requestDebugBlobUrl(payload) {
+          return requestDebugBlobUrl(payload);
         },
       });
 
       controller = ControllerApi.createController({
         onChange(vm) {
           renderAll(vm);
+          if (vm && (vm.deepDone || vm.status === "game_end")) {
+            persistCurrentGame();
+          }
         },
         onRequestSearch({ reqId, state, deepBudgetMs, deepSearch, preset }) {
           if (!workerCtx) {
@@ -766,11 +881,25 @@
           mySeat: msg.mySeat,
           playerNames: msg.playerNames,
           playerColors: msg.playerColors,
+          forcedPrompt: msg.forcedPrompt || null,
         });
       }
     });
 
     window.addEventListener("pagehide", () => {
+      if (controller && typeof controller.saveRecentGame === "function") {
+        try {
+          let v = "0.3.4";
+          if (runtimeApi && typeof runtimeApi.getManifest === "function") {
+            const mf = runtimeApi.getManifest();
+            if (mf && mf.version) v = String(mf.version);
+          }
+          controller.saveRecentGame({
+            version: v,
+            tableUrl: typeof window !== "undefined" && window.location ? window.location.href : null,
+          });
+        } catch (_) {}
+      }
       clearSlowSearchTimer();
       if (workerCtx && workerCtx.worker) {
         workerCtx.worker.terminate();

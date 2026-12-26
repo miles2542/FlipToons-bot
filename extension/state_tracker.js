@@ -143,6 +143,67 @@
     }
   }
 
+  const FORCED_DISMISS_SOURCES = new Set(["VULTURE", "GROUNDHOG", "DONKEY"]);
+
+  function extractForcedPrompt(stateName, stateObj, pidToSeat) {
+    if (!stateObj || typeof stateObj !== "object") return null;
+    const activePid =
+      stateObj.active_player !== undefined && stateObj.active_player !== null
+        ? String(stateObj.active_player)
+        : null;
+    const activeSeat = activePid && pidToSeat && pidToSeat.has(activePid) ? pidToSeat.get(activePid) : null;
+    const sargs = (stateObj.args && typeof stateObj.args === "object") ? stateObj.args : {};
+
+    // Case 1: Single or tied forced After-Market DismissAction (VULTURE, GROUNDHOG, DONKEY).
+    const act = sargs.action && typeof sargs.action === "object" ? sargs.action : null;
+    if (act && String(act.type || "") === "DismissAction") {
+      const src = String(act.source || sargs.source || "").toUpperCase();
+      if (FORCED_DISMISS_SOURCES.has(src)) {
+        const cards =
+          act.actionArgs && Array.isArray(act.actionArgs.toonCards) ? act.actionArgs.toonCards : [];
+        const targets = cards
+          .filter((c) => c && typeof c === "object")
+          .map((c) => ({
+            cardId: numOrNull(c.id),
+            typeArg: numOrNull(c.type_arg !== undefined ? c.type_arg : c.typeArg),
+            bgaSlot: parseDisplaySlot(c.location),
+          }));
+        return {
+          kind: targets.length === 1 ? "forced_dismiss" : "forced_dismiss_choice",
+          source: src,
+          activeSeat,
+          targets,
+        };
+      }
+    }
+
+    // Case 2: Multi-trigger action-order chooser ("You must choose an Action to resolve").
+    const desc = String(stateObj.descriptionmyturn || stateObj.description || "");
+    const rawActions = Array.isArray(sargs.actions)
+      ? sargs.actions
+      : Array.isArray(sargs.possibleActions)
+      ? sargs.possibleActions
+      : null;
+    const isChooserState =
+      /choose.*action|select.*action/i.test(String(stateName || "")) ||
+      /choose an action/i.test(desc) ||
+      (rawActions !== null && rawActions.length >= 2);
+    if (isChooserState) {
+      const options = rawActions
+        ? rawActions
+            .map((a) => String((a && (a.source || a.type)) || "").toUpperCase())
+            .filter((s) => s.length > 0)
+        : [];
+      return {
+        kind: "choose_trigger",
+        source: null,
+        activeSeat,
+        options,
+      };
+    }
+    return null;
+  }
+
   class FlipToonsStateTracker {
     constructor() {
       this.reset();
@@ -178,6 +239,7 @@
       this.inAfterFlip = false;
       this.alligatorTargetSlot = null;
       this.allowedDismissIds = null;
+      this.lastForcedPrompt = null;
       this.seed = 42;
     }
 
@@ -792,7 +854,11 @@
       }
 
       const mapped = mapStateToPhaseSubphase(stateName, stateObj, this.inAfterFlip);
-      if (!mapped) return false;
+      if (!mapped) {
+        this.lastForcedPrompt = extractForcedPrompt(stateName, stateObj, this.pidToSeat);
+        return false;
+      }
+      this.lastForcedPrompt = null;
 
       if (mapped.phase === "market" && mapped.subphase === "market_action") {
         this.inAfterFlip = false;

@@ -188,6 +188,7 @@
         playerNames: ctx.playerNames,
         playerColors: ctx.playerColors,
         playerIds: ctx.playerIds,
+        forcedPrompt: tracker.lastForcedPrompt || null,
       },
       window.location.origin
     );
@@ -304,12 +305,41 @@
     }
   }
 
+  let lastDebugBlobUrl = null;
   window.addEventListener("message", (ev) => {
     if (ev.origin !== window.location.origin) return;
     const msg = ev.data;
-    if (!msg || msg.source !== BRIDGE_SOURCE || msg.type !== "fliptoons_ping") return;
-    if (attachedGame && tracker) {
-      emitCurrentSnapshot(attachedGame);
+    if (!msg || msg.source !== BRIDGE_SOURCE) return;
+    if (msg.type === "fliptoons_ping") {
+      if (attachedGame && tracker) {
+        emitCurrentSnapshot(attachedGame);
+      }
+      return;
+    }
+    if (msg.type === "create_debug_blob") {
+      try {
+        const text = typeof msg.payload === "string" ? msg.payload : "{}";
+        const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+        const blobUrl = URL.createObjectURL(blob);
+        const prev = lastDebugBlobUrl;
+        lastDebugBlobUrl = blobUrl;
+        if (prev && prev !== blobUrl) {
+          setTimeout(() => {
+            try {
+              URL.revokeObjectURL(prev);
+            } catch (_) {}
+          }, 15000);
+        }
+        window.postMessage(
+          {
+            source: MSG_SOURCE,
+            type: "debug_blob_ready",
+            reqId: msg.reqId,
+            blobUrl,
+          },
+          window.location.origin
+        );
+      } catch (_) {}
     }
   });
 

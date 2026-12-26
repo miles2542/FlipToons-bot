@@ -1513,8 +1513,10 @@
           : typeof settings.deepSearchMs === "number"
           ? settings.deepSearchMs > 0
           : true;
+      const recentLimit =
+        typeof settings.recentGamesLimit === "number" ? settings.recentGamesLimit : 3;
       const seatsKey = Array.isArray(vm.seats) ? vm.seats.map((s) => s.seatIndex).join(",") : "";
-      const nextKey = `${oppMode}|${boardOn}|${deepOn}|${Boolean(vm.isSpectating)}|${vm.followedSeat}|${seatsKey}`;
+      const nextKey = `${oppMode}|${boardOn}|${deepOn}|${recentLimit}|${Boolean(vm.isSpectating)}|${vm.followedSeat}|${seatsKey}`;
       if (settingsOpen && lastSettingsKey === nextKey && settingsPopoverEl.childElementCount > 0) {
         return;
       }
@@ -1595,6 +1597,23 @@
         )
       );
 
+      settingsPopoverEl.appendChild(
+        makeSegGroup(
+          "Saved games",
+          [
+            { label: "3", value: 3 },
+            { label: "5", value: 5 },
+            { label: "10", value: 10 },
+          ],
+          recentLimit,
+          (val) => {
+            if (typeof cbs.onSettingChange === "function") {
+              cbs.onSettingChange("recentGamesLimit", val);
+            }
+          }
+        )
+      );
+
       // Follow seat selector ONLY when spectating
       if (vm.isSpectating && Array.isArray(vm.seats) && vm.seats.length > 0) {
         const grp = document.createElement("div");
@@ -1631,6 +1650,30 @@
         const diagLbl = document.createElement("div");
         diagLbl.className = "ft-setting-label";
         diagLbl.textContent = "Diagnostics";
+
+        let selectedTableId = "__current__";
+        const recentGames =
+          typeof cbs.getRecentGames === "function" ? cbs.getRecentGames() : [];
+        let gameSelectEl = null;
+        if (Array.isArray(recentGames) && recentGames.length > 0) {
+          gameSelectEl = document.createElement("select");
+          gameSelectEl.className = "ft-select";
+          gameSelectEl.style.marginBottom = "6px";
+          const curOpt = document.createElement("option");
+          curOpt.value = "__current__";
+          curOpt.textContent = "Current game";
+          gameSelectEl.appendChild(curOpt);
+          for (const g of recentGames) {
+            if (!g || !g.tableId) continue;
+            const opt = document.createElement("option");
+            opt.value = g.tableId;
+            opt.textContent = g.label || g.tableId;
+            gameSelectEl.appendChild(opt);
+          }
+          gameSelectEl.addEventListener("click", (ev) => ev.stopPropagation());
+          gameSelectEl.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+        }
+
         const diagRow = document.createElement("div");
         diagRow.className = "ft-diag-row";
 
@@ -1640,7 +1683,7 @@
         copyBtn.textContent = "Copy Debug JSON";
         copyBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          const payload = cbs.getDebugJson();
+          const payload = cbs.getDebugJson(selectedTableId);
           if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
             navigator.clipboard
               .writeText(payload)
@@ -1659,6 +1702,7 @@
           }
         });
 
+        let refreshDownloadHref = null;
         if (typeof cbs.onSaveDebugJson === "function") {
           const saveBtn = document.createElement("button");
           saveBtn.type = "button";
@@ -1667,7 +1711,7 @@
           saveBtn.addEventListener("click", (ev) => {
             ev.stopPropagation();
             saveBtn.textContent = "Saving…";
-            Promise.resolve(cbs.onSaveDebugJson())
+            Promise.resolve(cbs.onSaveDebugJson(selectedTableId))
               .then((res) => {
                 saveBtn.textContent = res && res.ok ? "Saved ✓" : "Save failed";
                 setTimeout(() => {
@@ -1689,25 +1733,46 @@
           saveLink.textContent = "Save .json";
           saveLink.download = "fliptoons-debug.json";
           saveLink.href = "#";
-          const refreshDownloadHref = () => {
+          let blobRefreshToken = 0;
+          refreshDownloadHref = () => {
+            const token = ++blobRefreshToken;
             try {
-              const payload = cbs.getDebugJson();
-              const prevUrl = activeDebugBlobUrl;
-              const blob = new Blob([payload], { type: "application/json;charset=utf-8" });
-              activeDebugBlobUrl = URL.createObjectURL(blob);
-              saveLink.href = activeDebugBlobUrl;
-              const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-              saveLink.download = `fliptoons-debug-${stamp}.json`;
-              if (prevUrl && prevUrl !== activeDebugBlobUrl) {
-                revokeBlobUrlSoon(prevUrl, 1500);
+              const payload = cbs.getDebugJson(selectedTableId);
+              const filename =
+                typeof cbs.getDebugFilename === "function"
+                  ? cbs.getDebugFilename(selectedTableId)
+                  : `fliptoons-debug-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.json`;
+              saveLink.download = filename;
+
+              const setLocalFallback = () => {
+                if (token !== blobRefreshToken) return;
+                const prevUrl = activeDebugBlobUrl;
+                const blob = new Blob([payload], { type: "application/json;charset=utf-8" });
+                activeDebugBlobUrl = URL.createObjectURL(blob);
+                saveLink.href = activeDebugBlobUrl;
+                if (prevUrl && prevUrl !== activeDebugBlobUrl) {
+                  revokeBlobUrlSoon(prevUrl, 1500);
+                }
+              };
+
+              if (typeof cbs.requestDebugBlobUrl === "function") {
+                Promise.resolve(cbs.requestDebugBlobUrl(payload))
+                  .then((pageBlobUrl) => {
+                    if (token !== blobRefreshToken) return;
+                    if (pageBlobUrl) {
+                      saveLink.href = pageBlobUrl;
+                    } else {
+                      setLocalFallback();
+                    }
+                  })
+                  .catch(() => setLocalFallback());
+              } else {
+                setLocalFallback();
               }
             } catch (_) {}
           };
           refreshDownloadHref();
-          saveLink.addEventListener("pointerdown", (ev) => {
-            ev.stopPropagation();
-            refreshDownloadHref();
-          });
+          saveLink.addEventListener("pointerenter", refreshDownloadHref);
           saveLink.addEventListener("focus", refreshDownloadHref);
           saveLink.addEventListener("click", (ev) => {
             ev.stopPropagation();
@@ -1715,7 +1780,14 @@
           diagRow.appendChild(copyBtn);
           diagRow.appendChild(saveLink);
         }
+        if (gameSelectEl) {
+          gameSelectEl.addEventListener("change", () => {
+            selectedTableId = gameSelectEl.value || "__current__";
+            if (refreshDownloadHref) refreshDownloadHref();
+          });
+        }
         diagGrp.appendChild(diagLbl);
+        if (gameSelectEl) diagGrp.appendChild(gameSelectEl);
         diagGrp.appendChild(diagRow);
         settingsPopoverEl.appendChild(diagGrp);
       }
