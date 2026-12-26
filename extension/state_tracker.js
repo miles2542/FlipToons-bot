@@ -98,7 +98,9 @@
             }
             return { phase: "market", subphase: "alligator_dismiss", alligatorTargetSlot };
           }
-          return { phase: "market", subphase: "panther_dismiss" };
+          if (src === "PANTHER") return { phase: "market", subphase: "panther_dismiss" };
+          // Forced AfterMarket dismissals (GROUNDHOG, DONKEY, VULTURE) are not free Panther dismisses.
+          return null;
         }
         if (atype === "RaccoonAction" || src === "RACCOON") {
           return { phase: "market", subphase: "raccoon_hire" };

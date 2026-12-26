@@ -284,7 +284,18 @@ function runTrackerUnitRegressions(wb) {
   t1.applyLogEntry("Firefly", { iconToonCard1: "FIREFLY", playerId: 300, iconFame2: 2 });
   assert(t1.players[2].spendable_fame === 11, "expected Firefly +2");
 
-  // 5. Verify WASM rejects out-of-bounds alligator_target_slot cleanly without panic.
+  // 5. Forced AfterMarket DismissAction (GROUNDHOG, DONKEY, VULTURE) must not map to panther_dismiss.
+  for (const forcedSrc of ["GROUNDHOG", "DONKEY", "VULTURE"]) {
+    assert(
+      !t1.applyStateEvent("playerPerformAction", {
+        active_player: 300,
+        args: { action: { type: "DismissAction", source: forcedSrc, actionArgs: { toonCards: [] } } },
+      }),
+      `expected ${forcedSrc} DismissAction to be a non-decision state`
+    );
+  }
+
+  // 6. Verify WASM rejects out-of-bounds alligator_target_slot cleanly without panic.
   let threw = false;
   try {
     wb.advise_instant(JSON.stringify({ ...sAlli, alligator_target_slot: 99 }));
@@ -292,7 +303,7 @@ function runTrackerUnitRegressions(wb) {
     threw = true;
   }
   assert(threw, "expected WASM advise_instant to return error on out-of-bounds alligator_target_slot");
-  console.log("TRACKER_REGRESSIONS_PASS: 5/5 passed");
+  console.log("TRACKER_REGRESSIONS_PASS: 6/6 passed");
 }
 
 main();
