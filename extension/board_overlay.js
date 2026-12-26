@@ -324,8 +324,10 @@
     let rx = null;
     if (kind === "confirm") {
       rx = /\bconfirm\b|\bdone\b|\bvalidate\b|\bfinish\b/i;
-    } else if (kind === "pass" || kind === "skip") {
-      rx = /\bpass\b|\bskip\b|\bend turn\b|\bno action\b|\bdone\b/i;
+    } else if (kind === "pass") {
+      rx = /\bpass\b|\bend turn\b|\bno action\b|\bconfirm\b|\bdone\b/i;
+    } else if (kind === "skip") {
+      rx = /\bskip\b|\bno thanks\b|\bdecline\b/i;
     } else if (kind === "pig_place") {
       rx = /\bpig\b|\bdeck\b|\bplace\b/i;
     } else if (kind === "horse_cycle") {
@@ -435,7 +437,10 @@
     if (!target) return { el: null, tier: "board" };
     if (target.zone === "modal" || target.kind === "raccoon_hire") {
       const modalCard = findCardElement({ ...target, zone: "modal" }, activeModalEl);
-      if (modalCard) return { el: modalCard, tier: "modal" };
+      if (modalCard) {
+        const inModal = Boolean(activeModalEl && activeModalEl.contains(modalCard));
+        return { el: modalCard, tier: inModal ? "modal" : "board" };
+      }
     }
     if (target.zone === "action_bar" || isActionBarKind(target.kind)) {
       const btn = findActionButton(target);

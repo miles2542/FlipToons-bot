@@ -221,6 +221,7 @@
         completed: false,
         kind: act.kind,
         label: act.label || "",
+        subline: act.subline || null,
         cost: act.cost !== undefined ? act.cost : null,
         offscreen: stepNum === 1 ? offscreenDir : null,
       });
@@ -645,46 +646,6 @@
             null,
             2
           );
-        },
-        onSaveDebugJson() {
-          if (!controller || typeof controller.getDebugSnapshot !== "function") {
-            return Promise.resolve({ ok: false });
-          }
-          const payload = JSON.stringify(
-            controller.getDebugSnapshot({
-              tableUrl:
-                typeof window !== "undefined" && window.location ? window.location.href : null,
-            }),
-            null,
-            2
-          );
-          const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-          const filename = `fliptoons-debug-${stamp}.json`;
-          const isFirefox = typeof browser !== "undefined" && browser.runtime === runtimeApi;
-          try {
-            if (isFirefox) {
-              return runtimeApi.sendMessage({
-                type: "download_debug_json",
-                filename,
-                payload,
-              });
-            }
-            return new Promise((resolve) => {
-              runtimeApi.sendMessage(
-                { type: "download_debug_json", filename, payload },
-                (resp) => {
-                  const lastErr = runtimeApi.lastError;
-                  if (lastErr) resolve({ ok: false, error: lastErr.message });
-                  else resolve(resp || { ok: false });
-                }
-              );
-            });
-          } catch (err) {
-            return Promise.resolve({
-              ok: false,
-              error: err && err.message ? err.message : "Download failed",
-            });
-          }
         },
       });
 

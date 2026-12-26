@@ -472,6 +472,8 @@
 
     if (action.kind === "raccoon_hire") {
       const ownerSeat = action.target_seat;
+      const isOwnDismissed =
+        ownerSeat !== null && ownerSeat !== undefined && ownerSeat === activeSeat;
       const ownerName = getPlayerName(ownerSeat, playerNames);
       const ownerPlayer =
         ownerSeat !== null && ownerSeat !== undefined ? players[ownerSeat] : null;
@@ -485,10 +487,13 @@
       base.cost = 0;
       base.isFree = true;
       base.costLabel = "Free";
-      base.verb = "Raccoon Hire";
-      base.disambiguator = ownerName;
-      base.targetLabel = `${name} · ${ownerName}`;
-      base.label = `Raccoon Hire ${name} · ${ownerName}`;
+      base.verb = "Hire";
+      base.disambiguator = isOwnDismissed ? "yours" : ownerName;
+      base.targetLabel = `${name} (${base.disambiguator})`;
+      base.label = `Hire ${name}`;
+      base.subline = isOwnDismissed
+        ? "Raccoon · from your dismissed"
+        : `Raccoon · from ${ownerName}'s dismissed`;
       return base;
     }
 
@@ -678,7 +683,13 @@
     return {
       raw: candidate,
       actions,
-      summary: actions.map((a) => a.label).join(" → "),
+      summary: actions
+        .map((a) =>
+          a.kind === "raccoon_hire" && a.disambiguator
+            ? `${a.label} (${a.disambiguator})`
+            : a.label
+        )
+        .join(" → "),
       winProb: candidate.win_prob,
       deltaWinPp,
       score: candidate.score,

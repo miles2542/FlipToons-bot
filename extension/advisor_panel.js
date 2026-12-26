@@ -931,6 +931,44 @@
     .ft-telemetry[hidden] {
       display: none;
     }
+
+    @media (max-width: 600px) {
+      .ft-card {
+        max-height: calc(100vh - 24px);
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+
+      .ft-settings-popover {
+        left: 6px;
+        right: 6px;
+        width: auto;
+      }
+    }
+
+    @media (pointer: coarse) {
+      .ft-band1 {
+        height: 36px;
+      }
+
+      .ft-card.ft-folded {
+        height: 34px;
+      }
+
+      .ft-card.ft-folded .ft-band1 {
+        height: 31px;
+      }
+
+      .ft-icon-btn {
+        width: 30px;
+        height: 30px;
+      }
+
+      .ft-alt-toggle,
+      .ft-alt-row {
+        min-height: 34px;
+      }
+    }
   `;
 
   function loadPositionState() {
@@ -1100,7 +1138,7 @@
         if (fallbackFoldedStrip) {
           host.style.width = "auto";
           host.style.minWidth = "180px";
-          host.style.maxWidth = `${FLOAT_WIDTH_PX}px`;
+          host.style.maxWidth = `min(${FLOAT_WIDTH_PX}px, calc(100vw - 24px))`;
           host.style.left = "auto";
           host.style.top = "auto";
           host.style.right = "12px";
