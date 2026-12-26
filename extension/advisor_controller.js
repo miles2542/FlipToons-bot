@@ -1913,7 +1913,7 @@
     function getDebugSnapshot(extra) {
       return Object.assign(
         {
-          version: "0.3.0",
+          version: "0.3.3",
           exportedAt: new Date().toISOString(),
           engineInfo,
           settings: Object.assign({}, settings),

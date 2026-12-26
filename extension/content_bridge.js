@@ -638,8 +638,16 @@
         },
         getDebugJson() {
           if (!controller || typeof controller.getDebugSnapshot !== "function") return "{}";
+          let extVersion = "0.3.3";
+          try {
+            if (runtimeApi && typeof runtimeApi.getManifest === "function") {
+              const mf = runtimeApi.getManifest();
+              if (mf && mf.version) extVersion = String(mf.version);
+            }
+          } catch (_) {}
           return JSON.stringify(
             controller.getDebugSnapshot({
+              version: extVersion,
               tableUrl:
                 typeof window !== "undefined" && window.location ? window.location.href : null,
             }),

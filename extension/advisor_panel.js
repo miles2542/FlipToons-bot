@@ -1097,6 +1097,21 @@
     let drawerSnapshotAlts = [];
     let hoverTimer = null;
     let lastViewModel = null;
+    let activeDebugBlobUrl = null;
+
+    function revokeBlobUrlSoon(url, delayMs) {
+      if (!url) return;
+      const doRevoke = () => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch (_) {}
+      };
+      if (delayMs > 0) {
+        setTimeout(doRevoke, delayMs);
+      } else {
+        doRevoke();
+      }
+    }
 
     // Drag state
     let dragging = false;
@@ -1677,10 +1692,15 @@
           const refreshDownloadHref = () => {
             try {
               const payload = cbs.getDebugJson();
-              saveLink.href =
-                "data:application/json;charset=utf-8," + encodeURIComponent(payload);
+              const prevUrl = activeDebugBlobUrl;
+              const blob = new Blob([payload], { type: "application/json;charset=utf-8" });
+              activeDebugBlobUrl = URL.createObjectURL(blob);
+              saveLink.href = activeDebugBlobUrl;
               const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
               saveLink.download = `fliptoons-debug-${stamp}.json`;
+              if (prevUrl && prevUrl !== activeDebugBlobUrl) {
+                revokeBlobUrlSoon(prevUrl, 1500);
+              }
             } catch (_) {}
           };
           refreshDownloadHref();
@@ -1691,7 +1711,6 @@
           saveLink.addEventListener("focus", refreshDownloadHref);
           saveLink.addEventListener("click", (ev) => {
             ev.stopPropagation();
-            refreshDownloadHref();
           });
           diagRow.appendChild(copyBtn);
           diagRow.appendChild(saveLink);
@@ -2328,6 +2347,10 @@
 
     function destroy() {
       clearHoverTimer();
+      if (activeDebugBlobUrl) {
+        revokeBlobUrlSoon(activeDebugBlobUrl, 0);
+        activeDebugBlobUrl = null;
+      }
       window.removeEventListener("resize", onWindowResize);
       document.removeEventListener("pointerdown", onDocumentPointerDown, true);
       if (host && host.isConnected) {

@@ -87,18 +87,23 @@
           return { phase: inAfterFlip ? "after_flip" : "market", subphase: "crow_hire" };
         }
         if (atype === "DismissAction") {
-          if (src === "SKUNK") return { phase: "after_flip", subphase: "skunk_dismiss" };
-          if (src === "BUTTERFLY") return { phase: "market", subphase: "butterfly_dismiss" };
+          const cards = act.actionArgs && Array.isArray(act.actionArgs.toonCards) ? act.actionArgs.toonCards : [];
+          const allowedDismissIds = cards
+            .map((c) => numOrNull(c && c.id))
+            .filter((id) => id !== null);
+          if (src === "SKUNK") return { phase: "after_flip", subphase: "skunk_dismiss", allowedDismissIds };
+          if (src === "BUTTERFLY") return { phase: "market", subphase: "butterfly_dismiss", allowedDismissIds };
           if (src === "ALLIGATOR") {
             let alligatorTargetSlot = null;
-            const cards = act.actionArgs && Array.isArray(act.actionArgs.toonCards) ? act.actionArgs.toonCards : [];
             if (cards.length > 0) {
               const bgaSlot = parseDisplaySlot(cards[0].location);
               if (bgaSlot !== null) alligatorTargetSlot = bgaSlot + 6;
             }
-            return { phase: "market", subphase: "alligator_dismiss", alligatorTargetSlot };
+            return { phase: "market", subphase: "alligator_dismiss", alligatorTargetSlot, allowedDismissIds };
           }
-          if (src === "PANTHER") return { phase: "market", subphase: "panther_dismiss" };
+          if (src === "PANTHER") {
+            return { phase: inAfterFlip ? "after_flip" : "market", subphase: "panther_dismiss", allowedDismissIds };
+          }
           // Forced AfterMarket dismissals (GROUNDHOG, DONKEY, VULTURE) are not free Panther dismisses.
           return null;
         }
@@ -172,6 +177,7 @@
       this.marketTurnSeat = null;
       this.inAfterFlip = false;
       this.alligatorTargetSlot = null;
+      this.allowedDismissIds = null;
       this.seed = 42;
     }
 
@@ -795,6 +801,10 @@
       this.subphase = mapped.subphase;
       this.alligatorTargetSlot =
         mapped.alligatorTargetSlot !== undefined ? mapped.alligatorTargetSlot : null;
+      this.allowedDismissIds =
+        Array.isArray(mapped.allowedDismissIds) && mapped.allowedDismissIds.length > 0
+          ? new Set(mapped.allowedDismissIds)
+          : null;
 
       const activePid = stateObj && stateObj.active_player !== undefined && stateObj.active_player !== null
         ? String(stateObj.active_player)
@@ -890,22 +900,36 @@
         final_flip_triggered: this.finalFlipTriggered,
         market: this.market.map((m) => (m ? { type_arg: m.type_arg, id: m.id } : null)),
         toon_deck: this.buildUnseenToonDeck(),
-        players: this.players.map((p) => ({
-          fame: p.fame,
-          spendable_fame: p.spendable_fame,
-          actions_remaining: p.actions_remaining,
-          total_actions: p.total_actions,
-          acted_this_market: p.acted_this_market,
-          deck: this.buildUndrawnDeck(p),
-          dismissed: p.dismissed.map((d) => ({ type_arg: d.type_arg, id: d.id })),
-          grid: p.grid.map((g) => ({
-            bga_slot: g.bga_slot,
-            depth: g.depth,
-            type_arg: g.type_arg,
-            id: g.id,
-            face_down: g.face_down,
-          })),
-        })),
+        players: this.players.map((p, seat) => {
+          const restrictDismiss =
+            seat === this.activePlayer &&
+            this.allowedDismissIds !== null &&
+            (this.subphase === "panther_dismiss" ||
+              this.subphase === "skunk_dismiss" ||
+              this.subphase === "butterfly_dismiss" ||
+              this.subphase === "alligator_dismiss");
+          return {
+            fame: p.fame,
+            spendable_fame: p.spendable_fame,
+            actions_remaining: p.actions_remaining,
+            total_actions: p.total_actions,
+            acted_this_market: p.acted_this_market,
+            deck: this.buildUndrawnDeck(p),
+            dismissed: p.dismissed.map((d) => ({ type_arg: d.type_arg, id: d.id })),
+            grid: p.grid.map((g) => ({
+              bga_slot: g.bga_slot,
+              depth: g.depth,
+              type_arg: g.type_arg,
+              id: g.id,
+              face_down:
+                g.face_down ||
+                (restrictDismiss &&
+                  g.id !== null &&
+                  g.id !== undefined &&
+                  !this.allowedDismissIds.has(g.id)),
+            })),
+          };
+        }),
         seed: this.seed,
       };
       if (this.alligatorTargetSlot !== null) {

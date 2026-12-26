@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FlipToons BGA Advisor",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Local neural network and anytime search advisor for FlipToons on Board Game Arena (Season 1, Season 2, and Combined; read-only, zero server).",
   "icons": {
     "48": "icons/icon-48.png",

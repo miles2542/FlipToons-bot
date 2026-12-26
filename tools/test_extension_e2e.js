@@ -303,6 +303,47 @@ function runTrackerUnitRegressions(wb) {
     threw = true;
   }
   assert(threw, "expected WASM advise_instant to return error on out-of-bounds alligator_target_slot");
+
+  // 7. DismissAction must honor BGA's actionArgs.toonCards whitelist without mutating tracker grid.
+  t1.players[2].grid = [
+    { bga_slot: 0, depth: 1, type_arg: 115, id: 901, face_down: false }, // OPOSSUM (cannot be dismissed)
+    { bga_slot: 1, depth: 1, type_arg: 121, id: 902, face_down: false }, // FOX (allowed)
+    { bga_slot: 2, depth: 1, type_arg: 16, id: 903, face_down: false },  // SNAKE (allowed)
+    { bga_slot: 2, depth: 2, type_arg: 119, id: 904, face_down: false }, // COYOTE (excluded by BGA)
+    { bga_slot: 3, depth: 1, type_arg: 3, id: 905, face_down: false },   // DRAGONFLY (excluded by BGA)
+    { bga_slot: 3, depth: 2, type_arg: 114, id: 906, face_down: false }, // PANTHER (allowed)
+  ];
+  t1.applyStateEvent("playerPerformAction", {
+    active_player: 300,
+    args: {
+      action: {
+        type: "DismissAction",
+        source: "PANTHER",
+        actionArgs: {
+          toonCards: [
+            { id: 902, typeArg: 121, location: "display-300-1", locationArg: 1 },
+            { id: 903, typeArg: 16, location: "display-300-2", locationArg: 1 },
+            { id: 906, typeArg: 114, location: "display-300-3", locationArg: 2 },
+          ],
+        },
+      },
+    },
+  });
+  const sPanther = t1.toAdvisorStateInput();
+  const p2Grid = sPanther.players[2].grid;
+  assert(p2Grid.find((g) => g.id === 905).face_down === true, "expected excluded DRAGONFLY to be masked face_down");
+  assert(p2Grid.find((g) => g.id === 904).face_down === true, "expected excluded COYOTE to be masked face_down");
+  assert(p2Grid.find((g) => g.id === 902).face_down === false, "expected allowed FOX to stay face_up");
+  assert(p2Grid.find((g) => g.id === 906).face_down === false, "expected allowed PANTHER to stay face_up");
+  // Underlying tracker grid must remain unmutated.
+  assert(t1.players[2].grid.find((g) => g.id === 905).face_down === false, "expected tracker grid to stay unmutated");
+  const pantherAdvice = JSON.parse(wb.advise_instant(JSON.stringify(sPanther)));
+  for (const rec of pantherAdvice.top_actions || []) {
+    assert(
+      rec.action.type_arg !== 3 && rec.action.type_arg !== 119,
+      `expected WASM never to recommend excluded card, got ${JSON.stringify(rec.action)}`
+    );
+  }
   console.log("TRACKER_REGRESSIONS_PASS: 6/6 passed");
 }
 
