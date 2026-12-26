@@ -505,6 +505,24 @@ function runTrackerUnitRegressions(wb) {
   assert(forcedVm.displayedPlan.actions[0].subline === "Forced · Vulture", `unexpected forced subline: ${forcedVm.displayedPlan.actions[0].subline}`);
   assert(forcedVm.board.highlightsActive === true && forcedVm.board.steps[0].cardId === 905, "expected board highlight on forced VULTURE card 905");
 
+  // Multi-trigger chooser: Groundhog + Alligator -> "Click either in top bar"; Vulture + Alligator -> "Click Vulture first in top bar".
+  ctrl.onNonDecisionState({
+    stateName: "playerChooseAction",
+    mySeat: 0,
+    playerNames: ["__bunny", "RubberToy"],
+    forcedPrompt: { kind: "choose_trigger", source: null, activeSeat: 0, options: ["GROUNDHOG", "ALLIGATOR"] },
+  });
+  const ghAlliVm = ctrl.getViewModel();
+  assert(ghAlliVm.displayedPlan.actions[0].label === "Click either in top bar", `unexpected chooser label: ${ghAlliVm.displayedPlan.actions[0].label}`);
+  ctrl.onNonDecisionState({
+    stateName: "playerChooseAction",
+    mySeat: 0,
+    playerNames: ["__bunny", "RubberToy"],
+    forcedPrompt: { kind: "choose_trigger", source: null, activeSeat: 0, options: ["VULTURE", "ALLIGATOR"] },
+  });
+  const vulAlliVm = ctrl.getViewModel();
+  assert(vulAlliVm.displayedPlan.actions[0].label === "Click Vulture first in top bar", `unexpected vulture chooser label: ${vulAlliVm.displayedPlan.actions[0].label}`);
+
   // Recent games rolling store: default 3 keeps newest 3 with rich labels, configurable to 5.
   for (const tid of ["1001", "1002", "1003", "1004"]) {
     ctrl.saveRecentGame({ version: "0.3.4", tableUrl: `https://boardgamearena.com/12/fliptoons?table=${tid}` });

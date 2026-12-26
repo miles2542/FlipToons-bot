@@ -611,7 +611,7 @@
         },
       });
 
-      let extVersion = "0.3.4";
+      let extVersion = "0.3.5";
       try {
         if (runtimeApi && typeof runtimeApi.getManifest === "function") {
           const mf = runtimeApi.getManifest();
@@ -764,6 +764,34 @@
         getDebugFilename(tableId) {
           return getDebugFilenameFor(tableId);
         },
+        onSaveDebugJson(tableId) {
+          const payload = getDebugPayloadFor(tableId);
+          const filename = getDebugFilenameFor(tableId);
+          if (!runtimeApi || typeof runtimeApi.sendMessage !== "function") {
+            return Promise.resolve({ ok: false, error: "runtime messaging unavailable" });
+          }
+          try {
+            const ret = runtimeApi.sendMessage({
+              type: "download_debug_json",
+              filename,
+              payload,
+            });
+            if (ret && typeof ret.then === "function") {
+              return ret;
+            }
+            return new Promise((resolve) => {
+              runtimeApi.sendMessage(
+                { type: "download_debug_json", filename, payload },
+                (resp) => resolve(resp || { ok: false })
+              );
+            });
+          } catch (err) {
+            return Promise.resolve({
+              ok: false,
+              error: err && err.message ? err.message : "Download failed",
+            });
+          }
+        },
         requestDebugBlobUrl(payload) {
           return requestDebugBlobUrl(payload);
         },
@@ -889,7 +917,7 @@
     window.addEventListener("pagehide", () => {
       if (controller && typeof controller.saveRecentGame === "function") {
         try {
-          let v = "0.3.4";
+          let v = "0.3.5";
           if (runtimeApi && typeof runtimeApi.getManifest === "function") {
             const mf = runtimeApi.getManifest();
             if (mf && mf.version) v = String(mf.version);

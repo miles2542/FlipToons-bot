@@ -398,9 +398,22 @@
     }
 
     if (forcedPrompt.kind === "choose_trigger") {
-      const opts = Array.isArray(forcedPrompt.options) && forcedPrompt.options.length > 0
-        ? forcedPrompt.options.map(titleCaseSource).filter(Boolean).join(" · ")
-        : "After-Market abilities";
+      const rawOpts = Array.isArray(forcedPrompt.options)
+        ? forcedPrompt.options.map((s) => String(s || "").toUpperCase()).filter(Boolean)
+        : [];
+      const hasVulture = rawOpts.includes("VULTURE");
+      const hasOtherTrigger = rawOpts.some((s) => s !== "VULTURE");
+      const optsText = rawOpts.map(titleCaseSource).filter(Boolean).join(" · ");
+      const label =
+        hasVulture && hasOtherTrigger
+          ? "Click Vulture first in top bar"
+          : "Click either in top bar";
+      const subline =
+        hasVulture && hasOtherTrigger
+          ? "Both resolve · Vulture first avoids extra dismiss"
+          : optsText
+          ? `All resolve (${optsText})`
+          : "All triggers will resolve";
       const action = {
         kind: "forced_prompt",
         verb: "Choose",
@@ -413,8 +426,8 @@
         isFree: true,
         isSubstep: false,
         isForced: true,
-        label: "Choose trigger order in top bar",
-        subline: opts,
+        label,
+        subline,
         stepIndex: 1,
         stepNumber: 1,
       };
@@ -2171,7 +2184,7 @@
     function getDebugSnapshot(extra) {
       return Object.assign(
         {
-          version: "0.3.4",
+          version: "0.3.5",
           exportedAt: new Date().toISOString(),
           engineInfo,
           settings: Object.assign({}, settings),
