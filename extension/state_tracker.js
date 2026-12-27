@@ -99,7 +99,7 @@
               const bgaSlot = parseDisplaySlot(cards[0].location);
               if (bgaSlot !== null) alligatorTargetSlot = bgaSlot + 6;
             }
-            return { phase: "market", subphase: "alligator_dismiss", alligatorTargetSlot, allowedDismissIds };
+            return { phase: "after_market", subphase: "alligator_dismiss", alligatorTargetSlot, allowedDismissIds };
           }
           if (src === "PANTHER") {
             return { phase: inAfterFlip ? "after_flip" : "market", subphase: "panther_dismiss", allowedDismissIds };
@@ -137,7 +137,7 @@
       case "playerPigPlacement":
         return { phase: "market", subphase: "pig_placement" };
       case "playerAlligatorDismiss":
-        return { phase: "market", subphase: "alligator_dismiss" };
+        return { phase: "after_market", subphase: "alligator_dismiss" };
       default:
         return null;
     }
@@ -524,7 +524,7 @@
         }
         case "cardRevealed": {
           const pid = args.playerId !== undefined ? String(args.playerId) : null;
-          const card = args.toonCard || args.card;
+          const card = args.toonCard1 || args.toonCard || args.card;
           if (pid && this.pidToSeat.has(pid) && card) {
             const seat = this.pidToSeat.get(pid);
             const ref = this.rememberCard(card);
@@ -547,7 +547,7 @@
         }
         case "cardStacked": {
           const pid = args.playerId !== undefined ? String(args.playerId) : null;
-          const card = args.toonCard || args.card;
+          const card = args.toonCard1 || args.toonCard || args.card;
           if (pid && this.pidToSeat.has(pid) && card) {
             const seat = this.pidToSeat.get(pid);
             const ref = this.rememberCard(card);
@@ -570,7 +570,7 @@
         }
         case "cardFlipped": {
           const pid = args.playerId !== undefined ? String(args.playerId) : null;
-          const card = args.toonCard || args.card;
+          const card = args.toonCard1 || args.toonCard || args.card;
           if (pid && this.pidToSeat.has(pid) && card) {
             const seat = this.pidToSeat.get(pid);
             const ref = this.rememberCard(card);
@@ -583,7 +583,7 @@
         }
         case "cardReturned": {
           const pid = args.playerId !== undefined ? String(args.playerId) : null;
-          const card = args.toonCard || args.card;
+          const card = args.toonCard1 || args.toonCard || args.card;
           if (pid && this.pidToSeat.has(pid) && card) {
             const seat = this.pidToSeat.get(pid);
             const ref = this.rememberCard(card);

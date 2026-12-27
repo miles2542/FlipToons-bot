@@ -1136,19 +1136,23 @@ impl GameState {
                 Ok(())
             }
             (SubPhase::SkunkDismiss { seat }, Action::TargetGridCard(opt_target)) => {
-                if let Some((slot_idx, depth)) = opt_target {
-                    if slot_idx >= NUM_GRID_SLOTS {
-                        return Err(IllegalActionReason::InvalidSlot);
+                let Some((slot_idx, depth)) = opt_target else {
+                    if self.has_any_dismissible_in_grid(registry, seat as usize) {
+                        return Err(IllegalActionReason::MandatoryActionCannotSkip);
                     }
-                    let Some(gc) = self.players[seat as usize].grid.stacks[slot_idx].get(depth) else {
-                        return Err(IllegalActionReason::InvalidTarget);
-                    };
-                    if gc.face_down {
-                        return Err(IllegalActionReason::CardFaceDown);
-                    }
-                    if registry.get(gc.card).cannot_be_dismissed() {
-                        return Err(IllegalActionReason::CannotBeDismissed);
-                    }
+                    return Ok(());
+                };
+                if slot_idx >= NUM_GRID_SLOTS {
+                    return Err(IllegalActionReason::InvalidSlot);
+                }
+                let Some(gc) = self.players[seat as usize].grid.stacks[slot_idx].get(depth) else {
+                    return Err(IllegalActionReason::InvalidTarget);
+                };
+                if gc.face_down {
+                    return Err(IllegalActionReason::CardFaceDown);
+                }
+                if registry.get(gc.card).cannot_be_dismissed() {
+                    return Err(IllegalActionReason::CannotBeDismissed);
                 }
                 Ok(())
             }
@@ -1756,7 +1760,9 @@ impl GameState {
                         }
                     }
                 }
-                out.push(Action::TargetGridCard(None));
+                if out.is_empty() {
+                    out.push(Action::TargetGridCard(None));
+                }
             }
             SubPhase::ButterflyDismiss { seat } => {
                 let grid = &self.players[seat as usize].grid;

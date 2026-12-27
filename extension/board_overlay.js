@@ -393,10 +393,14 @@
     ) {
       const grid = document.getElementById("fl-player-area-display-" + String(target.playerId));
       if (grid) {
-        const slots = grid.querySelectorAll(".slot");
         const slotIdx = typeof target.slot === "number" ? target.slot : null;
-        if (slotIdx != null && slots[slotIdx]) {
-          const cardsInSlot = slots[slotIdx].querySelectorAll(".fl-toon-card");
+        const slotEl =
+          slotIdx != null
+            ? grid.querySelector('.slot[data-slot-id="' + String(slotIdx) + '"]') ||
+              grid.querySelectorAll(".slot")[slotIdx]
+            : null;
+        if (slotEl) {
+          const cardsInSlot = slotEl.querySelectorAll(".fl-toon-card");
           if (cardsInSlot.length > 0) {
             const depthIdx =
               typeof target.depth === "number" && target.depth >= 1

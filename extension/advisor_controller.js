@@ -325,7 +325,7 @@
       const gridMatch =
         (t.cardId !== null && t.cardId !== undefined
           ? grid.find((g) => g && g.id === t.cardId)
-          : null) || (t.bgaSlot !== null && t.bgaSlot !== undefined ? findGridCard(grid, t.bgaSlot, null) : null);
+          : null) || (t.bgaSlot !== null && t.bgaSlot !== undefined ? findGridCard(grid, t.bgaSlot, null, t.typeArg ?? null) : null);
       const typeArg = t.typeArg ?? (gridMatch ? gridMatch.type_arg : null);
       const cardName = cardNameFor(typeArg, null);
       const srcLabel = titleCaseSource(forcedPrompt.source);
@@ -489,16 +489,45 @@
       .join(" · ");
   }
 
-  function findGridCard(grid, bgaSlot, depth) {
+  function findGridCard(grid, bgaSlot, depth, expectedTypeArg) {
     if (!Array.isArray(grid)) return null;
-    const stack = grid.filter((g) => g && g.bga_slot === bgaSlot);
+    const stack = grid
+      .filter((g) => g && g.bga_slot === bgaSlot)
+      .sort((a, b) => (a.depth || 1) - (b.depth || 1));
     if (stack.length === 0) return null;
+    const hasExpected = expectedTypeArg !== null && expectedTypeArg !== undefined;
+    const matchesExpected = (g) => !hasExpected || g.type_arg === expectedTypeArg;
+
+    // Engine depth is 1-based positional index in the depth-sorted stack (not raw BGA locationArg).
+    if (typeof depth === "number" && depth >= 1 && depth <= stack.length) {
+      const byPos = stack[depth - 1];
+      if (byPos && matchesExpected(byPos)) return byPos;
+    }
     if (depth !== null && depth !== undefined) {
-      const exact = stack.find((g) => g.depth === depth);
+      const exact = stack.find((g) => g.depth === depth && matchesExpected(g));
       if (exact) return exact;
     }
-    // Fallback to top of stack if depth wasn't matched.
-    stack.sort((a, b) => (a.depth || 1) - (b.depth || 1));
+    if (hasExpected) {
+      const matching = stack.filter((g) => g.type_arg === expectedTypeArg);
+      if (matching.length === 1) return matching[0];
+      if (matching.length > 1) {
+        if (typeof depth === "number" && depth >= 1) {
+          const targetIdx = depth - 1;
+          let best = matching[0];
+          let bestDist = Math.abs(stack.indexOf(best) - targetIdx);
+          for (let i = 1; i < matching.length; i++) {
+            const dist = Math.abs(stack.indexOf(matching[i]) - targetIdx);
+            if (dist < bestDist) {
+              best = matching[i];
+              bestDist = dist;
+            }
+          }
+          return best;
+        }
+        return matching[matching.length - 1];
+      }
+      return null;
+    }
     return stack[stack.length - 1];
   }
 
@@ -614,7 +643,7 @@
     if (action.kind === "dismiss" || action.kind === "target_dismiss") {
       const bgaSlot = action.bga_slot;
       const depth = action.depth;
-      const targetCard = findGridCard(grid, bgaSlot, depth);
+      const targetCard = findGridCard(grid, bgaSlot, depth, action.type_arg);
       const isFaceDown = Boolean(targetCard && targetCard.face_down);
       const typeArg = action.type_arg ?? (targetCard ? targetCard.type_arg : null);
       const name = isFaceDown ? "face-down" : cardNameFor(typeArg, action.card_name);
@@ -634,14 +663,13 @@
 
       let stackQualifier = null;
       if (stack.length > 1 && targetCard) {
-        const targetDepth = targetCard.depth || 1;
-        const maxDepth = stack[stack.length - 1].depth || stack.length;
-        if (targetDepth >= maxDepth) {
+        const targetIdx = stack.indexOf(targetCard);
+        if (targetIdx === stack.length - 1) {
           stackQualifier = "top";
-        } else {
-          const above =
-            stack.find((g) => (g.depth || 1) === targetDepth + 1) ||
-            stack[stack.length - 1];
+        } else if (targetIdx === 0 && stack.length >= 3) {
+          stackQualifier = "bottom";
+        } else if (targetIdx >= 0) {
+          const above = stack[targetIdx + 1];
           const aboveName = above && above.face_down
             ? "face-down"
             : cardNameFor(above ? above.type_arg : null, null);
@@ -943,7 +971,7 @@
     }
 
     if (step1.kind === "dismiss" || step1.kind === "target_dismiss") {
-      const prevCard = findGridCard(prevP.grid, step1.bga_slot, step1.depth);
+      const prevCard = findGridCard(prevP.grid, step1.bga_slot, step1.depth, step1.type_arg);
       if (!prevCard) return false;
       if (prevCard.id !== undefined && prevCard.id !== null) {
         const goneFromGrid = !(newP.grid || []).some((g) => g && g.id === prevCard.id);

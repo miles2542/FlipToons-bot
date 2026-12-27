@@ -635,6 +635,14 @@ fn s1_skunk_eagle_butterfly_dog_horse_snake_pig_invariants() {
     place(&mut gs.players[1].grid, 0, CardId::SNAIL, false); // 2
     gs.resolve_check_fame(&r);
     assert_eq!(gs.subphase, SubPhase::SkunkDismiss { seat: 0 });
+    assert!(
+        !gs.legal_actions(&r, false).contains(&Action::TargetGridCard(None)),
+        "SkunkDismiss is mandatory when dismissible cards exist"
+    );
+    assert_eq!(
+        gs.apply_action(&r, Action::TargetGridCard(None)),
+        Err(IllegalActionReason::MandatoryActionCannotSkip)
+    );
     // Dismiss Skunk itself!
     gs.apply_action(&r, Action::TargetGridCard(Some((bga_slot_to_idx(0).unwrap(), 0)))).unwrap();
     assert_eq!(gs.subphase, SubPhase::MarketAction);

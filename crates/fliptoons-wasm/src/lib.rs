@@ -373,6 +373,7 @@ fn build_game_state(input: &AdvisorStateInput, registry: &CardRegistry) -> Resul
 
     state.phase = match input.phase.to_ascii_lowercase().as_str() {
         "after_flip" | "afterflip" => Phase::AfterFlip,
+        "after_market" | "aftermarket" => Phase::AfterMarket,
         _ => Phase::Market,
     };
     let ap = state.active_player;

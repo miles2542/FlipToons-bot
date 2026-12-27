@@ -536,7 +536,125 @@ function runTrackerUnitRegressions(wb) {
   ctrl.updateSettings({ recentGamesLimit: 3 });
   assert(ctrl.getRecentGames().length === 3, "expected trim to 3 after lowering limit");
 
-  console.log("TRACKER_REGRESSIONS_PASS: 9/9 passed");
+  // 10) Skunk dismiss is mandatory (no Skip Dismiss) when dismissible cards exist.
+  const skunkState = {
+    season: "s1",
+    round: 2,
+    phase: "after_flip",
+    subphase: "skunk_dismiss",
+    active_player: 0,
+    first_player: 1,
+    critics_choice: null,
+    final_flip_triggered: false,
+    market: [
+      { type_arg: 13, id: 1 },
+      { type_arg: 16, id: 2 },
+      { type_arg: 21, id: 3 },
+      { type_arg: 25, id: 4 },
+      { type_arg: 28, id: 5 },
+    ],
+    toon_deck: [6, 7, 8, 9, 10, 11, 12],
+    players: [
+      {
+        fame: 5,
+        spendable_fame: 5,
+        actions_remaining: 2,
+        total_actions: 2,
+        acted_this_market: false,
+        deck: [],
+        dismissed: [{ type_arg: 1, id: 54 }, { type_arg: 1, id: 56 }],
+        grid: [
+          { bga_slot: 0, depth: 1, type_arg: 4, id: 58, face_down: false },
+          { bga_slot: 1, depth: 1, type_arg: 3, id: 59, face_down: false },
+          { bga_slot: 2, depth: 1, type_arg: 2, id: 57, face_down: false },
+          { bga_slot: 3, depth: 1, type_arg: 5, id: 55, face_down: false },
+        ],
+      },
+      {
+        fame: 8,
+        spendable_fame: 1,
+        actions_remaining: 1,
+        total_actions: 2,
+        acted_this_market: true,
+        deck: [13, 17],
+        dismissed: [],
+        grid: [
+          { bga_slot: 0, depth: 1, type_arg: 1, id: 60, face_down: false },
+          { bga_slot: 1, depth: 1, type_arg: 2, id: 61, face_down: false },
+          { bga_slot: 2, depth: 1, type_arg: 3, id: 62, face_down: false },
+          { bga_slot: 3, depth: 1, type_arg: 4, id: 63, face_down: false },
+          { bga_slot: 4, depth: 1, type_arg: 5, id: 64, face_down: false },
+          { bga_slot: 5, depth: 1, type_arg: 1, id: 65, face_down: false },
+        ],
+      },
+    ],
+    seed: 42,
+  };
+  const skunkSearch = JSON.parse(wb.advise_search(JSON.stringify(skunkState), 16, 4));
+  assert(
+    skunkSearch.candidates.length === 4 &&
+      skunkSearch.candidates.every((c) => c.actions.every((a) => a.kind !== "skip")),
+    `SkunkDismiss must offer 4 dismiss targets and no Skip Dismiss: ${JSON.stringify(skunkSearch.candidates.map((c) => c.summary))}`
+  );
+
+  // 11) 3-card stack target resolution with non-contiguous locationArg (e.g., [2, 3, 4]):
+  //     Dismiss RABBIT must bind cardId to the Rabbit (not top Starfish) and never label it "top".
+  const stackState = {
+    season: "combined",
+    round: 7,
+    phase: "after_market",
+    subphase: "alligator_dismiss",
+    alligator_target_slot: 10,
+    active_player: 0,
+    first_player: 1,
+    final_flip_triggered: true,
+    market: [],
+    players: [
+      {
+        fame: 32,
+        spendable_fame: 17,
+        actions_remaining: 0,
+        grid: [
+          { bga_slot: 4, depth: 2, type_arg: 14, id: 201, face_down: false }, // bottom Rabbit
+          { bga_slot: 4, depth: 3, type_arg: 14, id: 202, face_down: false }, // middle Rabbit
+          { bga_slot: 4, depth: 4, type_arg: 112, id: 203, face_down: false }, // top Starfish
+        ],
+      },
+      { fame: 23, spendable_fame: 0, actions_remaining: 0, grid: [] },
+    ],
+  };
+  const stackDec = ctrl.onDecisionState({
+    stateName: "playerPerformAction",
+    mySeat: 0,
+    playerNames: ["chauanhhd295", "PerledeCoco92"],
+    state: stackState,
+  });
+  ctrl.onSearchSnapshot(stackDec.reqId, {
+    phase: "fast",
+    done: true,
+    progress: 1,
+    data: {
+      mode: "final_market_exact_pmf",
+      total_rollouts: 1,
+      v_vec: [0.94, 0.06],
+      candidates: [
+        { summary: "Dismiss RABBIT (slot 4)", win_prob: 0.94, score: 0.94, rollouts: 1, actions: [{ kind: "target_dismiss", bga_slot: 4, depth: 1, type_arg: 14 }] },
+        { summary: "Dismiss RABBIT (slot 4)", win_prob: 0.935, score: 0.935, rollouts: 1, actions: [{ kind: "target_dismiss", bga_slot: 4, depth: 2, type_arg: 14 }] },
+        { summary: "Dismiss STARFISH (slot 4)", win_prob: 0.929, score: 0.929, rollouts: 1, actions: [{ kind: "target_dismiss", bga_slot: 4, depth: 3, type_arg: 112 }] },
+      ],
+    },
+  });
+  const stackVm = ctrl.getViewModel();
+  const bottomStep = stackVm.displayedPlan.actions[0];
+  assert(bottomStep.cardId === 201, `expected bottom Rabbit cardId=201, got ${bottomStep.cardId}`);
+  assert(bottomStep.label === "Dismiss Rabbit (bottom-mid · bottom)", `unexpected bottom label: ${bottomStep.label}`);
+  const midStep = stackVm.alternatives[0].actions[0];
+  assert(midStep.cardId === 202, `expected middle Rabbit cardId=202, got ${midStep.cardId}`);
+  assert(midStep.label === "Dismiss Rabbit (bottom-mid · under Starfish)", `unexpected mid label: ${midStep.label}`);
+  const topStep = stackVm.alternatives[1].actions[0];
+  assert(topStep.cardId === 203, `expected top Starfish cardId=203, got ${topStep.cardId}`);
+
+  console.log("TRACKER_REGRESSIONS_PASS: 11/11 passed");
 }
 
 main();
