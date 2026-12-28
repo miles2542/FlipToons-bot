@@ -824,15 +824,26 @@ fn enumerate_prefix_candidates(
                     .unwrap_or(0);
                 (0u8, 0i16, auto_prio, slot_idx, depth)
             }
-            _ => (1u8, 0i16, 0u8, 0usize, 0usize),
+            Action::HireMarketSlot(slot) | Action::CrowChoose(Some(slot)) => {
+                (1u8, slot as i16, 0u8, slot, 0usize)
+            }
+            _ => (2u8, 0i16, 0u8, 0usize, 0usize),
         });
 
         let mut seen_raccoon_types: HashSet<(u8, u8)> = HashSet::new();
         let mut seen_grid_card_ids: HashSet<u8> = HashSet::new();
+        let mut seen_hire_card_ids: HashSet<u8> = HashSet::new();
         let mut raccoon_cache: [Option<[f32; NUM_ACTIONS]>; MAX_PLAYERS] = [None; MAX_PLAYERS];
 
         for action in legal_actions {
             match action {
+                Action::HireMarketSlot(slot) | Action::CrowChoose(Some(slot)) => {
+                    if let Some(inst) = cur.market[slot] {
+                        if !seen_hire_card_ids.insert(inst.card.0) {
+                            continue;
+                        }
+                    }
+                }
                 Action::DismissGridCard { slot_idx, depth } => {
                     if let Some(gc) = cur.players[hero as usize].grid.stacks[slot_idx].get(depth) {
                         if !seen_grid_card_ids.insert(gc.card.0) {
@@ -2229,6 +2240,51 @@ mod tests {
             cands[0].log_prior > -5.0,
             "Hire-first sequence must retain its high prior rather than reversed Dismiss-first prior (got {})",
             cands[0].log_prior
+        );
+    }
+
+    #[test]
+    fn duplicate_market_cards_canonicalize_to_cheapest_slot_while_allowing_double_hire() {
+        let registry = CardRegistry::new();
+        let net = PolicyValueNet::new_deterministic(31);
+        let mut st = GameState::new(&registry, Season::Season1, 2, 10, 20);
+        st.phase = Phase::Market;
+        st.subphase = SubPhase::MarketAction;
+        st.active_player = 0;
+        st.players[0].spendable_fame = 20;
+        st.players[0].actions_remaining = 2;
+        st.market = [None; MAX_MARKET_SLOTS];
+        st.market[0] = Some(CardInstance::new(CardId::BUTTERFLY, 100));
+        st.market[1] = Some(CardInstance::new(CardId::DOG, 101)); // 4 Fame
+        st.market[2] = Some(CardInstance::new(CardId::DOG, 102)); // 7 Fame
+        st.market[3] = Some(CardInstance::new(CardId::DOG, 103)); // 10 Fame
+        st.market[4] = Some(CardInstance::new(CardId::CAMEL, 104)); // 15 Fame
+
+        // Even if the raw NN prior favors the pricier slot 2 Dog over slot 1 Dog,
+        // canonical deduplication must only branch on the cheapest Dog (slot 1) first.
+        let mut root_probs = [1e-4f32; NUM_ACTIONS];
+        let hire1 = crate::rl::encode_canonical_action(&st, Action::HireMarketSlot(1)).unwrap();
+        let hire2 = crate::rl::encode_canonical_action(&st, Action::HireMarketSlot(2)).unwrap();
+        let hire3 = crate::rl::encode_canonical_action(&st, Action::HireMarketSlot(3)).unwrap();
+        root_probs[hire1] = 0.25;
+        root_probs[hire2] = 0.50;
+        root_probs[hire3] = 0.15;
+
+        let (cands, _) = enumerate_prefix_candidates(&st, &registry, &net, &root_probs, 64);
+        assert!(!cands.is_empty());
+        assert!(
+            cands.iter().all(|c| !matches!(
+                c.actions.first(),
+                Some(Action::HireMarketSlot(2) | Action::HireMarketSlot(3))
+            )),
+            "must never start by hiring a pricier duplicate Dog slot"
+        );
+        assert!(
+            cands.iter().any(|c| c.actions.starts_with(&[
+                Action::HireMarketSlot(1),
+                Action::HireMarketSlot(2),
+            ])),
+            "buying two Dogs in one turn must still be enumerated via cheapest pair (slot 1 -> slot 2)"
         );
     }
 }

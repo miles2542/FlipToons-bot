@@ -407,10 +407,14 @@
       const label =
         hasVulture && hasOtherTrigger
           ? "Click Vulture first in top bar"
+          : rawOpts.length >= 3
+          ? "Click any in top bar"
           : "Click either in top bar";
       const subline =
         hasVulture && hasOtherTrigger
-          ? "Both resolve · Vulture first avoids extra dismiss"
+          ? rawOpts.length >= 3
+            ? "All resolve · Vulture first avoids extra dismiss"
+            : "Both resolve · Vulture first avoids extra dismiss"
           : optsText
           ? `All resolve (${optsText})`
           : "All triggers will resolve";
