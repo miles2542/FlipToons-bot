@@ -5209,37 +5209,74 @@ impl SearchSessionV3 {
                 &mut self.nn_evals,
             );
 
+            // First pass: accumulate pooled 2nd-action values across worlds for root_world_invariant
+            // candidates so we select a single non-clairvoyant 2nd action (max_a2 E_w[V_w(a1, a2)])
+            // rather than peeking at each world's hidden refill (E_w[max_a2 V_w(a1, a2)]).
             let mut rep_slot_for_cand: Vec<Option<usize>> = vec![None; self.candidates.len()];
-            for (idx, entries) in slot_branches {
+            for (idx, entries) in &slot_branches {
                 if entries.is_empty() {
                     continue;
                 }
-                let mut best_b = entries[0].0;
-                let mut max_v = branch_vals[best_b];
-                for &(b_idx, _, _) in entries.iter().skip(1) {
-                    if branch_vals[b_idx] > max_v {
-                        max_v = branch_vals[b_idx];
-                        best_b = b_idx;
-                    }
-                }
-                after_games[idx] = branch_games[best_b];
-
-                let ci = cand_indices[idx];
+                let ci = cand_indices[*idx];
                 if self.candidates[ci].root_world_invariant {
                     if rep_slot_for_cand[ci].is_none() {
-                        rep_slot_for_cand[ci] = Some(idx);
+                        rep_slot_for_cand[ci] = Some(*idx);
                     }
-                    for &(b_idx, k_idx, _) in &entries {
+                    for &(b_idx, k_idx, _) in entries {
                         if k_idx < self.candidates[ci].second_action_v_sum.len() {
                             self.candidates[ci].second_action_v_sum[k_idx] += branch_vals[b_idx];
                             self.candidates[ci].second_action_counts[k_idx] += 1;
                         }
                     }
                 }
+            }
+
+            let mut pooled_best_k: Vec<Option<usize>> = vec![None; self.candidates.len()];
+            for ci in 0..self.candidates.len() {
+                if !self.candidates[ci].root_world_invariant {
+                    continue;
+                }
+                let mut best_k: Option<usize> = None;
+                let mut best_mean = f64::NEG_INFINITY;
+                for k in 0..self.candidates[ci].second_action_counts.len() {
+                    let cnt = self.candidates[ci].second_action_counts[k];
+                    if cnt > 0 {
+                        let mean = self.candidates[ci].second_action_v_sum[k] / (cnt as f64);
+                        if mean > best_mean {
+                            best_mean = mean;
+                            best_k = Some(k);
+                        }
+                    }
+                }
+                pooled_best_k[ci] = best_k;
+            }
+
+            for (idx, entries) in slot_branches {
+                if entries.is_empty() {
+                    continue;
+                }
+                let ci = cand_indices[idx];
+                let (best_b, selected_v) = if self.candidates[ci].root_world_invariant {
+                    let chosen = pooled_best_k[ci]
+                        .and_then(|bk| entries.iter().find(|&&(_, k_idx, _)| k_idx == bk).copied())
+                        .unwrap_or(entries[0]);
+                    (chosen.0, branch_vals[chosen.0])
+                } else {
+                    let mut best_b = entries[0].0;
+                    let mut max_v = branch_vals[best_b];
+                    for &(b_idx, _, _) in entries.iter().skip(1) {
+                        if branch_vals[b_idx] > max_v {
+                            max_v = branch_vals[b_idx];
+                            best_b = b_idx;
+                        }
+                    }
+                    (best_b, max_v)
+                };
+                after_games[idx] = branch_games[best_b];
 
                 // Use exact V_after of the selected best_b afterstate so Phase B's CV anchor
                 // matches after_games[idx] with zero soft-avg bias against 1-branch Pass.
-                vals[idx] = max_v;
+                vals[idx] = selected_v;
             }
 
             // Write the searched best 2nd action (pooled mean across evaluated worlds) into pv_actions
@@ -5249,25 +5286,10 @@ impl SearchSessionV3 {
                     continue;
                 };
                 let root_act = self.candidates[ci].root_action;
-                let best_a2_id = self.candidates[ci].cached_second_top.as_ref().and_then(|top| {
-                    let mut best_k: Option<usize> = None;
-                    let mut best_mean = f64::NEG_INFINITY;
-                    for k in 0..top.len() {
-                        let cnt = self.candidates[ci]
-                            .second_action_counts
-                            .get(k)
-                            .copied()
-                            .unwrap_or(0);
-                        if cnt > 0 {
-                            let mean = self.candidates[ci].second_action_v_sum[k] / (cnt as f64);
-                            if mean > best_mean {
-                                best_mean = mean;
-                                best_k = Some(k);
-                            }
-                        }
-                    }
-                    best_k.map(|k| top[k].0)
-                });
+                let best_a2_id = self.candidates[ci]
+                    .cached_second_top
+                    .as_ref()
+                    .and_then(|top| pooled_best_k[ci].and_then(|k| top.get(k).map(|x| x.0)));
                 let decoded_a2 = best_a2_id.and_then(|a2_id| {
                     decode_action_for(
                         &rls[rep_idx].game,
@@ -5347,6 +5369,26 @@ impl SearchSessionV3 {
         for (idx, &ci) in cand_map.iter().enumerate() {
             self.candidates[ci].fast_v_sum += vals[idx];
             self.candidates[ci].fast_worlds += 1;
+        }
+        // Keep fast_v_sum aligned with the single pooled best 2nd action across chunks.
+        for ci in 0..k_len {
+            let c = &mut self.candidates[ci];
+            if c.root_world_invariant && c.fast_worlds > 0 {
+                let mut best_mean = f64::NEG_INFINITY;
+                let mut best_sum = None;
+                for k in 0..c.second_action_counts.len() {
+                    if c.second_action_counts[k] == c.fast_worlds {
+                        let m = c.second_action_v_sum[k] / (c.fast_worlds as f64);
+                        if m > best_mean {
+                            best_mean = m;
+                            best_sum = Some(c.second_action_v_sum[k]);
+                        }
+                    }
+                }
+                if let Some(s) = best_sum {
+                    c.fast_v_sum = s;
+                }
+            }
         }
         self.fast_worlds_done += n_worlds;
     }
@@ -8464,5 +8506,48 @@ mod tests {
                 "Hire HORSE in Final Market must not be marked exact because market refill is hidden"
             );
         }
+    }
+
+    #[test]
+    fn non_final_full_turn_uses_pooled_non_clairvoyant_second_action() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v4(60606, 1);
+        let cfg = SearchV3Config::fast_only(16);
+
+        let mut st = advance_to_market_season(&reg, Season::Season1, 2, 8601);
+        let hero = st.active_player as usize;
+        st.round = 2;
+        st.players[hero].spendable_fame = 10;
+        st.players[hero].actions_remaining = 2;
+        st.market[2] = Some(crate::deck::CardInstance::new(CardId::HORSE, 801));
+
+        let mut sess = SearchSessionV3::new_v4(&st, &reg, &net, cfg, 9601);
+        while !sess.is_done() {
+            sess.step_unit_v4(&reg, &net);
+        }
+
+        let mut checked = 0usize;
+        for c in &sess.candidates {
+            if c.root_world_invariant && !c.second_action_counts.is_empty() && c.fast_worlds > 0 {
+                let pooled_max = c
+                    .second_action_v_sum
+                    .iter()
+                    .zip(c.second_action_counts.iter())
+                    .filter(|&(_, &cnt)| cnt == c.fast_worlds)
+                    .map(|(&s, &cnt)| s / (cnt as f64))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if pooled_max.is_finite() {
+                    assert!(
+                        (c.fast_mean() - pooled_max).abs() < 1e-9,
+                        "root_world_invariant candidate {:?} has clairvoyance inflation: fast_mean={} vs pooled_max={}",
+                        c.root_action,
+                        c.fast_mean(),
+                        pooled_max
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "expected at least one 2-action root_world_invariant candidate");
     }
 }
