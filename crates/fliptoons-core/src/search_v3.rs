@@ -2043,21 +2043,16 @@ fn deduplicated_legal_actions(state: &GameState, registry: &CardRegistry) -> Vec
         Action::DismissGridCard { slot_idx, depth } => {
             let grid = &state.players[hero].grid;
             let cost = grid.dismiss_cost(registry, slot_idx, depth).unwrap_or(i16::MAX);
-            let auto_prio = grid.stacks[slot_idx]
-                .get(depth)
-                .map(|gc| {
-                    let def = registry.get(gc.card);
-                    if matches!(
-                        def.after_market,
-                        crate::card::AfterMarketKind::DismissSelfIfLowerRow
-                    ) && crate::grid::is_lower_row(slot_idx)
-                    {
-                        1u8
-                    } else {
-                        0u8
-                    }
-                })
-                .unwrap_or(0);
+            let auto_prio = if state.is_guaranteed_free_after_market_dismiss(
+                registry,
+                hero,
+                slot_idx,
+                depth,
+            ) {
+                1u8
+            } else {
+                0u8
+            };
             (0u8, cost, auto_prio, slot_idx, depth)
         }
         Action::TargetGridCard(Some((slot_idx, depth))) => {
@@ -2079,16 +2074,36 @@ fn deduplicated_legal_actions(state: &GameState, registry: &CardRegistry) -> Vec
                 .unwrap_or(0);
             (0u8, 0i16, auto_prio, slot_idx, depth)
         }
-        _ => (1u8, 0i16, 0u8, 0usize, 0usize),
+        Action::HireMarketSlot(slot) | Action::CrowChoose(Some(slot)) => {
+            (1u8, slot as i16, 0u8, slot, 0usize)
+        }
+        _ => (2u8, 0i16, 0u8, 0usize, 0usize),
     });
 
     let mut seen_grid: HashSet<u8> = HashSet::new();
+    let mut seen_hire: HashSet<u8> = HashSet::new();
     let mut seen_raccoon: HashSet<(u8, u8)> = HashSet::new();
     let mut out = Vec::with_capacity(legal.len());
     for act in legal {
         match act {
-            Action::DismissGridCard { slot_idx, depth }
-            | Action::TargetGridCard(Some((slot_idx, depth))) => {
+            Action::HireMarketSlot(slot) | Action::CrowChoose(Some(slot)) => {
+                if let Some(inst) = state.market[slot] {
+                    if !seen_hire.insert(inst.card.0) {
+                        continue;
+                    }
+                }
+            }
+            Action::DismissGridCard { slot_idx, depth } => {
+                if state.is_guaranteed_free_after_market_dismiss(registry, hero, slot_idx, depth) {
+                    continue;
+                }
+                if let Some(gc) = state.players[hero].grid.stacks[slot_idx].get(depth) {
+                    if !seen_grid.insert(gc.card.0) {
+                        continue;
+                    }
+                }
+            }
+            Action::TargetGridCard(Some((slot_idx, depth))) => {
                 if let Some(gc) = state.players[hero].grid.stacks[slot_idx].get(depth) {
                     if !seen_grid.insert(gc.card.0) {
                         continue;
@@ -2107,6 +2122,110 @@ fn deduplicated_legal_actions(state: &GameState, registry: &CardRegistry) -> Vec
         out.push(act);
     }
     out
+}
+
+fn mask_dominated_market_actions_v4(
+    state: &GameState,
+    raccoon_pile: Option<u8>,
+    registry: &CardRegistry,
+    mask: &mut [bool; NUM_ACTIONS_V4],
+) {
+    if state.phase != Phase::Market || state.subphase != SubPhase::MarketAction {
+        return;
+    }
+    let hero = state.active_player as usize;
+    let mut seen_hire: HashSet<u8> = HashSet::new();
+    for slot in 0..state.market_slot_count() {
+        let aid = ACT_MARKET_START_V4 + slot;
+        if aid < NUM_ACTIONS_V4 && mask[aid] {
+            if let Some(inst) = state.market[slot] {
+                if !seen_hire.insert(inst.card.0) {
+                    mask[aid] = false;
+                }
+            }
+        }
+    }
+    for aid in ACT_GRID_TARGET_START_V4..ACT_RACCOON_PILE_START_V4 {
+        if aid < NUM_ACTIONS_V4 && mask[aid] {
+            if let Some(Action::DismissGridCard { slot_idx, depth }) =
+                decode_action_for(state, registry, raccoon_pile, aid, true)
+            {
+                if state.is_guaranteed_free_after_market_dismiss(registry, hero, slot_idx, depth) {
+                    if let Some(card_id) = state.players[hero].grid.stacks[slot_idx].get(depth).map(|g| g.card) {
+                    let has_non_auto_copy = state.players[hero]
+                        .grid
+                        .stacks
+                        .iter()
+                        .enumerate()
+                        .any(|(s, st)| {
+                            st.as_slice().iter().enumerate().any(|(d, gc)| {
+                                !gc.face_down
+                                    && gc.card == card_id
+                                    && !state.is_guaranteed_free_after_market_dismiss(
+                                        registry, hero, s, d,
+                                    )
+                            })
+                        });
+                        if !has_non_auto_copy {
+                            mask[aid] = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn mask_dominated_market_actions_v23(
+    state: &GameState,
+    raccoon_pile: Option<u8>,
+    registry: &CardRegistry,
+    mask: &mut [bool; NUM_ACTIONS],
+) {
+    if state.phase != Phase::Market || state.subphase != SubPhase::MarketAction {
+        return;
+    }
+    let hero = state.active_player as usize;
+    let mut seen_hire: HashSet<u8> = HashSet::new();
+    for slot in 0..state.market_slot_count() {
+        let aid = crate::rl::ACT_MARKET_START + slot;
+        if aid < NUM_ACTIONS && mask[aid] {
+            if let Some(inst) = state.market[slot] {
+                if !seen_hire.insert(inst.card.0) {
+                    mask[aid] = false;
+                }
+            }
+        }
+    }
+    for aid in crate::rl::ACT_GRID_TARGET_START..crate::rl::ACT_RACCOON_PILE_START {
+        if aid < NUM_ACTIONS && mask[aid] {
+            if let Some(Action::DismissGridCard { slot_idx, depth }) =
+                decode_action_for(state, registry, raccoon_pile, aid, false)
+            {
+                if state.is_guaranteed_free_after_market_dismiss(registry, hero, slot_idx, depth) {
+                    if let Some(card_id) = state.players[hero].grid.stacks[slot_idx].get(depth).map(|g| g.card) {
+                    let has_non_auto_copy = state.players[hero]
+                        .grid
+                        .stacks
+                        .iter()
+                        .enumerate()
+                        .any(|(s, st)| {
+                            st.as_slice().iter().enumerate().any(|(d, gc)| {
+                                !gc.face_down
+                                    && gc.card == card_id
+                                    && !state.is_guaranteed_free_after_market_dismiss(
+                                        registry, hero, s, d,
+                                    )
+                            })
+                        });
+                        if !has_non_auto_copy {
+                            mask[aid] = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Builds the display PV for a single root action: root action + greedy deterministic follow-ups
@@ -2257,6 +2376,7 @@ fn build_greedy_pv_v4(
 
     for _ in 0..7 {
         fill_legal_action_mask_v4(&cur, None, registry, &mut bufs.masks_batch[0]);
+        mask_dominated_market_actions_v4(&cur, None, registry, &mut bufs.masks_batch[0]);
         let mut count = 0usize;
         let mut sole = 0usize;
         for (i, &ok) in bufs.masks_batch[0].iter().enumerate() {
@@ -4180,6 +4300,9 @@ impl SearchSessionV3 {
         };
 
         // 2. Evaluate each candidate with full-turn Final Market branching (top-8 2nd actions).
+        const HIDDEN_REFILL_WORLDS: u32 = 16;
+        const SECOND_ACTION_REFILL_WORLDS: u32 = 8;
+
         for ci in 0..self.candidates.len() {
             if self.phase == SearchV3Phase::Deep && !self.candidates[ci].deep_active {
                 continue;
@@ -4189,39 +4312,50 @@ impl SearchSessionV3 {
             if probe.apply_action(registry, root_act).is_err() {
                 continue;
             }
-            let reveals = step_reveals_hidden(&self.sanitized_root, root_act, &probe);
-            // If root_action reveals a hidden market refill and hero still has decisions,
-            // average over 4 CRN refill worlds to prevent overfitting to one determinized refill.
-            let num_refill_worlds: u32 = if reveals { 4 } else { 1 };
-            let mc_per_world = (target_mc / num_refill_worlds).max(64);
+            let reveals_now = step_reveals_hidden(&self.sanitized_root, root_act, &probe);
+            let enters_hidden_subphase = !reveals_now
+                && matches!(
+                    probe.subphase,
+                    SubPhase::HorseMarketCycle { .. }
+                        | SubPhase::CrowHire { .. }
+                        | SubPhase::PigPlacement { .. }
+                );
 
-            let mut wp_sum = 0.0f64;
-            let mut cand_exact = !reveals;
+            let mut wp_final = 0.0f64;
+            let mut cand_exact = !(reveals_now || enters_hidden_subphase);
             let mut last_fstats: Option<FlipStats> = None;
             let mut best_followup_act: Option<Action> = None;
 
-            for rw in 0..num_refill_worlds {
-                let rw_seed = splitmix64(
-                    self.seed
-                        ^ 0xF1A1_0002
-                        ^ ((rw as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-                );
-                let mut st = self.sanitized_root;
-                if reveals {
-                    st.toon_deck.shuffle_by_crn_key(rw_seed, 0);
-                }
-                if st.apply_action(registry, root_act).is_err() {
-                    continue;
-                }
-                let mut rl = RlState::new(st);
-                let done_rl = advance_to_decision_or_terminal_for(&mut rl, registry, is_v4);
+            if enters_hidden_subphase {
+                // Delayed hidden reveal (e.g. Hire Horse -> HorseMarketCycle, Horse slot 0..m-2,
+                // or Dismiss Crow -> CrowHire): hero chooses `a2` BEFORE seeing the refill, so
+                // evaluate `max_{a2} E_rw[wp(rw, a2)]` across 16 CRN shuffled toon_deck worlds
+                // (zero clairvoyance, zero 1-world overfitting).
+                let num_worlds = HIDDEN_REFILL_WORLDS;
+                let mc_per_world = (target_mc / num_worlds).max(64);
+                let mut rl_det = RlState::new(probe);
+                let done_rl = advance_to_decision_or_terminal_for(&mut rl_det, registry, is_v4);
 
                 if done_rl
-                    || matches!(rl.game.phase, Phase::Flip | Phase::FinalFlip | Phase::GameOver)
-                    || rl.game.active_player != self.hero
+                    || matches!(
+                        rl_det.game.phase,
+                        Phase::Flip | Phase::FinalFlip | Phase::GameOver
+                    )
+                    || rl_det.game.active_player != self.hero
                 {
-                    let mut arr = [rl];
-                    let ws = [rw_seed];
+                    let mut arr: Vec<RlState> = Vec::with_capacity(num_worlds as usize);
+                    let mut ws: Vec<u64> = Vec::with_capacity(num_worlds as usize);
+                    for rw in 0..num_worlds {
+                        let rw_seed = splitmix64(
+                            self.seed
+                                ^ 0xF1A1_0002
+                                ^ ((rw as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                        );
+                        let mut st = rl_det.game;
+                        st.toon_deck.shuffle_by_crn_key(rw_seed, 0);
+                        arr.push(RlState::new(st));
+                        ws.push(rw_seed);
+                    }
                     rollout_to_afterstate_batched_net(
                         &mut arr,
                         &ws,
@@ -4231,49 +4365,64 @@ impl SearchSessionV3 {
                         0.0,
                         &mut self.nn_evals,
                     );
-                    let (wp, fstats, is_ex, _) = eval_final_post(
-                        &arr[0].game,
-                        mc_per_world,
-                        splitmix64(self.seed ^ 0xF1A1_0003 ^ (rw as u64)),
-                        self.base_independent,
-                        &self.opp_pmfs,
-                    );
-                    wp_sum += wp;
-                    cand_exact &= is_ex;
-                    last_fstats = Some(fstats);
+                    let mut wp_sum = 0.0f64;
+                    for (rw, r) in arr.iter().enumerate() {
+                        let (wp, fstats, _, _) = eval_final_post(
+                            &r.game,
+                            mc_per_world,
+                            splitmix64(self.seed ^ 0xF1A1_0003 ^ (rw as u64)),
+                            self.base_independent,
+                            &self.opp_pmfs,
+                        );
+                        wp_sum += wp;
+                        last_fstats = Some(fstats);
+                    }
+                    wp_final = wp_sum / (num_worlds as f64);
                 } else {
-                    // Hero still has another action in Final Market: branch top-8 legal actions + Pass.
                     let top: Vec<(usize, f32)> = match net {
                         SearchNet::V23(net23) => {
                             let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
                             let mut xg = [0.0f32; F_GLOBAL];
                             let mut sm = [false; MAX_PLAYERS];
-                            rl.encode_observation(registry, &mut xs, &mut xg, &mut sm);
-                            let sub = rl.rl_subphase();
+                            rl_det.encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                            let sub = rl_det.rl_subphase();
                             let mut logits = [0.0f32; NUM_ACTIONS];
                             let mut rel_v = [0.0f32; MAX_PLAYERS];
                             net23.forward_one(&xs, &xg, &sm, sub, &mut logits, &mut rel_v);
                             self.nn_evals += 1;
                             let mut mask = [false; NUM_ACTIONS];
-                            rl.fill_action_mask(registry, &mut mask);
+                            rl_det.fill_action_mask(registry, &mut mask);
+                            mask_dominated_market_actions_v23(
+                                &rl_det.game,
+                                rl_det.raccoon_selected_pile,
+                                registry,
+                                &mut mask,
+                            );
                             let probs = legal_softmax(&logits, &mask);
                             select_top_k_with_pass(&probs, &mask, 8)
                         }
                         SearchNet::V4(net4) => {
                             let bufs = self.v4_bufs.get_or_insert_with(V4ScratchBufs::new);
                             encode_observation_v4_with_raccoon_into(
-                                &rl.game,
-                                rl.game.active_player as usize,
-                                rl.raccoon_selected_pile,
+                                &rl_det.game,
+                                rl_det.game.active_player as usize,
+                                rl_det.raccoon_selected_pile,
                                 registry,
                                 false,
                                 &mut bufs.obs_batch[0],
                             );
-                            let (logits, _rel_v) = net4.forward(&bufs.obs_batch[0], &mut bufs.scratch);
+                            let (logits, _rel_v) =
+                                net4.forward(&bufs.obs_batch[0], &mut bufs.scratch);
                             self.nn_evals += 1;
                             fill_legal_action_mask_v4(
-                                &rl.game,
-                                rl.raccoon_selected_pile,
+                                &rl_det.game,
+                                rl_det.raccoon_selected_pile,
+                                registry,
+                                &mut bufs.masks_batch[0],
+                            );
+                            mask_dominated_market_actions_v4(
+                                &rl_det.game,
+                                rl_det.raccoon_selected_pile,
                                 registry,
                                 &mut bufs.masks_batch[0],
                             );
@@ -4284,17 +4433,103 @@ impl SearchSessionV3 {
 
                     let mut best_wp = f64::NEG_INFINITY;
                     let mut best_fs: Option<FlipStats> = None;
-                    let mut best_ex = true;
                     let mut best_a2_id: Option<usize> = None;
 
                     for (a2_id, _) in top {
-                        let mut child = rl.clone();
-                        if apply_single_canonical_action_for(&mut child, registry, a2_id, is_v4)
-                            .is_err()
-                        {
+                        let mut arr: Vec<RlState> = Vec::with_capacity(num_worlds as usize);
+                        let mut ws: Vec<u64> = Vec::with_capacity(num_worlds as usize);
+                        for rw in 0..num_worlds {
+                            let rw_seed = splitmix64(
+                                self.seed
+                                    ^ 0xF1A1_0002
+                                    ^ ((rw as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                            );
+                            let mut child = rl_det.clone();
+                            child.game.toon_deck.shuffle_by_crn_key(rw_seed, 0);
+                            if apply_single_canonical_action_for(&mut child, registry, a2_id, is_v4)
+                                .is_err()
+                            {
+                                continue;
+                            }
+                            arr.push(child);
+                            ws.push(rw_seed);
+                        }
+                        if arr.is_empty() {
                             continue;
                         }
-                        let mut arr = [child];
+                        rollout_to_afterstate_batched_net(
+                            &mut arr,
+                            &ws,
+                            registry,
+                            net,
+                            &mut self.v4_bufs,
+                            0.0,
+                            &mut self.nn_evals,
+                        );
+                        let mut sum_wp = 0.0f64;
+                        let mut fs_last = None;
+                        for (rw, r) in arr.iter().enumerate() {
+                            let (wp, fstats, _, _) = eval_final_post(
+                                &r.game,
+                                mc_per_world,
+                                splitmix64(self.seed ^ 0xF1A1_0003 ^ (rw as u64)),
+                                self.base_independent,
+                                &self.opp_pmfs,
+                            );
+                            sum_wp += wp;
+                            fs_last = Some(fstats);
+                        }
+                        let mean_wp = sum_wp / (arr.len() as f64);
+                        if mean_wp > best_wp {
+                            best_wp = mean_wp;
+                            best_fs = fs_last;
+                            best_a2_id = Some(a2_id);
+                        }
+                    }
+
+                    if best_wp.is_finite() {
+                        wp_final = best_wp;
+                        last_fstats = best_fs;
+                        if let Some(a2_id) = best_a2_id {
+                            best_followup_act = decode_action_for(
+                                &rl_det.game,
+                                registry,
+                                rl_det.raccoon_selected_pile,
+                                a2_id,
+                                is_v4,
+                            );
+                        }
+                    }
+                }
+            } else {
+                // Either `reveals_now` (refill already revealed by `root_act` -> average over
+                // 16 CRN refill worlds with post-reveal optimal `a2`), or deterministic `root_act`
+                // (`num_refill_worlds = 1`).
+                let num_refill_worlds: u32 = if reveals_now { HIDDEN_REFILL_WORLDS } else { 1 };
+                let mc_per_world = (target_mc / num_refill_worlds).max(64);
+                let mut wp_sum = 0.0f64;
+
+                for rw in 0..num_refill_worlds {
+                    let rw_seed = splitmix64(
+                        self.seed
+                            ^ 0xF1A1_0002
+                            ^ ((rw as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    );
+                    let mut st = self.sanitized_root;
+                    if reveals_now {
+                        st.toon_deck.shuffle_by_crn_key(rw_seed, 0);
+                    }
+                    if st.apply_action(registry, root_act).is_err() {
+                        continue;
+                    }
+                    let mut rl = RlState::new(st);
+                    let done_rl = advance_to_decision_or_terminal_for(&mut rl, registry, is_v4);
+
+                    if done_rl
+                        || matches!(rl.game.phase, Phase::Flip | Phase::FinalFlip | Phase::GameOver)
+                        || rl.game.active_player != self.hero
+                    {
+                        let mut arr = [rl];
                         let ws = [rw_seed];
                         rollout_to_afterstate_batched_net(
                             &mut arr,
@@ -4312,34 +4547,187 @@ impl SearchSessionV3 {
                             self.base_independent,
                             &self.opp_pmfs,
                         );
-                        if wp > best_wp {
-                            best_wp = wp;
-                            best_fs = Some(fstats);
-                            best_ex = is_ex;
-                            best_a2_id = Some(a2_id);
-                        }
-                    }
-
-                    if best_wp.is_finite() {
-                        wp_sum += best_wp;
-                        cand_exact &= best_ex;
-                        last_fstats = best_fs;
-                        if rw == 0 && !reveals {
-                            if let Some(a2_id) = best_a2_id {
-                                best_followup_act = decode_action_for(
+                        wp_sum += wp;
+                        cand_exact &= is_ex;
+                        last_fstats = Some(fstats);
+                    } else {
+                        // Hero still has another action in Final Market: branch top-8 legal actions + Pass.
+                        let top: Vec<(usize, f32)> = match net {
+                            SearchNet::V23(net23) => {
+                                let mut xs = [[0.0f32; F_SEAT]; MAX_PLAYERS];
+                                let mut xg = [0.0f32; F_GLOBAL];
+                                let mut sm = [false; MAX_PLAYERS];
+                                rl.encode_observation(registry, &mut xs, &mut xg, &mut sm);
+                                let sub = rl.rl_subphase();
+                                let mut logits = [0.0f32; NUM_ACTIONS];
+                                let mut rel_v = [0.0f32; MAX_PLAYERS];
+                                net23.forward_one(&xs, &xg, &sm, sub, &mut logits, &mut rel_v);
+                                self.nn_evals += 1;
+                                let mut mask = [false; NUM_ACTIONS];
+                                rl.fill_action_mask(registry, &mut mask);
+                                mask_dominated_market_actions_v23(
                                     &rl.game,
-                                    registry,
                                     rl.raccoon_selected_pile,
-                                    a2_id,
-                                    is_v4,
+                                    registry,
+                                    &mut mask,
                                 );
+                                let probs = legal_softmax(&logits, &mask);
+                                select_top_k_with_pass(&probs, &mask, 8)
+                            }
+                            SearchNet::V4(net4) => {
+                                let bufs = self.v4_bufs.get_or_insert_with(V4ScratchBufs::new);
+                                encode_observation_v4_with_raccoon_into(
+                                    &rl.game,
+                                    rl.game.active_player as usize,
+                                    rl.raccoon_selected_pile,
+                                    registry,
+                                    false,
+                                    &mut bufs.obs_batch[0],
+                                );
+                                let (logits, _rel_v) =
+                                    net4.forward(&bufs.obs_batch[0], &mut bufs.scratch);
+                                self.nn_evals += 1;
+                                fill_legal_action_mask_v4(
+                                    &rl.game,
+                                    rl.raccoon_selected_pile,
+                                    registry,
+                                    &mut bufs.masks_batch[0],
+                                );
+                                mask_dominated_market_actions_v4(
+                                    &rl.game,
+                                    rl.raccoon_selected_pile,
+                                    registry,
+                                    &mut bufs.masks_batch[0],
+                                );
+                                let probs = legal_softmax_v4(&logits, &bufs.masks_batch[0]);
+                                select_top_k_with_pass_v4(&probs, &bufs.masks_batch[0], 8)
+                            }
+                        };
+
+                        let mut best_wp = f64::NEG_INFINITY;
+                        let mut best_fs: Option<FlipStats> = None;
+                        let mut best_ex = true;
+                        let mut best_a2_id: Option<usize> = None;
+
+                        for (a2_id, _) in top {
+                            let mut child = rl.clone();
+                            if apply_single_canonical_action_for(&mut child, registry, a2_id, is_v4)
+                                .is_err()
+                            {
+                                continue;
+                            }
+                            let a2_enters_hidden = !reveals_now
+                                && (child.game.toon_deck.len() < rl.game.toon_deck.len()
+                                    || matches!(
+                                        child.game.subphase,
+                                        SubPhase::HorseMarketCycle { .. }
+                                            | SubPhase::CrowHire { .. }
+                                            | SubPhase::PigPlacement { .. }
+                                    ));
+                            let (wp, fstats, is_ex) = if a2_enters_hidden {
+                                let w2 = SECOND_ACTION_REFILL_WORLDS;
+                                let mc2 = (mc_per_world / w2).max(64);
+                                let mut arr: Vec<RlState> = Vec::with_capacity(w2 as usize);
+                                let mut ws: Vec<u64> = Vec::with_capacity(w2 as usize);
+                                for rw2 in 0..w2 {
+                                    let s2 = splitmix64(
+                                        self.seed
+                                            ^ 0xF1A2_0002
+                                            ^ ((rw2 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                                    );
+                                    let mut c2 = rl.clone();
+                                    c2.game.toon_deck.shuffle_by_crn_key(s2, 0);
+                                    if apply_single_canonical_action_for(
+                                        &mut c2, registry, a2_id, is_v4,
+                                    )
+                                    .is_err()
+                                    {
+                                        continue;
+                                    }
+                                    arr.push(c2);
+                                    ws.push(s2);
+                                }
+                                if arr.is_empty() {
+                                    continue;
+                                }
+                                rollout_to_afterstate_batched_net(
+                                    &mut arr,
+                                    &ws,
+                                    registry,
+                                    net,
+                                    &mut self.v4_bufs,
+                                    0.0,
+                                    &mut self.nn_evals,
+                                );
+                                let mut sum2 = 0.0f64;
+                                let mut fs2 = FlipStats {
+                                    mean_fame: 0.0,
+                                    std_fame: 0.0,
+                                    p_ge_30: 0.0,
+                                };
+                                for (rw2, r) in arr.iter().enumerate() {
+                                    let (w_i, f_i, _, _) = eval_final_post(
+                                        &r.game,
+                                        mc2,
+                                        splitmix64(self.seed ^ 0xF1A2_0003 ^ (rw2 as u64)),
+                                        self.base_independent,
+                                        &self.opp_pmfs,
+                                    );
+                                    sum2 += w_i;
+                                    fs2 = f_i;
+                                }
+                                (sum2 / (arr.len() as f64), fs2, false)
+                            } else {
+                                let mut arr = [child];
+                                let ws = [rw_seed];
+                                rollout_to_afterstate_batched_net(
+                                    &mut arr,
+                                    &ws,
+                                    registry,
+                                    net,
+                                    &mut self.v4_bufs,
+                                    0.0,
+                                    &mut self.nn_evals,
+                                );
+                                let (w_i, f_i, ex_i, _) = eval_final_post(
+                                    &arr[0].game,
+                                    mc_per_world,
+                                    splitmix64(self.seed ^ 0xF1A1_0003 ^ (rw as u64)),
+                                    self.base_independent,
+                                    &self.opp_pmfs,
+                                );
+                                (w_i, f_i, ex_i)
+                            };
+                            if wp > best_wp {
+                                best_wp = wp;
+                                best_fs = Some(fstats);
+                                best_ex = is_ex;
+                                best_a2_id = Some(a2_id);
+                            }
+                        }
+
+                        if best_wp.is_finite() {
+                            wp_sum += best_wp;
+                            cand_exact &= best_ex;
+                            last_fstats = best_fs;
+                            if rw == 0 && !reveals_now {
+                                if let Some(a2_id) = best_a2_id {
+                                    best_followup_act = decode_action_for(
+                                        &rl.game,
+                                        registry,
+                                        rl.raccoon_selected_pile,
+                                        a2_id,
+                                        is_v4,
+                                    );
+                                }
                             }
                         }
                     }
                 }
+                wp_final = wp_sum / (num_refill_worlds as f64);
             }
 
-            let wp = wp_sum / (num_refill_worlds as f64);
+            let wp = wp_final;
             self.candidates[ci].final_is_exact = cand_exact;
             if !cand_exact {
                 all_exact = false;
@@ -4358,7 +4746,7 @@ impl SearchSessionV3 {
                 } else {
                     self.candidates[ci].pv_actions = vec![root_act, a2];
                 }
-            } else if !reveals && self.candidates[ci].pv_actions.len() > 1 {
+            } else if !reveals_now && self.candidates[ci].pv_actions.len() > 1 {
                 let (pv, trunc) =
                     build_forced_only_pv(&self.sanitized_root, root_act, registry, is_v4);
                 self.candidates[ci].pv_actions = pv;
@@ -4700,8 +5088,15 @@ impl SearchSessionV3 {
                             logits.copy_from_slice(
                                 &out_logits[bi * NUM_ACTIONS..(bi + 1) * NUM_ACTIONS],
                             );
-                            let probs = legal_softmax(&logits, &batch_masks[bi]);
-                            let top = select_top_k_with_pass(&probs, &batch_masks[bi], 3);
+                            let mut m = batch_masks[bi];
+                            mask_dominated_market_actions_v23(
+                                &rls[idx].game,
+                                rls[idx].raccoon_selected_pile,
+                                registry,
+                                &mut m,
+                            );
+                            let probs = legal_softmax(&logits, &m);
+                            let top = select_top_k_with_pass(&probs, &m, 3);
                             let ci = cand_indices[idx];
                             if self.candidates[ci].root_world_invariant {
                                 let top_len = top.len();
@@ -4726,6 +5121,12 @@ impl SearchSessionV3 {
                                 &mut bufs.obs_batch[bi],
                             );
                             fill_legal_action_mask_v4(
+                                &rl.game,
+                                rl.raccoon_selected_pile,
+                                registry,
+                                &mut bufs.masks_batch[bi],
+                            );
+                            mask_dominated_market_actions_v4(
                                 &rl.game,
                                 rl.raccoon_selected_pile,
                                 registry,
@@ -7980,6 +8381,88 @@ mod tests {
         for cand in &adv_rac.candidates {
             assert!(cand.win_prob.is_finite());
             assert!(st_rac.is_action_legal(&reg, cand.actions[0]).is_ok());
+        }
+    }
+
+    #[test]
+    fn alligator_covered_dismiss_pruned_and_duplicate_market_canonicalized_v3() {
+        let reg = CardRegistry::new();
+        let mut st = advance_to_market_season(&reg, Season::Combined, 2, 8401);
+        let hero = st.active_player as usize;
+        st.players[hero].spendable_fame = 24;
+        st.players[hero].actions_remaining = 2;
+        st.players[hero].grid.clear();
+        // Top row: TURKEY (slot 0), ALLIGATOR (slot 1), DRAGONFLY (slot 2 -> auto-dismissed!)
+        // Bottom row: DONKEY (slot 3 -> auto-dismissed!), ELEPHANT (slot 4), DRAGONFLY (slot 5 -> NOT auto-dismissed)
+        let s0 = crate::grid::bga_slot_to_idx(0).unwrap();
+        let s1 = crate::grid::bga_slot_to_idx(1).unwrap();
+        let s2 = crate::grid::bga_slot_to_idx(2).unwrap();
+        let s3 = crate::grid::bga_slot_to_idx(3).unwrap();
+        let s4 = crate::grid::bga_slot_to_idx(4).unwrap();
+        let s5 = crate::grid::bga_slot_to_idx(5).unwrap();
+        let _ = st.players[hero].grid.stacks[s0]
+            .push(crate::grid::GridCard::new(CardId::TURKEY, 501));
+        let _ = st.players[hero].grid.stacks[s1]
+            .push(crate::grid::GridCard::new(CardId::ALLIGATOR, 502));
+        let _ = st.players[hero].grid.stacks[s2]
+            .push(crate::grid::GridCard::new(CardId::DRAGONFLY, 503));
+        let _ = st.players[hero].grid.stacks[s3]
+            .push(crate::grid::GridCard::new(CardId::DONKEY, 504));
+        let _ = st.players[hero].grid.stacks[s4]
+            .push(crate::grid::GridCard::new(CardId::ELEPHANT, 505));
+        let _ = st.players[hero].grid.stacks[s5]
+            .push(crate::grid::GridCard::new(CardId::DRAGONFLY, 506));
+        // Duplicate DOG in market slots 0 (3F) and 2 (4F)
+        st.market[0] = Some(crate::deck::CardInstance::new(CardId::DOG, 601));
+        st.market[1] = Some(crate::deck::CardInstance::new(CardId::SHEEP, 602));
+        st.market[2] = Some(crate::deck::CardInstance::new(CardId::DOG, 603));
+
+        let dedup = deduplicated_legal_actions(&st, &reg);
+        // Must NOT recommend paying 5F to dismiss Alligator-covered DRAGONFLY (s2) or lower-row DONKEY (s3).
+        assert!(!dedup.contains(&Action::DismissGridCard { slot_idx: s2, depth: 0 }));
+        assert!(!dedup.contains(&Action::DismissGridCard { slot_idx: s3, depth: 0 }));
+        // Must KEEP non-covered DRAGONFLY (s5) so player can dismiss both copies.
+        assert!(dedup.contains(&Action::DismissGridCard { slot_idx: s5, depth: 0 }));
+        // Must keep cheapest DOG (slot 0) and drop duplicate pricier DOG (slot 2).
+        assert!(dedup.contains(&Action::HireMarketSlot(0)));
+        assert!(!dedup.contains(&Action::HireMarketSlot(2)));
+
+        // If s2 has a 2-card stack, Alligator only dismisses 1, so manual dismiss must remain legal.
+        let _ = st.players[hero].grid.stacks[s2]
+            .push(crate::grid::GridCard::new(CardId::BEE, 507));
+        assert!(!st.is_guaranteed_free_after_market_dismiss(&reg, hero, s2, 0));
+        assert!(!st.is_guaranteed_free_after_market_dismiss(&reg, hero, s2, 1));
+    }
+
+    #[test]
+    fn final_market_horse_is_multi_world_and_not_marked_exact() {
+        let reg = CardRegistry::new();
+        let net = make_dummy_net_v4(50505, 1);
+        let cfg = SearchV3Config::fast_only(8);
+
+        let mut st = advance_to_market_season(&reg, Season::Combined, 2, 8501);
+        st.final_flip_triggered = true;
+        let hero = st.active_player as usize;
+        for s in 0..2 {
+            st.players[s].acted_this_market = s != hero;
+        }
+        st.players[hero].spendable_fame = 25;
+        st.players[hero].actions_remaining = 2;
+        st.market[2] = Some(crate::deck::CardInstance::new(CardId::HORSE, 701));
+
+        let mut sess = SearchSessionV3::new_v4(&st, &reg, &net, cfg, 9501);
+        while !sess.is_done() {
+            sess.step_unit_v4(&reg, &net);
+        }
+        let horse_cand = sess
+            .candidates
+            .iter()
+            .find(|c| c.root_action == Action::HireMarketSlot(2));
+        if let Some(hc) = horse_cand {
+            assert!(
+                !hc.final_is_exact,
+                "Hire HORSE in Final Market must not be marked exact because market refill is hidden"
+            );
         }
     }
 }

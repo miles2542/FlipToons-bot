@@ -1435,6 +1435,64 @@ impl GameState {
         }
     }
 
+    /// Returns `true` if paying Fame + a Market action to dismiss `(slot_idx, depth)` during
+    /// `SubPhase::MarketAction` is strictly redundant because `resolve_after_market` is guaranteed
+    /// to dismiss that exact card for free (Groundhog in first/last slot, Donkey in lower row, or
+    /// sole dismissible card right-adjacent to a face-up Alligator), and the card has no `on_dismiss`
+    /// trigger (Crow/Pig) whose mid-Market timing matters.
+    pub fn is_guaranteed_free_after_market_dismiss(
+        &self,
+        registry: &CardRegistry,
+        seat: usize,
+        slot_idx: usize,
+        depth: usize,
+    ) -> bool {
+        let Some(gc) = self.players[seat].grid.stacks[slot_idx].get(depth) else {
+            return false;
+        };
+        if gc.face_down {
+            return false;
+        }
+        let def = registry.get(gc.card);
+        if def.cannot_be_dismissed() || def.on_dismiss != OnDismissKind::None {
+            return false;
+        }
+        match def.after_market {
+            AfterMarketKind::DismissSelfIfFirstOrLastSlot
+                if slot_idx == MAIN_SLOT_START || slot_idx == NUM_GRID_SLOTS - 1 =>
+            {
+                return true;
+            }
+            AfterMarketKind::DismissSelfIfLowerRow if is_lower_row(slot_idx) => {
+                return true;
+            }
+            _ => {}
+        }
+        if slot_col(slot_idx) > 0 {
+            let left_slot = slot_idx - 1;
+            let alligator_count = self.players[seat].grid.stacks[left_slot]
+                .as_slice()
+                .iter()
+                .filter(|c| {
+                    !c.face_down
+                        && registry.get(c.card).after_market
+                            == AfterMarketKind::DismissAdjacentRight
+                })
+                .count();
+            if alligator_count > 0 {
+                let dismissible_count = self.players[seat].grid.stacks[slot_idx]
+                    .as_slice()
+                    .iter()
+                    .filter(|c| !c.face_down && !registry.get(c.card).cannot_be_dismissed())
+                    .count();
+                if alligator_count >= dismissible_count {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Resolves mandatory `after_market` abilities (Groundhog, Donkey, Vulture, Alligator).
     /// May pause in `Phase::AfterMarket` with `SubPhase::AlligatorDismiss`, `SubPhase::CrowHire`,
     /// or `SubPhase::PigPlacement` when player choice is required, resuming cleanly on completion.

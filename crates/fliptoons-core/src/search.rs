@@ -845,6 +845,14 @@ fn enumerate_prefix_candidates(
                     }
                 }
                 Action::DismissGridCard { slot_idx, depth } => {
+                    if cur.is_guaranteed_free_after_market_dismiss(
+                        registry,
+                        hero as usize,
+                        slot_idx,
+                        depth,
+                    ) {
+                        continue;
+                    }
                     if let Some(gc) = cur.players[hero as usize].grid.stacks[slot_idx].get(depth) {
                         if !seen_grid_card_ids.insert(gc.card.0) {
                             continue;
